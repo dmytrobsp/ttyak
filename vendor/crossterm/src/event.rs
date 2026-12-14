@@ -965,6 +965,14 @@ pub struct KeyEvent {
     /// Only set if [`KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES`] has been enabled with
     /// [`PushKeyboardEnhancementFlags`].
     pub state: KeyEventState,
+    // ttyak: the key at the same physical position in the standard PC-101 (US) layout, unshifted, as upstream PR
+    // crossterm-rs/crossterm#1074 names it. Unix: the kitty protocol's base-layout key
+    // ([`KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS`]), sent only when it differs from the key; Windows: from the
+    // console record's scan code. `None` otherwise, and from every `KeyEvent::new*`. Not part of equality or hashing.
+    pub base_layout_code: Option<KeyCode>,
+    // ttyak: Shift was held for this key (crossterm clears `SHIFT` when it puts the shifted key into `code`), so the
+    // base key can be shifted by whoever reads it. Not part of equality or hashing.
+    pub base_layout_shift: bool,
 }
 
 impl KeyEvent {
@@ -974,7 +982,16 @@ impl KeyEvent {
             modifiers,
             kind: KeyEventKind::Press,
             state: KeyEventState::empty(),
+            base_layout_code: None, // ttyak:
+            base_layout_shift: false, // ttyak:
         }
+    }
+
+    // ttyak: the event with a base-layout key (upstream PR #1074's builder) and whether Shift was held.
+    pub const fn with_base_layout_code(mut self, base: Option<KeyCode>, shift: bool) -> KeyEvent {
+        self.base_layout_code = base;
+        self.base_layout_shift = shift;
+        self
     }
 
     pub const fn new_with_kind(
@@ -987,6 +1004,8 @@ impl KeyEvent {
             modifiers,
             kind,
             state: KeyEventState::empty(),
+            base_layout_code: None, // ttyak:
+            base_layout_shift: false, // ttyak:
         }
     }
 
@@ -1001,6 +1020,8 @@ impl KeyEvent {
             modifiers,
             kind,
             state,
+            base_layout_code: None, // ttyak:
+            base_layout_shift: false, // ttyak:
         }
     }
 
@@ -1044,6 +1065,8 @@ impl From<KeyCode> for KeyEvent {
             modifiers: KeyModifiers::empty(),
             kind: KeyEventKind::Press,
             state: KeyEventState::empty(),
+            base_layout_code: None, // ttyak:
+            base_layout_shift: false, // ttyak:
         }
     }
 }
@@ -1055,12 +1078,14 @@ impl PartialEq for KeyEvent {
             modifiers: lhs_modifiers,
             kind: lhs_kind,
             state: lhs_state,
+            .. // ttyak: the base-layout fields take no part
         } = self.normalize_case();
         let KeyEvent {
             code: rhs_code,
             modifiers: rhs_modifiers,
             kind: rhs_kind,
             state: rhs_state,
+            .. // ttyak:
         } = other.normalize_case();
         (lhs_code == rhs_code)
             && (lhs_modifiers == rhs_modifiers)
@@ -1078,6 +1103,7 @@ impl Hash for KeyEvent {
             modifiers,
             kind,
             state,
+            .. // ttyak: the base-layout fields take no part
         } = self.normalize_case();
         code.hash(hash_state);
         modifiers.hash(hash_state);

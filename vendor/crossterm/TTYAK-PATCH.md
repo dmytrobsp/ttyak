@@ -59,13 +59,36 @@ as one event (Task 9 of 0.12.0).
   buttons, no OSC), so it compiles unchanged. ttyak's own tests are `the_mouses_side_buttons_go_back_and_forward` and
   `the_mouses_buttons_10_and_11_do_nothing`.
 
+## The base-layout key (0.13.0, #73)
+
+Why: with a Russian or Ukrainian layout active, Ctrl+й reaches ttyak as `Ctrl+й` under the kitty protocol, so no
+shortcut fires. Under kitty's "report alternate keys" flag (4) the terminal adds the key at the same position in the
+US (PC-101) layout, `CSI 1081::113;5u`, and crossterm 0.29 threw it away. ttyak's design:
+`docs/superpowers/specs/2026-12-14-keyboard-layouts-design.md`.
+
+- `KeyEvent` (`src/event.rs`) gains `base_layout_code: Option<KeyCode>` (the name of upstream PR
+  crossterm-rs/crossterm#1074, open; issue #968, open) and `base_layout_shift: bool` (Shift was held: crossterm clears
+  `SHIFT` when it puts the shifted key into `code`, so without it `Ctrl+Shift+й` could not be told from `Ctrl+й` by its
+  base key). Both are `None`/`false` from every `KeyEvent::new*` and from `From<KeyCode>`, and both are left out of
+  `PartialEq` and `Hash` (as #1074 does), so every comparison of keys behaves as before. `with_base_layout_code(base,
+  shift)` sets them (#1074 has the builder with one argument).
+- `parse_csi_u_encoded_key_code` (`src/event/sys/unix/parse.rs`) reads the alternate keys by position,
+  `code[:shifted[:base]]`: the shifted field may be empty (`1081::113`, which used to lose the base) and is skipped
+  whether or not Shift is down. The shifted key still replaces `code` only with Shift down, as before. The base key is
+  a functional key (by the same table as the code) or a character.
+- Unit tests: `test_parse_csi_u_keeps_the_base_layout_key` (`CSI 1081::113;5u`, `CSI 1081:1049:113;6u`,
+  `CSI 1081::113;3u`), `test_parse_csi_u_without_a_base_layout_key` (`CSI 97;5u`, `CSI 1081;5u`, `CSI 97:65;6u`).
+
 The crate is not a member of ttyak's workspace, so its own tests (which need dev-dependencies ttyak does
-not have) are not run by `cargo test`; run them from a copy outside the workspace.
+not have) are not run by `cargo test`; run them from a copy outside the workspace: copy this folder to a scratch
+folder and run `cargo test --lib` there (and `cargo test` for the doc tests too: two of `src/lib.rs`'s examples,
+`event (line 273)` and `(line 314)`, fail to compile since `Event::Osc` was added, as their `match` does not cover it).
 
 ## When to drop it
 
 When a crossterm release decodes SGR buttons 8 and 9 (with variants ttyak can match; adjust
 `crates/ttyak/src/tui/event_loop.rs` if they are named differently). Then delete this folder and the
-`[patch.crates-io]` entry. Also when ttyak moves to a `ratatui` / `ratatui-image` that needs a newer
+`[patch.crates-io]` entry — once the release also has the base-layout key (#1074; ttyak's `layout.rs` reads
+`base_layout_code`, and needs "Shift was held" too) and an OSC event, or ttyak no longer needs them. Also when ttyak moves to a `ratatui` / `ratatui-image` that needs a newer
 crossterm: the patch then no longer applies (cargo warns that it is unused), so check whether that release
 has the fix, and if not, vendor and patch the new version the same way.
