@@ -192,6 +192,18 @@ pub enum Ctl {
         /// Ask for the profile changes (`user_change`) of these people, as ttyak does for the people it shows.
         #[arg(long, value_delimiter = ',')]
         follow: Vec<String>,
+        /// Send this raw frame (a JSON object, the id is added) once connected, and after each reconnect (research).
+        #[arg(long)]
+        send: Option<String>,
+    },
+    /// Watch one person's presence for N seconds: `presence_change` events as they come and `users.getPresence`
+    /// every `poll` seconds, each line with the time (test helper).
+    Presence {
+        user: String,
+        #[arg(default_value_t = 300)]
+        seconds: u64,
+        #[arg(long, default_value_t = 120)]
+        poll: u64,
     },
 }
 
@@ -637,7 +649,34 @@ pub async fn run(profile: &str, team: Option<&str>, cmd: Ctl) -> Result<()> {
             let file_id = client.upload(&id, &name, bytes, comment.as_deref(), thread.as_deref(), snippet.as_deref()).await?;
             println!("{file_id}");
         }
-        Ctl::Listen { seconds, types, follow } => {
+        Ctl::Presence { user, seconds, poll } => {
+            let mut rtm = slack_core::rtm::spawn(client.clone());
+            let stamp = || chrono::Local::now().format("%H:%M:%S").to_string();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(seconds);
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(poll.max(1)));
+            loop {
+                tokio::select! {
+                    ev = rtm.events.recv() => match ev {
+                        Some(slack_core::rtm::RtmEvent::Event(v)) if v["type"] == "presence_change" => {
+                            println!("{} presence_change {}", stamp(), serde_json::to_string(&v)?);
+                        }
+                        Some(slack_core::rtm::RtmEvent::Connected(socket)) => {
+                            println!("{} connected ({socket:?})", stamp());
+                            let _ = rtm.commands.send(slack_core::rtm::RtmCommand::PresenceSub { users: vec![user.clone()] });
+                        }
+                        Some(slack_core::rtm::RtmEvent::Event(_)) => {}
+                        Some(other) => println!("{} {other:?}", stamp()),
+                        None => bail!("rtm ended"),
+                    },
+                    _ = every.tick() => match client.call_raw("users.getPresence", &[("user", user.clone())]).await {
+                        Ok(v) => println!("{} getPresence {}", stamp(), serde_json::to_string(&v)?),
+                        Err(e) => println!("{} getPresence failed: {e}", stamp()),
+                    },
+                    _ = tokio::time::sleep_until(deadline) => break,
+                }
+            }
+        }
+        Ctl::Listen { seconds, types, follow, send } => {
             let mut rtm = slack_core::rtm::spawn(client.clone());
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(seconds);
             loop {
@@ -649,6 +688,10 @@ pub async fn run(profile: &str, team: Option<&str>, cmd: Ctl) -> Result<()> {
                             println!("# connected ({socket:?})");
                             if !follow.is_empty() {
                                 let _ = rtm.commands.send(slack_core::rtm::RtmCommand::UserChangeSub { users: follow.clone() });
+                            }
+                            if let Some(frame) = &send {
+                                let _ = rtm.commands.send(slack_core::rtm::RtmCommand::Raw(serde_json::from_str(frame)?));
+                                println!("# sent {frame}");
                             }
                         }
                         Some(other) => println!("# {other:?}"),
