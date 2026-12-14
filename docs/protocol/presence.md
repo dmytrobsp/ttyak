@@ -120,6 +120,17 @@ Labels: OBSERVED (seen in code or docs), INFERRED.
 6. Fire-and-forget: don't wait for a reply; ignore a `reply_to` frame for a tickle id if one comes.
 7. No setting: staying active while ttyak runs is how ttyak works (the maintainer, 2026-12-14).
 
+## What Slack answers to a tickle (LIVE, 2026-12-15)
+
+- LIVE: on Slack's gateway, after `hello`, one `{"type":"tickle","reason":"polling","id":n}` was sent with
+  `ttyak ctl listen 25 --send …`. **Slack answered nothing**: no `reply_to` frame, no `ok`, no error, no event of
+  any kind in the 25 s that followed, and the connection stayed up (no `goodbye`, no close). So a tickle is
+  fire-and-forget as the web client's code says, and ttyak's code ignores replies (there are none to parse).
+- LIVE: `users.getPresence` for the own user carries these keys: `ok` (bool), `presence` (string, `active` or
+  `away`), `online` (bool), `auto_away` (bool), `manual_away` (bool), `connection_count` (number). `manual_away` is
+  what ttyak reads at start for the manual-away flag. (A ctl connection that has ended is not counted: the check
+  ran after `listen` quit, `connection_count` 0, `online` false.)
+
 ## Live check (to run with the test accounts, not done)
 
 - A on ttyak (fake home, test profile, settings with sounds off), B on `ttyak ctl` watching presence: B's
