@@ -269,11 +269,12 @@ REPO=<the clone>; WT=<the tree you built>; FAKE=<scratch>/<unit>-home   # as abo
   (`<tool> instance push NAME ID SRC DST`), useful for the log.
 - **A notification click** is `<tool> instance exec NAME ID -- makoctl invoke`. LIVE: ttyak ran in kitty and B's DM
   reached `notifications`; the click opened the message, but with Hyprland's default `misc:focus_on_activate = false`
-  the window was not raised (ttyak issue #63). After `<tool> instance exec NAME ID -- hyprctl keyword
-  misc:focus_on_activate true` (the maintainer's own setting) a click raised it. That is the base's Hyprland
-  (0.56); on 0.57+, where `hyprctl keyword` is gone ("unknown request", exit 0), it is
-  `hyprctl eval 'hl.config({ misc = { focus_on_activate = true } })'`. The base keeps Hyprland's default, so
-  set it only for a check of the raise, and say so in the record.
+  the window was not raised (ttyak issue #63). On the 0.56 base, after `hyprctl keyword misc:focus_on_activate true`
+  (the maintainer's own setting) a click raised it. **The base runs Hyprland 0.57 since 2026-12-14** (rebuilt with a
+  Lua config: 0.57 reads no other), where `hyprctl keyword` is gone ("unknown request", exit 0): set a value with
+  `<tool> instance exec NAME ID -- hyprctl eval 'hl.config({ misc = { focus_on_activate = true } })'` (likewise
+  `input = { kb_layout = "us,ua,ru" }` for a keyboard-layout check). The base keeps Hyprland's default, so set it only
+  for a check that needs it, and say so in the record.
 - A VM holds its memory (about 2.5 GB with overhead), so it queues for a slot like any instance; `rm` it when done.
 
 ### The bases
