@@ -15,7 +15,7 @@ use winapi::um::{
 use crate::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use crate::event::sys::pc101::pc101_us_key; // ttyak:
+use crate::event::sys::pc101::{altgr_text, pc101_us_key}; // ttyak:
 
 #[derive(Default)]
 pub struct MouseButtonsPressed {
@@ -249,6 +249,7 @@ fn parse_key_event_record(key_event: &KeyEventRecord) -> Option<WindowsKeyEvent>
         return None;
     }
 
+    let mut altgr = false; // ttyak: the key typed AltGr text (see below)
     let parse_result = match virtual_key_code {
         VK_SHIFT | VK_CONTROL | VK_MENU => None,
         VK_BACK => Some(KeyCode::Backspace),
@@ -286,6 +287,9 @@ fn parse_key_event_record(key_event: &KeyEventRecord) -> Option<WindowsKeyEvent>
                     // u16 values that are invalid when directly interpreted as unicode scalar
                     // values.
                     let ch = std::char::from_u32(unicode_scalar_value as u32).unwrap();
+                    // ttyak: AltGr arrives as left Ctrl + right Alt (upstream #820); a printable character typed
+                    // with Ctrl and Alt is text.
+                    altgr = altgr_text(modifiers, ch); // ttyak:
                     Some(KeyCode::Char(ch))
                 }
             }
@@ -300,8 +304,10 @@ fn parse_key_event_record(key_event: &KeyEventRecord) -> Option<WindowsKeyEvent>
         };
         // ttyak: the base-layout key from the scan code, the physical position whatever the layout (as Windows
         // Terminal computes the kitty protocol's base key); `code` stays the active layout's character.
-        let base = base_layout_key(key_event); // ttyak:
+        // AltGr text has neither Ctrl nor Alt, and no base key (its key's US key is not what it typed).
+        let base = if altgr { None } else { base_layout_key(key_event) }; // ttyak:
         let shift = key_event.control_key_state.has_state(SHIFT_PRESSED); // ttyak:
+        let modifiers = if altgr { modifiers - (KeyModifiers::CONTROL | KeyModifiers::ALT) } else { modifiers }; // ttyak:
         let key_event = KeyEvent::new_with_kind(key_code, modifiers, kind).with_base_layout_code(base, shift); // ttyak:
         return Some(WindowsKeyEvent::KeyEvent(key_event));
     }

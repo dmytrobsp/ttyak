@@ -83,10 +83,18 @@ US (PC-101) layout, `CSI 1081::113;5u`, and crossterm 0.29 threw it away. ttyak'
   reuse scan codes), Shift from `SHIFT_PRESSED`. `code` stays the active layout's character, as before. Windows has no
   kitty protocol, but every record carries the scan code, so the base key comes with plain letters too (as Windows
   Terminal computes its own kitty base key, `getKittyUSBaseKey`). Alt codes and surrogate pairs get none.
-- `pc101_us_key(scan_code) -> Option<char>` (new file `src/event/sys/pc101.rs`, `pub(crate)` module, compiled on every
-  platform so its tests run on Linux): the unshifted US key of scan codes 02–0D, 10–1B, 1E–29, 2B–35 and 56 (the ISO
-  key, `\`); `None` for the rest. Tests: `scan_codes_give_the_us_key_at_that_position`, `every_row_in_full`.
+- `pc101_us_key(scan_code) -> Option<char>` (new file `src/event/sys/pc101.rs`, a `pub(crate)` module of Windows key
+  helpers compiled on every platform, so their tests run on Linux): the unshifted US key of scan codes 02–0D, 10–1B,
+  1E–29, 2B–35 and 56 (the ISO key, `\`); `None` for the rest. Tests: `scan_codes_give_the_us_key_at_that_position`, `every_row_in_full`.
 - `get_char_for_key`: `let mut utf16_buf = [0u16, 16];` was a 2-element array; now `[0u16; 16]` (upstream #1092).
+- AltGr on Windows (ttyak #76, upstream issue #820 and its open PR #937): Windows reports AltGr as left Ctrl + right
+  Alt, so German AltGr+q came as `@` with Ctrl and Alt, which an application takes for a shortcut and never types.
+  `parse_key_event_record` now reports a printable character typed with Ctrl and Alt (`altgr_text` in `pc101.rs`) as
+  text: Ctrl and Alt removed (Shift kept), and no base key (the scan code's US key is not what AltGr typed). Any
+  Ctrl+Alt that the layout turns into a printable character is text, as Windows itself types it; a Ctrl+Alt shortcut
+  on a key that types nothing there comes with a control code or none, takes the `get_char_for_key` path and keeps its
+  modifiers. (PR #937 instead adds an `ALTGR` modifier and keeps state between records.) Test:
+  `altgr_text_is_a_printable_character_with_ctrl_and_alt`.
 
 The crate is not a member of ttyak's workspace, so its own tests (which need dev-dependencies ttyak does
 not have) are not run by `cargo test`; run them from a copy outside the workspace: copy this folder to a scratch

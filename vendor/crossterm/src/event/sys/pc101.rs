@@ -1,7 +1,9 @@
 // ttyak: this whole file is ttyak's (see TTYAK-PATCH.md, "The base-layout key").
-//! The key at a physical position in the standard PC-101 (US) layout, from its scan code (set 1, as Windows
-//! reports it in `KEY_EVENT_RECORD::wVirtualScanCode`). Compiled on every platform so its tests run anywhere; only
-//! the Windows backend uses it.
+//! Windows key helpers, compiled on every platform so their tests run anywhere (only the Windows backend uses them):
+//! the key at a physical position in the standard PC-101 (US) layout, from its scan code (set 1, as Windows reports it
+//! in `KEY_EVENT_RECORD::wVirtualScanCode`), and what tells AltGr text from a Ctrl+Alt shortcut.
+
+use crate::event::KeyModifiers;
 
 /// The unshifted US character of the alphanumeric key with this scan code: the digit row (02–0D), the three letter
 /// rows (10–1B, 1E–29, 2B–35) and the ISO key next to the left Shift (56). `None` for every other key (Esc, the
@@ -24,9 +26,34 @@ pub fn pc101_us_key(scan_code: u16) -> Option<char> {
     })
 }
 
+/// Whether a key that typed `c` with these modifiers is AltGr text (German AltGr+q = `@`, Polish AltGr+a = `ą`):
+/// Windows reports AltGr as left Ctrl + right Alt, and any Ctrl+Alt that the layout turns into a printable character
+/// is text (as Windows itself types it). A Ctrl+Alt shortcut on a key the layout gives no such character comes with
+/// no printable character (a control code, or none) and stays a shortcut.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn altgr_text(modifiers: KeyModifiers, c: char) -> bool {
+    modifiers.contains(KeyModifiers::CONTROL | KeyModifiers::ALT) && !c.is_control()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::pc101_us_key;
+    use super::{altgr_text, pc101_us_key};
+    use crate::event::KeyModifiers;
+
+    #[test]
+    fn altgr_text_is_a_printable_character_with_ctrl_and_alt() {
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        for c in ['@', '€', '{', '\\', 'ą', 'ł', 'ґ', 'ј'] {
+            assert!(altgr_text(altgr, c), "{c}");
+            assert!(altgr_text(altgr | KeyModifiers::SHIFT, c), "{c} with Shift");
+        }
+        // Ctrl alone, Alt alone, or no printable character: a shortcut.
+        assert!(!altgr_text(KeyModifiers::CONTROL, '@'));
+        assert!(!altgr_text(KeyModifiers::ALT, 'q'));
+        assert!(!altgr_text(KeyModifiers::NONE, '@'));
+        assert!(!altgr_text(altgr, '\x11'));
+        assert!(!altgr_text(altgr, '\0'));
+    }
 
     #[test]
     fn scan_codes_give_the_us_key_at_that_position() {

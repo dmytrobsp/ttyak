@@ -5764,6 +5764,10 @@ fn place_gone(ws: &Workspace, place: &Place) -> bool {
 /// Returns false to quit.
 fn handle_terminal(app: &mut App, ev: Event) -> bool {
     if let Event::Key(k) = &ev {
+        // What the terminal reported for a key with Ctrl/Alt (never a plain key: typed text stays out of the log).
+        if k.modifiers.intersects(crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT) {
+            tracing::debug!(code = ?k.code, modifiers = ?k.modifiers, kind = ?k.kind, base = ?k.base_layout_code, shift = k.base_layout_shift, "key");
+        }
         if k.kind != KeyEventKind::Release && app.hold_sequence(k) {
             return true;
         }
@@ -13855,5 +13859,25 @@ mod tests {
         // F6's switch applies to the next press: no restart.
         app.keys.by_position = true;
         assert_eq!(app.resolve(&ctrl), super::Resolved::Action(super::Context::Global, super::Action::Quit));
+    }
+
+    #[tokio::test]
+    async fn altgr_text_reaches_the_composer_and_is_never_translated() {
+        // #76: AltGr characters as the patched crossterm reports them on Windows (no Ctrl/Alt; no base key, as the
+        // scan code's US key is not what AltGr typed), and as Ctrl+Alt (the report before the patch, and Linux's
+        // Ctrl+Alt): German @ and €, Polish ą, Ukrainian (enhanced) ґ on the г key.
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use super::Focus;
+        let (mut app, _net) = with_channels(&["C1"]);
+        app.focus = Focus::Composer;
+        for c in ['@', '€', 'ą', 'ґ'] {
+            assert!(super::handle_terminal(&mut app, Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))));
+        }
+        assert_eq!(app.composer.text(), "@€ąґ");
+        assert_eq!((app.focus, app.status.as_str()), (Focus::Composer, ""));
+        // In NORMAL a Ctrl+Alt ґ with its key's scan code (u) is no shortcut.
+        app.focus = Focus::Messages;
+        let altgr = KeyEvent::new(KeyCode::Char('ґ'), KeyModifiers::CONTROL | KeyModifiers::ALT).with_base_layout_code(Some(KeyCode::Char('u')), false);
+        assert_eq!(app.candidates(&altgr).len(), 1, "not translated");
     }
 }
