@@ -52,7 +52,9 @@ On the left, a pill says which mode you are in: NORMAL, INSERT, or the open dial
 REACT, IMAGE, VIDEO, …; THREADS, ACTIVITY or HUDDLES in those views). The modes are explained on [Keys](Keys).
 
 Then the unread and mention counts, your status, and a dot for your presence as in Slack: green `● active`, dim
-`○ away`. While the connection is down "connecting…" follows it (a dim `…` when the line is at its narrowest). A note,
+`○ away`. ttyak keeps you active while it runs, in every workspace of the profile, as Slack's own clients do (no
+setting, and it does not watch your keyboard); `/away` or an away set in another client stays away until `/active`.
+While the connection is down "connecting…" follows it (a dim `…` when the line is at its narrowest). A note,
 or a ringing huddle, takes their place for a while.
 
 On the right: the keys of a sequence under way (`␣h`, or `^␣h` for Ctrl+Space), and the hints of where you are,
