@@ -22,6 +22,7 @@ pub mod huddles;
 pub mod i18n;
 pub mod keys_file;
 pub mod keymap;
+pub mod layout;
 pub mod live;
 pub mod media;
 pub mod menu;
