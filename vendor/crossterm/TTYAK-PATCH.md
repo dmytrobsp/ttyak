@@ -78,6 +78,15 @@ US (PC-101) layout, `CSI 1081::113;5u`, and crossterm 0.29 threw it away. ttyak'
   a functional key (by the same table as the code) or a character.
 - Unit tests: `test_parse_csi_u_keeps_the_base_layout_key` (`CSI 1081::113;5u`, `CSI 1081:1049:113;6u`,
   `CSI 1081::113;3u`), `test_parse_csi_u_without_a_base_layout_key` (`CSI 97;5u`, `CSI 1081;5u`, `CSI 97:65;6u`).
+- Windows: `parse_key_event_record` (`src/event/sys/windows/parse.rs`) fills the same two fields from the console
+  record: the base key from `wVirtualScanCode` through `pc101_us_key` (unless `ENHANCED_KEY` is set: extended keys
+  reuse scan codes), Shift from `SHIFT_PRESSED`. `code` stays the active layout's character, as before. Windows has no
+  kitty protocol, but every record carries the scan code, so the base key comes with plain letters too (as Windows
+  Terminal computes its own kitty base key, `getKittyUSBaseKey`). Alt codes and surrogate pairs get none.
+- `pc101_us_key(scan_code) -> Option<char>` (new file `src/event/sys/pc101.rs`, `pub(crate)` module, compiled on every
+  platform so its tests run on Linux): the unshifted US key of scan codes 02–0D, 10–1B, 1E–29, 2B–35 and 56 (the ISO
+  key, `\`); `None` for the rest. Tests: `scan_codes_give_the_us_key_at_that_position`, `every_row_in_full`.
+- `get_char_for_key`: `let mut utf16_buf = [0u16, 16];` was a 2-element array; now `[0u16; 16]` (upstream #1092).
 
 The crate is not a member of ttyak's workspace, so its own tests (which need dev-dependencies ttyak does
 not have) are not run by `cargo test`; run them from a copy outside the workspace: copy this folder to a scratch

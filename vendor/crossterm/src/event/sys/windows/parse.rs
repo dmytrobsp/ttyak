@@ -1,8 +1,8 @@
 use crossterm_winapi::{ControlKeyState, EventFlags, KeyEventRecord, ScreenBuffer};
 use winapi::um::{
     wincon::{
-        CAPSLOCK_ON, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED,
-        SHIFT_PRESSED,
+        CAPSLOCK_ON, ENHANCED_KEY, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, // ttyak: ENHANCED_KEY
+        RIGHT_CTRL_PRESSED, SHIFT_PRESSED,
     },
     winuser::{
         GetForegroundWindow, GetKeyboardLayout, GetWindowThreadProcessId, ToUnicodeEx, VK_BACK,
@@ -15,6 +15,7 @@ use winapi::um::{
 use crate::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use crate::event::sys::pc101::pc101_us_key; // ttyak:
 
 #[derive(Default)]
 pub struct MouseButtonsPressed {
@@ -144,7 +145,7 @@ fn get_char_for_key(key_event: &KeyEventRecord) -> Option<char> {
     let virtual_key_code = key_event.virtual_key_code as u32;
     let virtual_scan_code = key_event.virtual_scan_code as u32;
     let key_state = [0u8; 256];
-    let mut utf16_buf = [0u16, 16];
+    let mut utf16_buf = [0u16; 16]; // ttyak: was `[0u16, 16]`, a 2-element array (upstream #1092)
     let dont_change_kernel_keyboard_state = 0x4;
 
     // Best-effort attempt at determining the currently active keyboard layout.
@@ -199,6 +200,15 @@ fn get_char_for_key(key_event: &KeyEventRecord) -> Option<char> {
     };
     ch = try_ensure_char_case(ch, desired_case);
     Some(ch)
+}
+
+// ttyak: the US key at this key's position, for the alphanumeric block only: extended keys (`ENHANCED_KEY`: the
+// arrows, the keypad's Enter and `/`, the right Ctrl and Alt …) share scan codes with it and are left out.
+fn base_layout_key(key_event: &KeyEventRecord) -> Option<KeyCode> {
+    if key_event.control_key_state.has_state(ENHANCED_KEY) {
+        return None;
+    }
+    pc101_us_key(key_event.virtual_scan_code).map(KeyCode::Char)
 }
 
 fn parse_key_event_record(key_event: &KeyEventRecord) -> Option<WindowsKeyEvent> {
@@ -288,7 +298,11 @@ fn parse_key_event_record(key_event: &KeyEventRecord) -> Option<WindowsKeyEvent>
         } else {
             KeyEventKind::Release
         };
-        let key_event = KeyEvent::new_with_kind(key_code, modifiers, kind);
+        // ttyak: the base-layout key from the scan code, the physical position whatever the layout (as Windows
+        // Terminal computes the kitty protocol's base key); `code` stays the active layout's character.
+        let base = base_layout_key(key_event); // ttyak:
+        let shift = key_event.control_key_state.has_state(SHIFT_PRESSED); // ttyak:
+        let key_event = KeyEvent::new_with_kind(key_code, modifiers, kind).with_base_layout_code(base, shift); // ttyak:
         return Some(WindowsKeyEvent::KeyEvent(key_event));
     }
 
