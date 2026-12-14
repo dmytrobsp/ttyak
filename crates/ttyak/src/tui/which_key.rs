@@ -40,12 +40,14 @@ pub fn backspace_goes_back(keys: &Keymap, contexts: &[Context], mode: Mode, pend
 }
 
 /// A key while a sequence is under way: Esc cancels it, Backspace goes back a key, Ctrl+D /
-/// Ctrl+U turn the pages of the open panel. True when the key was one of these.
-pub fn handle_key(pending: &mut Pending, panel: Option<&mut Panel>, key: Key) -> bool {
+/// Ctrl+U turn the pages of the open panel (Ctrl+в / Ctrl+г too in a Cyrillic layout: `candidates` are the keys the
+/// press stands for, as typed first). True when the key was one of these.
+pub fn handle_key(pending: &mut Pending, panel: Option<&mut Panel>, candidates: &[Key]) -> bool {
+    let Some(&key) = candidates.first() else { return false };
     if pending.keys().is_empty() {
         return false;
     }
-    let ctrl = |c| key == Key::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let ctrl = |c| candidates.contains(&Key::new(KeyCode::Char(c), KeyModifiers::CONTROL));
     if key == Key::new(KeyCode::Esc, KeyModifiers::NONE) {
         pending.clear();
     } else if key == Key::new(KeyCode::Backspace, KeyModifiers::NONE) {
@@ -244,19 +246,34 @@ mod tests {
     fn keys_while_pending() {
         let k = |s| Key::parse(s).unwrap();
         let mut pending = Pending::default();
-        assert!(!handle_key(&mut pending, None, k("esc")), "nothing under way: Esc is Esc");
+        assert!(!handle_key(&mut pending, None, &[k("esc")]), "nothing under way: Esc is Esc");
         pending.push(LEADER, Mode::Insert);
         pending.push(k("h"), Mode::Insert);
-        assert!(handle_key(&mut pending, None, k("backspace")));
+        assert!(handle_key(&mut pending, None, &[k("backspace")]));
         assert_eq!(pending.keys(), &[LEADER], "one key back, nothing erased");
-        assert!(!handle_key(&mut pending, None, k("ctrl+d")), "no panel: Ctrl+D is itself");
+        assert!(!handle_key(&mut pending, None, &[k("ctrl+d")]), "no panel: Ctrl+D is itself");
         let mut panel = Panel::default();
-        assert!(handle_key(&mut pending, Some(&mut panel), k("ctrl+d")) && handle_key(&mut pending, Some(&mut panel), k("ctrl+d")));
-        assert!(handle_key(&mut pending, Some(&mut panel), k("ctrl+u")));
+        assert!(handle_key(&mut pending, Some(&mut panel), &[k("ctrl+d")]) && handle_key(&mut pending, Some(&mut panel), &[k("ctrl+d")]));
+        assert!(handle_key(&mut pending, Some(&mut panel), &[k("ctrl+u")]));
         assert_eq!(panel.page, 1);
-        assert!(!handle_key(&mut pending, Some(&mut panel), k("m")), "other keys go on to the keymap");
-        assert!(handle_key(&mut pending, Some(&mut panel), k("esc")));
+        assert!(!handle_key(&mut pending, Some(&mut panel), &[k("m")]), "other keys go on to the keymap");
+        assert!(handle_key(&mut pending, Some(&mut panel), &[k("esc")]));
         assert!(pending.keys().is_empty(), "Esc cancels (and does nothing else)");
+    }
+
+    #[test]
+    fn pages_turn_on_ctrl_d_and_ctrl_u_in_a_cyrillic_layout() {
+        let k = |s| Key::parse(s).unwrap();
+        let mut pending = Pending::default();
+        pending.push(LEADER, Mode::Normal);
+        let mut panel = Panel::default();
+        // Ctrl+в is Ctrl+d, Ctrl+г is Ctrl+u (the candidates of the press).
+        assert!(handle_key(&mut pending, Some(&mut panel), &[k("ctrl+в"), k("ctrl+d")]));
+        assert_eq!(panel.page, 1);
+        assert!(handle_key(&mut pending, Some(&mut panel), &[k("ctrl+г"), k("ctrl+u")]));
+        assert_eq!(panel.page, 0);
+        assert!(!handle_key(&mut pending, Some(&mut panel), &[k("ctrl+в")]), "off: Ctrl+в is itself");
+        assert_eq!(pending.keys(), &[LEADER]);
     }
 
     #[test]

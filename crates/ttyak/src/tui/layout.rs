@@ -78,6 +78,15 @@ pub fn candidates(ev: &KeyEvent, enabled: bool, plain_text_blocked: bool) -> Vec
     out
 }
 
+/// The press as the US key at its position when it stands for one (see [`candidates`]), else as typed: for the
+/// screens before the TUI, which compare keys without a keymap (nothing there binds a Cyrillic key).
+pub fn as_us(ev: &KeyEvent, enabled: bool, plain_text_blocked: bool) -> KeyEvent {
+    match candidates(ev, enabled, plain_text_blocked).get(1) {
+        Some(us) => KeyEvent { code: us.code, modifiers: us.mods, ..*ev },
+        None => *ev,
+    }
+}
+
 /// The US key a press stands for besides itself (see [`candidates`]).
 fn translation(ev: &KeyEvent, enabled: bool, plain_text_blocked: bool) -> Option<Key> {
     let KeyCode::Char(c) = ev.code else { return None };

@@ -198,9 +198,10 @@ impl Menu {
         Menu { target: Target::Opener(message), run_keys: vec![None; items.len()], items, selected, at, area: Rect::default(), things }
     }
 
-    /// The item `key` runs in the open menu, if any.
-    pub fn item_for_key(&self, key: Key) -> Option<Item> {
-        self.run_keys.iter().position(|k| *k == Some(key)).and_then(|n| self.items.get(n)).map(|i| i.0)
+    /// The item a press runs in the open menu, if any: the first of the keys it stands for (as typed, then the US key
+    /// at its position in a Cyrillic layout) that is an item's key.
+    pub fn item_for_key(&self, candidates: &[Key]) -> Option<Item> {
+        candidates.iter().find_map(|key| self.run_keys.iter().position(|k| *k == Some(*key))).and_then(|n| self.items.get(n)).map(|i| i.0)
     }
 
     pub fn move_by(&mut self, delta: isize) {
@@ -289,7 +290,10 @@ mod tests {
             let open = m.items.iter().find(|i| i.0 == Item::Do(Action::Open)).unwrap();
             assert_eq!((open.1.as_str(), open.2.as_str()), ("open a link, picture, video or snippet (a list when there are several)", "␣o"), "the messages' own: {shown:?}");
             let key = |s: &str| super::super::keymap::Key::parse(s).unwrap();
-            assert_eq!((m.item_for_key(key("r")), m.item_for_key(key("o")), m.item_for_key(key("U"))), (Some(Item::Do(Action::React)), Some(Item::Do(Action::Open)), Some(Item::Do(Action::MarkUnread))));
+            assert_eq!((m.item_for_key(&[key("r")]), m.item_for_key(&[key("o")]), m.item_for_key(&[key("U")])), (Some(Item::Do(Action::React)), Some(Item::Do(Action::Open)), Some(Item::Do(Action::MarkUnread))));
+            // In a Cyrillic layout: `к` is the `r` key.
+            assert_eq!(m.item_for_key(&[key("к"), key("r")]), Some(Item::Do(Action::React)));
+            assert_eq!(m.item_for_key(&[key("к")]), None, "off: itself only");
             // A reply there is not marked unread.
             let reply = Menu::new(Target::Message(at(shown)), (0, 0), &keys, Offers { reply: true, ..all }, false, false, false);
             assert!(!reply.items.iter().any(|i| i.0 == Item::Do(Action::MarkUnread)), "{shown:?}");
@@ -307,17 +311,17 @@ mod tests {
         let react = m.items.iter().find(|i| i.0 == Item::Do(Action::React)).unwrap();
         assert_eq!(react.2, "␣r", "the key column shows the sequence");
         let key = |s: &str| super::super::keymap::Key::parse(s).unwrap();
-        assert_eq!(m.item_for_key(key("r")), Some(Item::Do(Action::React)));
-        assert_eq!(m.item_for_key(key("T")), Some(Item::Do(Action::ThreadHuddle)), "␣hT: its last key");
-        assert_eq!(m.item_for_key(key("x")), None);
+        assert_eq!(m.item_for_key(&[key("r")]), Some(Item::Do(Action::React)));
+        assert_eq!(m.item_for_key(&[key("T")]), Some(Item::Do(Action::ThreadHuddle)), "␣hT: its last key");
+        assert_eq!(m.item_for_key(&[key("x")]), None);
         // The menu's own keys keep their menu meaning (Enter chooses, though it opens the thread).
         for own in ["up", "down", "enter", "space", "esc", "q", "j", "k"] {
-            assert_eq!(m.item_for_key(key(own)), None, "{own}");
+            assert_eq!(m.item_for_key(&[key(own)]), None, "{own}");
         }
         let conversation = Menu::new(Target::Conversation, (0, 0), &keys, all, true, false, false);
         let shown: Vec<&str> = conversation.items.iter().map(|i| i.2.as_str()).collect();
         assert_eq!(shown, ["Enter", "␣s", "␣m", "␣d", "␣M", "␣cu", "␣y", "␣l"]);
-        assert_eq!((conversation.item_for_key(key("d")), conversation.item_for_key(key("l"))), (Some(Item::Details), Some(Item::Leave)));
+        assert_eq!((conversation.item_for_key(&[key("d")]), conversation.item_for_key(&[key("l")])), (Some(Item::Details), Some(Item::Leave)));
     }
 
     #[test]

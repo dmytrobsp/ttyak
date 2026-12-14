@@ -100,6 +100,7 @@ fn raw_mode() -> Result<Restore<impl FnOnce()>> {
 /// told to `resized(width, height)`, with the cursor at the start of the line under the screen.
 pub async fn watch(before: Baseline, keys: &Keys, resized: &mut dyn FnMut(u16, u16) -> Result<()>) -> Result<Option<Vec<Group>>> {
     let _raw = raw_mode()?;
+    let by_position = crate::tui::keymap::user_by_position();
     let mut events = EventStream::new();
     let found = look_for(&before, keys);
     tokio::pin!(found);
@@ -110,7 +111,7 @@ pub async fn watch(before: Baseline, keys: &Keys, resized: &mut dyn FnMut(u16, u
             groups = &mut found => break Ok(Some(groups)),
             _ = &mut give_up => break Ok(None),
             ev = events.next() => match ev {
-                Some(Ok(Event::Key(k))) if k.kind != KeyEventKind::Release && (k.code == KeyCode::Esc || (k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL))) => break Ok(None),
+                Some(Ok(Event::Key(k))) if k.kind != KeyEventKind::Release && ends_the_wait(&k, by_position) => break Ok(None),
                 Some(Ok(Event::Resize(w, h))) => {
                     if let Err(e) = resized(w, h) {
                         break Err(e);
@@ -126,6 +127,12 @@ pub async fn watch(before: Baseline, keys: &Keys, resized: &mut dyn FnMut(u16, u
         tracing::debug!("after the wait: {e:#}");
     }
     end
+}
+
+/// Esc or Ctrl+C (Ctrl+С in a Cyrillic layout, with shortcuts by position on).
+fn ends_the_wait(k: &crossterm::event::KeyEvent, by_position: bool) -> bool {
+    let k = crate::tui::layout::as_us(k, by_position, true);
+    k.code == KeyCode::Esc || k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL)
 }
 
 /// Drops `events` and takes the wake-up its drop leaves behind. crossterm's `EventStream` wakes the terminal's reader
@@ -347,5 +354,16 @@ mod tests {
     #[test]
     fn the_wait_is_short_ticks_for_ten_minutes() {
         assert_eq!((TICK, GIVE_UP), (std::time::Duration::from_secs(2), std::time::Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn ctrl_c_and_esc_end_the_wait_in_any_layout() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |c: char, mods| KeyEvent::new(KeyCode::Char(c), mods);
+        assert!(ends_the_wait(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), true));
+        assert!(ends_the_wait(&key('c', KeyModifiers::CONTROL), true));
+        assert!(ends_the_wait(&key('с', KeyModifiers::CONTROL), true), "Ctrl+С in a Cyrillic layout");
+        assert!(!ends_the_wait(&key('с', KeyModifiers::NONE), true));
+        assert!(!ends_the_wait(&key('с', KeyModifiers::CONTROL), false), "off: Ctrl+С is itself");
     }
 }

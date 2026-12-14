@@ -3374,6 +3374,13 @@ impl App {
         self.save_keys(&change);
     }
 
+    /// The key a press records in F6 → Keys: the US key at its position in a Russian or Ukrainian layout (`й` records
+    /// `q`, so the binding works in both layouts), else as typed.
+    fn record_as(&self, k: &crossterm::event::KeyEvent) -> Key {
+        let candidates = super::layout::candidates(k, self.keys.by_position, false);
+        candidates.last().copied().unwrap_or_else(|| Key::from_event(k))
+    }
+
     /// End a recording once its pause is over (at the top of the loop).
     fn sync_recording(&mut self, now: std::time::Instant) {
         if let Some(r) = self.prefs.as_mut().and_then(|p| p.recording.as_mut()) {
@@ -3551,6 +3558,12 @@ impl App {
         let Some(p) = self.prefs.as_mut() else { return };
         (p.saved, p.clicked) = (None, None);
         let field = p.selected_field(&self.keys);
+        // Shortcuts by key position: written to keys.toml, read on the next key.
+        if field == Some(super::prefs::Field::ByPosition) {
+            let change = super::prefs::by_position_change(&self.keys);
+            self.save_keys(&change);
+            return;
+        }
         // A group's name: written to keys.toml.
         if let Some(super::prefs::Field::GroupHeader(_)) = field {
             if let Some(change) = p.group_edit(&self.keys) {
@@ -4259,12 +4272,12 @@ impl App {
         let typed = Key::from_event(k);
         // Backspace goes back a key, unless the sequence binds it (`^␣ Backspace` clears the box).
         let bound = k.code == crossterm::event::KeyCode::Backspace && k.modifiers.is_empty() && !super::which_key::backspace_goes_back(&self.keys, &self.active_contexts(), mode, self.pending.keys());
-        if !bound && super::which_key::handle_key(&mut self.pending, self.which_key.as_mut(), typed) {
+        let candidates = self.candidates(k);
+        if !bound && super::which_key::handle_key(&mut self.pending, self.which_key.as_mut(), &candidates) {
             self.clear_note();
             self.pending_since = Some(std::time::Instant::now());
             return true;
         }
-        let candidates = self.candidates(k);
         let (resolved, key) = self.keys.press_any(&self.active_contexts(), mode, self.pending.keys(), &candidates);
         if clears_note(&resolved, !self.pending.keys().is_empty()) {
             self.clear_note();
@@ -5840,7 +5853,7 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
     }
     match ev {
         Event::Key(k) if k.kind != KeyEventKind::Release && app.menu.is_some() => {
-            let action = app.action_in(Context::Menu, &k);
+            let (action, candidates) = (app.action_in(Context::Menu, &k), app.candidates(k));
             let Some(m) = app.menu.as_mut() else { return true };
             match action {
                 Some(Action::Up) => m.move_by(-1),
@@ -5849,7 +5862,7 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 Some(Action::Close) => app.menu = None,
                 // An item's own key runs it (`r` for the `␣r` shown beside it).
                 _ => {
-                    if let Some(n) = m.item_for_key(Key::from_event(k)).and_then(|item| m.items.iter().position(|i| i.0 == item)) {
+                    if let Some(n) = m.item_for_key(&candidates).and_then(|item| m.items.iter().position(|i| i.0 == item)) {
                         m.selected = n;
                         app.run_menu();
                     }
@@ -5940,7 +5953,10 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 _ => {}
             }
         }
-        Event::Key(k) if k.kind != KeyEventKind::Release && app.prefs.as_ref().is_some_and(|p| p.recording.is_some()) => app.record_key(Key::from_event(&k)),
+        Event::Key(k) if k.kind != KeyEventKind::Release && app.prefs.as_ref().is_some_and(|p| p.recording.is_some()) => {
+            let key = app.record_as(&k);
+            app.record_key(key);
+        }
         Event::Key(k) if k.kind != KeyEventKind::Release && app.prefs.as_ref().is_some_and(|p| p.picker.is_some()) => app.theme_picker_key(&k),
         Event::Key(k) if k.kind != KeyEventKind::Release && app.prefs.as_ref().is_some_and(|p| p.editing.is_some()) => {
             let action = app.action_in(Context::TextField, &k);
@@ -5999,6 +6015,7 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                     }
                     Some(Field::Leader) => app.save_keys(&Change::Leader(None)),
                     Some(Field::InsertLeader) => app.save_keys(&Change::InsertLeader(None)),
+                    Some(Field::ByPosition) => app.save_keys(&Change::ByPosition(None)),
                     _ => {}
                 },
                 _ => {}
@@ -13812,5 +13829,31 @@ mod tests {
         type_key(&mut app, 'c');
         type_key(&mut app, '1');
         assert_eq!(app.status, "␣c1 is not bound here");
+    }
+
+    #[tokio::test]
+    async fn recording_a_cyrillic_key_records_the_us_key() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, _net) = test_app();
+        let key = |s: &str| super::Key::parse(s).unwrap();
+        // So the binding works in both layouts (to bind `й` itself, keys.toml).
+        assert_eq!(app.record_as(&KeyEvent::new(KeyCode::Char('й'), KeyModifiers::NONE)), key("q"));
+        assert_eq!(app.record_as(&KeyEvent::new(KeyCode::Char('в'), KeyModifiers::CONTROL)), key("ctrl+d"));
+        assert_eq!(app.record_as(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)), key("x"));
+        app.keys.by_position = false;
+        assert_eq!(app.record_as(&KeyEvent::new(KeyCode::Char('й'), KeyModifiers::NONE)), key("й"), "off: as typed");
+    }
+
+    #[tokio::test]
+    async fn the_switch_off_leaves_every_key_as_typed() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, _net) = with_channels(&["C1"]);
+        app.keys = super::Keymap::load("shortcuts_by_position = false\n").0;
+        let ctrl = KeyEvent::new(KeyCode::Char('й'), KeyModifiers::CONTROL).with_base_layout_code(Some(KeyCode::Char('q')), false);
+        assert_eq!(app.candidates(&ctrl), [super::Key::parse("ctrl+й").unwrap()]);
+        assert_eq!(app.resolve(&ctrl), super::Resolved::None, "no quit");
+        // F6's switch applies to the next press: no restart.
+        app.keys.by_position = true;
+        assert_eq!(app.resolve(&ctrl), super::Resolved::Action(super::Context::Global, super::Action::Quit));
     }
 }

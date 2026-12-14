@@ -915,6 +915,9 @@ fn normal_only(action: Action) -> bool {
 /// The icon of a group that has none of its own.
 const GROUP_ICON: &str = "📁";
 
+/// keys.toml's switch for shortcuts by key position (top level, next to the leaders; on when absent).
+pub const BY_POSITION: &str = "shortcuts_by_position";
+
 /// The leaders when keys.toml does not set them: Space and Ctrl+Space.
 fn default_leaders() -> (Key, Key) {
     (Key::new(KeyCode::Char(' '), KeyModifiers::NONE), Key::new(KeyCode::Char(' '), KeyModifiers::CONTROL))
@@ -951,6 +954,11 @@ impl Keymap {
                 None => {}
             }
         }
+        match table.get(BY_POSITION) {
+            Some(toml::Value::Boolean(on)) => map.by_position = *on,
+            Some(_) => warnings.push(format!("keys.toml: {BY_POSITION} must be true or false")),
+            None => {}
+        }
         if let (Some(leader), None) = (map.leader, map.insert_leader) {
             if leader.is_text() {
                 warnings.push(format!("keys.toml: insert_leader is empty and the leader {} types text, so typing and dialogs have no leader (the huddle keys while typing, the profile card's huddle and VIP can't be reached); set insert_leader to a key with Ctrl/Alt", leader.label()));
@@ -959,7 +967,7 @@ impl Keymap {
         // Overrides: (context, action name) → key strings.
         let mut overrides: HashMap<(Context, String), Vec<String>> = HashMap::new();
         for (name, value) in &table {
-            if name == "leader" || name == "insert_leader" {
+            if name == "leader" || name == "insert_leader" || name == BY_POSITION {
                 continue;
             }
             if name == "groups" || name == "labels" {
@@ -1612,6 +1620,13 @@ impl Keymap {
 /// Where the user's bindings live: `keys.toml` next to the profiles.
 pub fn config_path() -> Option<std::path::PathBuf> {
     slack_core::session::project_dirs().map(|d| d.config_dir().join("keys.toml"))
+}
+
+/// The user's switch for shortcuts by key position, for the screens before the TUI (on unless keys.toml turns it
+/// off, or when it can't be read).
+pub fn user_by_position() -> bool {
+    let text = config_path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    text.parse::<toml::Table>().ok().and_then(|t| t.get(BY_POSITION).and_then(toml::Value::as_bool)).unwrap_or(true)
 }
 
 /// The user's keymap: defaults plus `keys.toml` if there is one.
@@ -2391,5 +2406,22 @@ mod tests {
         assert_eq!(map.press_any(&[Context::Sidebar, Context::Global], Mode::Normal, &[LEADER], &[cyr, lat]), (Resolved::Pending, lat), "the US key, stored for the next press");
         assert_eq!(map.press_any(&[Context::Sidebar, Context::Global], Mode::Normal, &[], &[k("space"), k("space")]), (Resolved::Pending, LEADER));
         assert_eq!(map.press_any(&[Context::Sidebar, Context::Global], Mode::Normal, &[], &[k("ч")]), (Resolved::None, k("ч")), "nothing: the typed key");
+    }
+
+    #[test]
+    fn the_switch_is_on_by_default_and_read_from_keys_toml() {
+        assert!(Keymap::load("").0.by_position, "absent: on");
+        let (map, warnings) = Keymap::load("shortcuts_by_position = false\n[messages]\nreact = \"r\"\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(!map.by_position);
+        assert!(Keymap::load("shortcuts_by_position = true\n").0.by_position);
+        let (map, warnings) = Keymap::load("shortcuts_by_position = \"no\"\n");
+        assert!(map.by_position, "a bad value keeps the default");
+        assert_eq!(warnings, ["keys.toml: shortcuts_by_position must be true or false"]);
+        // Off, a press stands only for itself (neither the table nor the terminal's base key).
+        let off = Keymap::load("shortcuts_by_position = false\n").0;
+        let ctrl = KeyEvent::new(KeyCode::Char('й'), KeyModifiers::CONTROL).with_base_layout_code(Some(KeyCode::Char('q')), false);
+        assert_eq!(steps(&off, &[Context::Composer, Context::Global], Mode::Insert, true, &[ctrl]), Resolved::None);
+        assert_eq!(steps(&Keymap::load("").0, &[Context::Composer, Context::Global], Mode::Insert, true, &[ctrl]), Resolved::Action(Context::Global, Action::Quit));
     }
 }
