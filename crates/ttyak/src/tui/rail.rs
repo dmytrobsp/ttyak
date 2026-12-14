@@ -1,7 +1,7 @@
 //! The workspace rail (with two or more workspaces): a tile per workspace left of the
 //! sidebar — its initials in its own colour, the shown one marked (a full accent bar `▌`; a thin dim one `▎`
-//! beside another with unread messages), in its bottom-right corner what needs you there (two cells: ` 3`, `9+`) — and a
-//! click on one switches, as Alt+1…9 do.
+//! beside another with unread messages), in its bottom-right corner what needs you there (two cells: ` 3`, `9+`) —
+//! and a click on one switches, as Alt+1…9 do.
 
 use std::collections::{HashMap, HashSet};
 
@@ -22,8 +22,8 @@ use super::others::Badge;
 pub const WIDTH: u16 = 6;
 
 /// Draw the rail in `area`: a workspace's logo over its tile where it has one and the
-/// terminal draws pictures, else its initials; a signed-out one (`signed_out`) dim, with `⊘`
-/// in the corner where a count would go. Returns each workspace's tile (for clicks) and the logos to load.
+/// terminal draws pictures, else its initials; a signed-out one (`signed_out`) dim, with `⊘` in the corner
+/// where a count would go. Returns each workspace's tile (for clicks) and the logos to load.
 #[allow(clippy::too_many_arguments)]
 pub fn draw(f: &mut Frame, area: Rect, labels: &[String], shown: usize, badges: &HashMap<usize, Badge>, logos: &HashMap<usize, File>, media: &Media, signed_out: &HashSet<usize>) -> (Vec<Rect>, Vec<(File, (u16, u16))>) {
     let p = super::theme::p();
@@ -48,20 +48,22 @@ pub fn draw(f: &mut Frame, area: Rect, labels: &[String], shown: usize, badges: 
             Some(Badge { attention: n, .. }) if *n > 0 => Some((if *n > 9 { "9+".to_string() } else { format!(" {n}") }, Style::default().fg(p.badge_fg).bg(p.badge_bg).add_modifier(Modifier::BOLD))),
             _ => None,
         };
+        // Alt+digit reaches only 1…9: a tile numbered 10 or more shows no number under a badge (not a cut one).
+        let number = if i >= 9 && matches!(corner, Some((ref t, _)) if t != "⊘") { String::new() } else { (i + 1).to_string() };
         let lines = vec![
             Line::from(vec![marker.clone(), Span::styled(format!(" {} ", super::messages::initials(team)), tile)]),
-            Line::from(vec![marker, Span::styled(format!(" {:<3}", i + 1), tile.remove_modifier(Modifier::BOLD))]),
+            Line::from(vec![marker, Span::styled(format!(" {number:<3}"), tile.remove_modifier(Modifier::BOLD))]),
         ];
         let rows = Rect { x: area.x, y, width: area.width, height: 2 };
         f.render_widget(Paragraph::new(lines), rows);
         let tile = Rect { x: area.x + 1, y, width: 4, height: 2 };
         // The initials stand in while the logo loads.
-        let mut picture = None;
+        let mut picture = false;
         if let Some(logo) = logos.get(&i).filter(|_| media.graphics() && !out) {
             match media.thumbs.get(&logo.id) {
                 Some(Thumb::Ready(proto)) => {
                     f.render_widget(SlicedImage::new(proto, SignedPosition { x: 0, y: 0 }), tile);
-                    picture = Some(f.buffer_mut()[(tile.x, tile.y)].symbol().to_string());
+                    picture = true;
                 }
                 Some(_) => {}
                 None => wanted.push((logo.clone(), super::media::AVATAR_SIZE_LARGE)),
@@ -73,14 +75,10 @@ pub fn draw(f: &mut Frame, area: Rect, labels: &[String], shown: usize, badges: 
             let buf = f.buffer_mut();
             for (k, ch) in text.chars().enumerate() {
                 let cell = &mut buf[(tile.right() - w + k as u16, tile.bottom() - 1)];
-                cell.set_symbol(ch.encode_utf8(&mut [0; 4])).set_style(style).set_diff_option(CellDiffOption::default());
-                // Sixel and iTerm2 send the picture once, at its first cell, and wipe the cells under it: the badge
-                // has to be sent again after it. An invisible mark of the picture's data in the cell makes the
-                // diff see a change whenever the picture is sent again.
-                if let Some(data) = &picture {
-                    let h = data.bytes().fold(0xcbf29ce4_u32, |h, b| (h ^ b as u32).wrapping_mul(0x01000193));
-                    cell.underline_color = Color::Rgb((h >> 16) as u8, (h >> 8) as u8, h as u8);
-                }
+                cell.set_symbol(ch.encode_utf8(&mut [0; 4])).set_style(style);
+                // Sixel and iTerm2 send the picture once, at its first cell, and wipe the cells under it (the
+                // skip they were given is undone): the badge must be written again whenever the picture is sent.
+                cell.set_diff_option(if picture { CellDiffOption::AlwaysUpdate } else { CellDiffOption::default() });
             }
         }
         tiles.push(tile);
@@ -209,38 +207,52 @@ mod tests {
             let p = super::super::theme::p();
             let c = corner(buf);
             assert_eq!(format!("{}{}", c[0].symbol(), c[1].symbol()), " 3", "{kind:?}: the badge after the picture");
-            assert!(c.iter().all(|c| c.bg == p.badge_bg && c.fg == p.badge_fg && c.diff_option == ratatui::buffer::CellDiffOption::default()), "{kind:?}");
+            assert!(c.iter().all(|c| c.bg == p.badge_bg && c.fg == p.badge_fg && c.diff_option == ratatui::buffer::CellDiffOption::AlwaysUpdate), "{kind:?}");
             let (left, black) = (&buf[(1, 5)], Color::Rgb(0, 0, 0));
             assert!(left.symbol().contains('\u{10EEEE}') || left.bg == black, "{kind:?}: the picture is drawn left of it");
         }
-        // Sixel and iTerm2 send the picture at its first cell and wipe the cells under it: the corner's cells must
-        // differ from the frame before whenever the picture is sent, so the diff writes them again after it.
+        // Sixel and iTerm2 send the picture at its first cell and wipe the cells under it: the diff from the frame
+        // before must contain the badge's cells whenever the picture is on screen, so it is written after it.
         for kind in [ProtocolType::Sixel, ProtocolType::Iterm2] {
             let mut picker = Picker::halfblocks();
             picker.set_protocol_type(kind);
             let mut media = Media::with(picker.clone());
             let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(WIDTH, 8)).unwrap();
-            terminal.draw(|f| { draw(f, f.area(), &labels, 0, &badges, &logos, &media, &HashSet::new()); }).unwrap();
-            let before = corner(terminal.backend().buffer());
-            assert_eq!(format!("{}{}", before[0].symbol(), before[1].symbol()), " 3", "{kind:?}: over the initials");
+            let mut frame = |media: &Media| {
+                let before = terminal.backend().buffer().clone();
+                terminal.draw(|f| { draw(f, f.area(), &labels, 0, &badges, &logos, media, &HashSet::new()); }).unwrap();
+                let after = terminal.backend().buffer().clone();
+                let drawn: Vec<(u16, u16)> = before.diff(&after).iter().map(|(x, y, _)| (*x, *y)).collect();
+                (after, drawn)
+            };
+            let (initials, _) = frame(&media);
+            assert_eq!(format!("{}{}", initials[(3, 5)].symbol(), initials[(4, 5)].symbol()), " 3", "{kind:?}: over the initials");
+            assert_eq!(initials[(3, 5)].diff_option, ratatui::buffer::CellDiffOption::default());
             media.thumbs.insert("avatar:team:T2".into(), Thumb::Ready(picture(&picker)));
-            terminal.draw(|f| { draw(f, f.area(), &labels, 0, &badges, &logos, &media, &HashSet::new()); }).unwrap();
-            let sent = corner(terminal.backend().buffer());
-            assert_eq!(format!("{}{}", sent[0].symbol(), sent[1].symbol()), " 3", "{kind:?}: the badge after the picture");
-            assert_ne!(sent, before, "{kind:?}: the picture is sent, so the badge is too");
-            // Not sent again with the same picture, nor the badge.
-            terminal.draw(|f| { draw(f, f.area(), &labels, 0, &badges, &logos, &media, &HashSet::new()); }).unwrap();
-            assert_eq!(corner(terminal.backend().buffer()), sent, "{kind:?}: a frame like the last changes nothing");
-            // Another picture (a new logo): sent again, the badge with it.
-            let mut other = picker.clone();
-            other.set_protocol_type(kind);
-            let font = picker.font_size();
-            let mut img = image::DynamicImage::new_rgb8(4 * font.width as u32, 2 * font.height as u32);
-            image::imageops::colorops::invert(&mut img);
-            let proto = ratatui_image::sliced::SlicedProtocol::new(&other, image::DynamicImage::ImageRgb8(image::ImageBuffer::from_pixel(img.width(), img.height(), image::Rgb([200, 30, 30]))), Some(ratatui::layout::Size::new(4, 2))).unwrap();
+            let (sent, drawn) = frame(&media);
+            assert_eq!(format!("{}{}", sent[(3, 5)].symbol(), sent[(4, 5)].symbol()), " 3", "{kind:?}: the badge after the picture");
+            assert!(drawn.contains(&(1, 4)), "{kind:?}: the picture is sent");
+            assert!(drawn.contains(&(3, 5)) && drawn.contains(&(4, 5)), "{kind:?}: and the badge with it: {drawn:?}");
+            assert!(drawn.iter().position(|&c| c == (1, 4)) < drawn.iter().position(|&c| c == (3, 5)), "{kind:?}: after it");
+            assert_eq!(sent[(3, 5)].diff_option, ratatui::buffer::CellDiffOption::AlwaysUpdate, "{kind:?}");
+            // The picture changes: sent again, the badge with it.
+            let img = image::DynamicImage::ImageRgb8(image::ImageBuffer::from_pixel(4 * picker.font_size().width as u32, 2 * picker.font_size().height as u32, image::Rgb([200, 30, 30])));
+            let proto = ratatui_image::sliced::SlicedProtocol::new(&picker, img, Some(ratatui::layout::Size::new(4, 2))).unwrap();
             media.thumbs.insert("avatar:team:T2".into(), Thumb::Ready(proto));
-            terminal.draw(|f| { draw(f, f.area(), &labels, 0, &badges, &logos, &media, &HashSet::new()); }).unwrap();
-            assert_ne!(corner(terminal.backend().buffer()), sent, "{kind:?}: a new picture is sent again, so is the badge");
+            let (_, drawn) = frame(&media);
+            assert!(drawn.contains(&(1, 4)) && drawn.contains(&(3, 5)) && drawn.contains(&(4, 5)), "{kind:?}: a new picture: {drawn:?}");
         }
+    }
+
+    #[test]
+    fn a_tile_numbered_ten_or_more_shows_no_number_under_a_badge() {
+        let labels: Vec<String> = (1..=10).map(|n| format!("Space {n}")).collect();
+        let badges = HashMap::from([(9, Badge { attention: 2, unread: true }), (8, Badge { attention: 2, unread: true })]);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(WIDTH, 31)).unwrap();
+        terminal.draw(|f| { draw(f, f.area(), &labels, 0, &badges, &HashMap::new(), &Media::with(ratatui_image::picker::Picker::halfblocks()), &HashSet::new()); }).unwrap();
+        let buf = terminal.backend().buffer();
+        assert_eq!(row(buf, 2 + 8 * 3), "▎ 9 2 ", "nine: its number, then the badge");
+        assert_eq!(row(buf, 2 + 9 * 3), "▎   2 ", "ten: no number (not a cut one), the badge");
+        assert_eq!(row(buf, 1 + 9 * 3), "▎ S1  ".replace("S1", "S1"), "its initials stay");
     }
 }
