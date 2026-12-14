@@ -1647,6 +1647,21 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_shift_letter_is_its_own_key_under_alternate_keys() {
+        // With flag 4 a kitty-protocol terminal sends Ctrl+Shift+a as `CSI 97:65;6u`: crossterm puts the shifted
+        // key into the code and drops Shift, so the key is Ctrl+A, apart from Ctrl+a.
+        let (map, warnings) = Keymap::load("[global]\njump_to = \"ctrl+shift+a\"\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let ev = KeyEvent::new(KeyCode::Char('A'), KeyModifiers::CONTROL);
+        assert_eq!(one(&map, Context::Global, &[], Key::from_event(&ev)), Resolved::Action(Context::Global, Action::Switcher));
+        let plain = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        assert_ne!(one(&map, Context::Global, &[], Key::from_event(&plain)), Resolved::Action(Context::Global, Action::Switcher));
+        // Under flag 1 alone it came as `CSI 97;6u`, Char('a') with Ctrl and Shift, which is Ctrl+a.
+        let old = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+        assert_eq!(Key::from_event(&old), Key::from_event(&plain));
+    }
+
+    #[test]
     fn the_activity_view_s_tabs_and_filter() {
         let (map, _) = Keymap::load("");
         let at = |key: &str| map.resolve(&[Context::Activity, Context::Global], Mode::Normal, &[], k(key));
