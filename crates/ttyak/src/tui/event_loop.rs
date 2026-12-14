@@ -4223,7 +4223,19 @@ impl App {
 
     /// What a key press means now (after any pending keys).
     fn resolve(&self, k: &crossterm::event::KeyEvent) -> Resolved {
-        self.keys.resolve(&self.active_contexts(), self.mode(), self.pending.keys(), Key::from_event(k))
+        self.keys.press_any(&self.active_contexts(), self.mode(), self.pending.keys(), &self.candidates(k)).0
+    }
+
+    /// The keys a press stands for: as typed, then the US key at its position in a Russian or Ukrainian layout
+    /// (unless keys.toml turns that off); a plain letter that starts nothing while typing is only itself.
+    fn candidates(&self, k: &crossterm::event::KeyEvent) -> Vec<Key> {
+        super::layout::candidates(k, self.keys.by_position, self.typing() && self.pending.keys().is_empty())
+    }
+
+    /// Whether keys type text where they go now: the composer, a dialog's text field, the switcher, search, the
+    /// pickers, the key list's filter, the save dialog's folder, the mover's new name.
+    fn typing(&self) -> bool {
+        self.mode() == Mode::Insert || self.overlay().is_some_and(Context::types_text) || self.prefs.as_ref().is_some_and(|p| p.filter_focused) || self.save.as_ref().is_some_and(|d| d.editing) || self.mover.as_ref().is_some_and(|m| m.naming.is_some())
     }
 
     /// Drop the status bar's message (a command key was pressed), unless work it names goes on.
@@ -4252,7 +4264,8 @@ impl App {
             self.pending_since = Some(std::time::Instant::now());
             return true;
         }
-        let (resolved, key) = self.keys.press(&self.active_contexts(), mode, self.pending.keys(), typed);
+        let candidates = self.candidates(k);
+        let (resolved, key) = self.keys.press_any(&self.active_contexts(), mode, self.pending.keys(), &candidates);
         if clears_note(&resolved, !self.pending.keys().is_empty()) {
             self.clear_note();
         }
@@ -4266,8 +4279,14 @@ impl App {
             Resolved::None if !self.pending.keys().is_empty() => {
                 let mut seq = self.pending.typed().to_vec();
                 seq.push(typed);
+                // The key had a translation: the sequence as looked up too (`␣ с ч (c x)`).
+                let looked_up = candidates.get(1).map(|us| {
+                    let mut seq: Vec<Key> = self.pending.keys().iter().copied().filter(|k| *k != super::keymap::LEADER).collect();
+                    seq.push(*us);
+                    format!(" ({})", self.keys.show(&seq))
+                });
                 self.pending.clear();
-                self.status = format!("{} is not bound here", self.keys.show(&seq));
+                self.status = format!("{}{} is not bound here", self.keys.show(&seq), looked_up.unwrap_or_default());
                 true
             }
             Resolved::None => false,
@@ -4293,7 +4312,7 @@ impl App {
 
     /// The action of a key press in `context` alone (after any pending keys), if any.
     fn action_in(&self, context: Context, k: &crossterm::event::KeyEvent) -> Option<Action> {
-        match self.keys.resolve(&[context], self.mode(), self.pending.keys(), Key::from_event(k)) {
+        match self.keys.press_any(&[context], self.mode(), self.pending.keys(), &self.candidates(k)).0 {
             Resolved::Action(_, a) => Some(a),
             Resolved::Pending | Resolved::None => None,
         }
@@ -7854,7 +7873,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
         note,
         update: app.update_available.as_ref().filter(|_| app.update_pill).map(|l| l.version.to_string()),
     };
-    let showcmd = app.keys.show(app.pending.typed());
+    let showcmd = app.keys.show(&app.pending.shown());
     let line = super::status::line(pill, &info, &showcmd, &hints, status.width);
     // The update pill ends the line when it is shown.
     app.update_pill_area = match line.spans.last().filter(|s| info.update.is_some() && s.content.contains('⬆')) {
@@ -13697,5 +13716,101 @@ mod tests {
         assert!(!app.messages.jump_to_new, "the view stays yours");
         drawn(&mut app);
         assert_eq!(app.messages.selected, picked);
+    }
+
+    /// `c` (no Ctrl/Alt), as the terminal sends it, through the whole key path (sequences held).
+    fn type_key(app: &mut super::App, c: char) {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let mods = if c.is_uppercase() { KeyModifiers::SHIFT } else { KeyModifiers::NONE };
+        assert!(super::handle_terminal(app, Event::Key(KeyEvent::new(KeyCode::Char(c), mods))));
+    }
+
+    #[tokio::test]
+    async fn cyrillic_letters_typed_into_each_text_field_stay_letters_and_fire_nothing() {
+        use super::super::sections::MovePicker;
+        use super::Focus;
+        // (target, open it, what was typed into it)
+        type Open = fn(&mut super::App);
+        type Text = fn(&super::App) -> String;
+        let targets: [(&str, Open, Text); 7] = [
+            ("composer", |a| a.focus = Focus::Composer, |a| a.composer.text()),
+            ("switcher", |a| a.switcher = Some(Default::default()), |a| a.switcher.as_ref().unwrap().query.clone()),
+            ("search", |a| a.search = Some(Default::default()), |a| a.search.as_ref().unwrap().query.clone()),
+            ("picker", |a| a.picker = Some((Default::default(), "C1".into(), "1.0".into())), |a| a.picker.as_ref().unwrap().0.query.clone()),
+            ("the key list's filter", |a| {
+                let mut p = super::super::prefs::Prefs::default();
+                p.filter_focused = true;
+                a.prefs = Some(p);
+            }, |a| a.prefs.as_ref().unwrap().filter.clone()),
+            ("the save folder", |a| {
+                let mut d = super::super::save::SaveDialog::new(vec![slack_core::types::File { id: "F1".into(), name: "a.txt".into(), ..Default::default() }], std::path::Path::new("/tmp/x"));
+                (d.editing, d.folder) = (true, String::new());
+                a.save = Some(d);
+            }, |a| a.save.as_ref().unwrap().folder.clone()),
+            ("the mover's new name", |a| {
+                let mut m = MovePicker::new(&a.ws, "C1".into());
+                m.naming = Some(String::new());
+                a.mover = Some(m);
+            }, |a| a.mover.as_ref().unwrap().naming.clone().unwrap()),
+        ];
+        // Each translates to a default key somewhere (q close, j/k move, a tick all, / filter, G bottom, y yes).
+        let typed = "йоліфП.н";
+        for (name, open, text) in targets {
+            let (mut app, _net) = with_channels(&["C1"]);
+            open(&mut app);
+            let (focus, overlay, current) = (app.focus, app.overlay(), app.current.clone());
+            for c in typed.chars() {
+                type_key(&mut app, c);
+            }
+            assert_eq!(text(&app), typed, "{name}");
+            assert_eq!((app.focus, app.overlay(), app.current.clone(), app.status.as_str()), (focus, overlay, current, ""), "{name}: nothing fired");
+            assert!(app.pending.keys().is_empty(), "{name}: no sequence");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_save_binding_on_a_letter_never_takes_the_folder_fields_text() {
+        // The folder field also looks at the save dialog's keys (Tab completes): a user's `folder = "a"` must not
+        // turn a typed `ф` into a completion.
+        let (mut app, _net) = with_channels(&["C1"]);
+        app.keys = super::Keymap::load("[save]\nfolder = \"a\"\n").0;
+        let mut d = super::super::save::SaveDialog::new(vec![slack_core::types::File { id: "F1".into(), name: "a.txt".into(), ..Default::default() }], std::path::Path::new("/tmp/x"));
+        (d.editing, d.folder) = (true, "/tmp/".into());
+        app.save = Some(d);
+        type_key(&mut app, 'ф');
+        assert_eq!(app.save.as_ref().unwrap().folder, "/tmp/ф");
+        // In the list (not editing) `ф` is the user's `a`: the folder field opens.
+        app.save.as_mut().unwrap().editing = false;
+        type_key(&mut app, 'ф');
+        assert!(app.save.as_ref().unwrap().editing);
+    }
+
+    #[tokio::test]
+    async fn the_save_list_ticks_all_on_a_cyrillic_a() {
+        let (mut app, _net) = with_channels(&["C1"]);
+        let files = vec![slack_core::types::File { id: "F1".into(), name: "a.txt".into(), ..Default::default() }, slack_core::types::File { id: "F2".into(), name: "b.txt".into(), ..Default::default() }];
+        app.save = Some(super::super::save::SaveDialog::new(files, std::path::Path::new("/tmp/x")));
+        let before = format!("{:?}", app.save.as_ref().unwrap().ticked);
+        type_key(&mut app, 'ф');
+        assert_ne!(format!("{:?}", app.save.as_ref().unwrap().ticked), before, "ф is a: tick all / none");
+    }
+
+    #[tokio::test]
+    async fn a_sequence_shows_the_keys_looked_up_and_tells_both_when_unbound() {
+        let (mut app, _net) = with_channels(&["C1"]);
+        type_key(&mut app, ' ');
+        type_key(&mut app, 'с');
+        assert_eq!(app.pending.keys(), [super::super::keymap::LEADER, super::Key::parse("c").unwrap()], "the US key is held");
+        assert_eq!(app.keys.show(&app.pending.shown()), app.keys.show(&[super::Key::parse("space").unwrap(), super::Key::parse("c").unwrap()]), "showcmd: as looked up");
+        let title = super::super::which_key::title(&app.keys, &app.active_contexts(), &app.pending);
+        assert!(title.starts_with(&app.keys.show(&[super::Key::parse("space").unwrap(), super::Key::parse("c").unwrap()])), "{title}");
+        type_key(&mut app, 'ж');
+        assert_eq!(app.status, "␣сж (c;) is not bound here");
+        assert!(app.pending.keys().is_empty());
+        // Without a translation, as before.
+        type_key(&mut app, ' ');
+        type_key(&mut app, 'c');
+        type_key(&mut app, '1');
+        assert_eq!(app.status, "␣c1 is not bound here");
     }
 }

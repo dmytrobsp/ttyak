@@ -815,7 +815,7 @@ pub struct Child {
 pub struct Pending {
     /// As looked up ([`LEADER`] for a leader).
     keys: Vec<Key>,
-    /// As pressed (Space or Ctrl+Space), for the status line.
+    /// As pressed (Space or Ctrl+Space; `с` for a `c` looked up in a Cyrillic layout).
     typed: Vec<Key>,
     mode: Option<Mode>,
 }
@@ -859,6 +859,12 @@ impl Pending {
         &self.typed
     }
 
+    /// The keys as shown (the status line's showcmd, which-key's title): as looked up, so `␣c` in a Cyrillic layout
+    /// matches the list below it; a leader as pressed (Space or Ctrl+Space).
+    pub fn shown(&self) -> Vec<Key> {
+        self.keys.iter().zip(&self.typed).map(|(k, t)| if *k == LEADER { *t } else { *k }).collect()
+    }
+
     /// Drop the sequence once the mode is not the one it was started in (a dialog opened).
     pub fn sync(&mut self, mode: Mode) {
         if self.mode.is_some_and(|m| m != mode) {
@@ -873,6 +879,8 @@ pub struct Keymap {
     pub leader: Option<Key>,
     /// The leader where the leader would type or belongs to a dialog (Ctrl+Space; none if empty).
     pub insert_leader: Option<Key>,
+    /// Shortcuts by key position in Russian and Ukrainian layouts (`й` also stands for `q`, [`super::layout`]).
+    pub by_position: bool,
     /// (context, key sequence) → action.
     bindings: HashMap<(Context, Vec<Key>), Action>,
     /// (context, action name) → its sequences, in the order given (for help).
@@ -925,7 +933,7 @@ impl Keymap {
             }
         };
         let (leader, insert_leader) = default_leaders();
-        let mut map = Keymap { leader: Some(leader), insert_leader: Some(insert_leader), ..Default::default() };
+        let mut map = Keymap { leader: Some(leader), insert_leader: Some(insert_leader), by_position: true, ..Default::default() };
         // Whether keys.toml chose the insert leader (else a user's key on it wins over it).
         let mut insert_chosen = false;
         for (name, slot) in [("leader", &mut map.leader), ("insert_leader", &mut map.insert_leader)] {
@@ -1181,6 +1189,16 @@ impl Keymap {
     /// dialog, or the pane, then `Global`).
     pub fn resolve(&self, contexts: &[Context], mode: Mode, pending: &[Key], key: Key) -> Resolved {
         self.press(contexts, mode, pending, key).0
+    }
+
+    /// [`Keymap::press`] for a press that stands for several keys (the key as typed, then the US key at its position,
+    /// [`super::layout::candidates`]): the first that resolves to an action or the start of a sequence wins, with
+    /// what it stands for; none resolving, the first candidate. A user's binding of the typed key (`й`) so beats the
+    /// default of its US key (`q`) in every context, and the leader is compared for each candidate in its turn.
+    pub fn press_any(&self, contexts: &[Context], mode: Mode, pending: &[Key], candidates: &[Key]) -> (Resolved, Key) {
+        // (The typed key always comes first; an empty list is no key at all.)
+        let typed = candidates.first().copied().unwrap_or(Key::new(KeyCode::Char('\0'), KeyModifiers::NONE));
+        candidates.iter().map(|&key| self.press(contexts, mode, pending, key)).find(|(found, _)| *found != Resolved::None).unwrap_or((Resolved::None, typed))
     }
 
     /// [`Keymap::resolve`], with what the key stands for in the sequence: [`LEADER`] when it is
@@ -2254,5 +2272,124 @@ mod tests {
         assert_eq!(rows.len(), 9, "{rows:?}");
         assert_eq!((rows[1].label.as_str(), rows[1].keys.as_str()), ("workspace 2", "Alt+2 / <leader> w 2"));
         assert_eq!(tree(&map).into_iter().flat_map(|s| s.rows).filter(|r| ACTIONS[r.info].name.starts_with("workspace_")).count(), 1, "help keeps one row");
+    }
+
+    // Shortcuts by key position (research §7.7, the rows named): a press goes through `layout::candidates`.
+
+    /// A key as a Cyrillic layout sends it: `й`, `ctrl+в`, `shift+П` (a base-layout key added by the caller).
+    fn ev(s: &str) -> KeyEvent {
+        let key = Key::parse(s).unwrap();
+        KeyEvent::new(key.code, key.mods)
+    }
+
+    /// The presses `steps` one after the other, as the event loop holds a sequence: each looked up after the keys
+    /// that won before it. `typing`: the input target types text. The last press's result.
+    fn steps(map: &Keymap, contexts: &[Context], mode: Mode, typing: bool, steps: &[KeyEvent]) -> Resolved {
+        let mut pending: Vec<Key> = Vec::new();
+        let mut last = Resolved::None;
+        for ev in steps {
+            let candidates = super::super::layout::candidates(ev, map.by_position, typing && pending.is_empty());
+            let (found, key) = map.press_any(contexts, mode, &pending, &candidates);
+            if found == Resolved::Pending {
+                pending.push(key);
+            }
+            last = found;
+        }
+        last
+    }
+
+    /// [`steps`] as before shortcuts by position: each press as its own key alone.
+    fn steps_on_master(map: &Keymap, contexts: &[Context], mode: Mode, steps: &[KeyEvent]) -> Resolved {
+        let mut pending: Vec<Key> = Vec::new();
+        let mut last = Resolved::None;
+        for ev in steps {
+            let (found, key) = map.press(contexts, mode, &pending, Key::from_event(ev));
+            if found == Resolved::Pending {
+                pending.push(key);
+            }
+            last = found;
+        }
+        last
+    }
+
+    struct Row {
+        name: &'static str,
+        keys_toml: &'static str,
+        contexts: &'static [Context],
+        mode: Mode,
+        typing: bool,
+        presses: Vec<KeyEvent>,
+        want: Resolved,
+    }
+
+    fn rows() -> Vec<Row> {
+        use Context::*;
+        let ctrl_shift_q = KeyEvent::new(KeyCode::Char('Й'), KeyModifiers::CONTROL).with_base_layout_code(Some(KeyCode::Char('q')), true);
+        let base = |s: &str, b: char| ev(s).with_base_layout_code(Some(KeyCode::Char(b)), false);
+        let row = |name, keys_toml, contexts, mode, typing, presses, want| Row { name, keys_toml, contexts, mode, typing, presses, want };
+        let view = &[Threads, Messages, Global][..];
+        let composer = &[Composer, Global][..];
+        vec![
+            row("1: й in NORMAL is q (back)", "", view, Mode::Normal, false, vec![ev("й")], Resolved::Action(Threads, Action::Close)),
+            row("2: a user's й wins over a pane's default q", "[global]\njump_to = \"й\"\n", view, Mode::Normal, false, vec![ev("й")], Resolved::Action(Global, Action::Switcher)),
+            row("3: q in EN never reaches a й binding", "[global]\njump_to = \"й\"\n", view, Mode::Normal, false, vec![ev("q")], Resolved::Action(Threads, Action::Close)),
+            row("4: й typed in the composer is text", "", composer, Mode::Insert, true, vec![ev("й")], Resolved::None),
+            row("5: Ctrl+й in the composer is Ctrl+q", "", composer, Mode::Insert, true, vec![ev("ctrl+й")], Resolved::Action(Global, Action::Quit)),
+            row("5: Ctrl+й with the terminal's base key", "", composer, Mode::Insert, true, vec![base("ctrl+й", 'q')], Resolved::Action(Global, Action::Quit)),
+            row("6: Ctrl+в is Ctrl+d (half page)", "", &[Messages, Global], Mode::Normal, false, vec![ev("ctrl+в")], Resolved::Action(Messages, Action::HalfPageDown)),
+            row("6: Ctrl+в in the composer is what Ctrl+d is there", "", composer, Mode::Insert, true, vec![ev("ctrl+в")], Resolved::None),
+            row("7: Alt+ф is Alt+a", "", composer, Mode::Insert, true, vec![ev("alt+ф")], Resolved::Action(Composer, Action::AlsoToChannel)),
+            row("8: Ctrl+Space р ь in the composer mutes", "", composer, Mode::Insert, true, vec![ev("ctrl+space"), ev("р"), ev("ь")], Resolved::Action(Global, Action::Mute)),
+            row("9: Space с (UA) then x (EN)", "", &[Sidebar, Global], Mode::Normal, false, vec![ev("space"), ev("с"), ev("x")], Resolved::Action(Global, Action::DeleteSection)),
+            row("10: Space c (EN) then ч (UA)", "", &[Sidebar, Global], Mode::Normal, false, vec![ev("space"), ev("c"), ev("ч")], Resolved::Action(Global, Action::DeleteSection)),
+            row("12: П is G (bottom)", "", &[Messages, Global], Mode::Normal, false, vec![ev("П")], Resolved::Action(Messages, Action::Bottom)),
+            row("13: Space с Ь mutes the conversation", "", &[Messages, Global], Mode::Normal, false, vec![ev("space"), ev("с"), ev("Ь")], Resolved::Action(Global, Action::MuteConversation)),
+            row("14: ? (Shift+7 in RU) is help, exactly", "", &[Messages, Global], Mode::Normal, false, vec![ev("?")], Resolved::Action(Messages, Action::Help)),
+            row("15: . from the US / key in RU is no filter", "", &[Preferences, Global], Mode::Dialog, false, vec![ev(".")], Resolved::None),
+            row("16: ю is a user's .", "[messages]\npin = \".\"\n", &[Messages, Global], Mode::Normal, false, vec![ev("ю")], Resolved::Action(Messages, Action::Pin)),
+            row("17: . is a user's ., exactly", "[messages]\npin = \".\"\n", &[Messages, Global], Mode::Normal, false, vec![ev(".")], Resolved::Action(Messages, Action::Pin)),
+            row("18: н confirms", "", &[Confirm, Global], Mode::Dialog, false, vec![ev("н")], Resolved::Action(Confirm, Action::Yes)),
+            row("18: Н confirms", "", &[Confirm, Global], Mode::Dialog, false, vec![ev("Н")], Resolved::Action(Confirm, Action::Yes)),
+            row("19: н in the switcher is typed", "", &[Switcher, Global], Mode::Dialog, true, vec![ev("н")], Resolved::None),
+            row("20: а in the save folder field is typed", "", &[TextField, Global], Mode::Dialog, true, vec![ev("а")], Resolved::None),
+            row("21: ф in the save list ticks all", "", &[Save, Global], Mode::Dialog, false, vec![ev("ф")], Resolved::Action(Save, Action::TickAll)),
+            row("22: AZERTY a (base q) stays a", "", view, Mode::Normal, false, vec![base("a", 'q')], Resolved::None),
+            row("34: no backtracking from a user's Cyrillic prefix", "[global]\ndelete_section = \"<leader> с с\"\n", &[Sidebar, Global], Mode::Normal, false, vec![ev("space"), ev("с"), ev("ч")], Resolved::None),
+            row("35: Ctrl+Shift+й is a user's ctrl+shift+q", "[global]\nsearch = \"ctrl+shift+q\"\n", &[Messages, Global], Mode::Normal, false, vec![ctrl_shift_q], Resolved::Action(Global, Action::Search)),
+            row("36: ё is a user's `", "[messages]\npin = \"`\"\n", &[Messages, Global], Mode::Normal, false, vec![ev("ё")], Resolved::Action(Messages, Action::Pin)),
+            row("the leader as a translated letter (ы is s)", "leader = \"s\"\n", &[Messages, Global], Mode::Normal, false, vec![ev("ы"), ev("с"), ev("Ь")], Resolved::Action(Global, Action::MuteConversation)),
+        ]
+    }
+
+    #[test]
+    fn shortcuts_by_position_the_edge_cases() {
+        for row in rows() {
+            let (map, warnings) = Keymap::load(row.keys_toml);
+            assert!(warnings.is_empty(), "{}: {warnings:?}", row.name);
+            assert!(map.by_position, "on by default");
+            assert_eq!(steps(&map, row.contexts, row.mode, row.typing, &row.presses), row.want, "{}", row.name);
+        }
+    }
+
+    #[test]
+    fn with_shortcuts_by_position_off_every_case_is_as_before() {
+        for row in rows() {
+            let mut map = Keymap::load(row.keys_toml).0;
+            map.by_position = false;
+            assert_eq!(steps(&map, row.contexts, row.mode, row.typing, &row.presses), steps_on_master(&map, row.contexts, row.mode, &row.presses), "{}", row.name);
+        }
+        // And off, a Cyrillic key is only itself.
+        let mut map = Keymap::load("").0;
+        map.by_position = false;
+        assert_eq!(steps(&map, &[Context::Messages, Context::Global], Mode::Normal, false, &[ev("П")]), Resolved::None);
+    }
+
+    #[test]
+    fn press_any_tells_what_won() {
+        let map = Keymap::load("").0;
+        let (cyr, lat) = (k("с"), k("c"));
+        assert_eq!(map.press_any(&[Context::Sidebar, Context::Global], Mode::Normal, &[LEADER], &[cyr, lat]), (Resolved::Pending, lat), "the US key, stored for the next press");
+        assert_eq!(map.press_any(&[Context::Sidebar, Context::Global], Mode::Normal, &[], &[k("space"), k("space")]), (Resolved::Pending, LEADER));
+        assert_eq!(map.press_any(&[Context::Sidebar, Context::Global], Mode::Normal, &[], &[k("ч")]), (Resolved::None, k("ч")), "nothing: the typed key");
     }
 }
