@@ -3,7 +3,7 @@
 The current state, in short. This page is rewritten when things change, never appended to; keep it near 100 lines.
 What happened before is in [history/](history/README.md), the plans' ledgers and `git log`.
 
-Last rewritten: 2026-10-29 (0.12.3 released).
+Last rewritten: 2026-12-14 (milestone 0.13.0 started).
 
 ## Latest release
 
@@ -25,35 +25,20 @@ Last rewritten: 2026-10-29 (0.12.3 released).
 
 ## In flight
 
-- **Done: test machines and shared resources** ([#30](https://github.com/dmytrobsp/ttyak/issues/30), 2026-10-27 –
-  2026-10-29): design [2026-10-27-test-machines-design.md](superpowers/specs/2026-10-27-test-machines-design.md),
-  five plans and their ledgers in [superpowers/plans/](superpowers/plans/) and
-  [superpowers/ledgers/](superpowers/ledgers/README.md) (box claims, account claims, Linux instances, VM clones,
-  macOS VM). Every shared test box is used under a claim, the Slack test accounts are claimed and installed into fake
-  homes, and live checks run in throwaway instances by default: sway and GNOME containers, a Hyprland VM, Windows 11
-  evaluation clones and a macOS VM on the Mac — all through the claim tool named in `AGENTS.local.md`
-  ([docs/agents/live-testing.md](agents/live-testing.md)). ttyak ran in each and a Slack message reached it, live.
-  Found on the way: [#63](https://github.com/dmytrobsp/ttyak/issues/63) (Hyprland raise). The history of `master`
-  was rewritten on 2026-10-28 to keep the claim tool unnamed
-  ([history-rewrite-2026-10-28.md](superpowers/ledgers/history-rewrite-2026-10-28.md)).
-- **Done: the multi-agent milestone workflow** ([#29](https://github.com/dmytrobsp/ttyak/issues/29), 2026-10-29):
-  design [2026-10-29-milestone-workflow-design.md](superpowers/specs/2026-10-29-milestone-workflow-design.md),
-  plan [2026-10-29-milestone-workflow.md](superpowers/plans/2026-10-29-milestone-workflow.md), ledger
-  [2026-10-29-milestone-workflow.md](superpowers/ledgers/2026-10-29-milestone-workflow.md). One controller runs a
-  milestone with up to three implementers at once (measured), each unit a pull request into a milestone branch,
-  merged through a gate: [Running a milestone](agents/workflow.md#running-a-milestone),
-  [Live checks in a milestone](agents/live-testing.md#live-checks-in-a-milestone), the helper
-  `tools/milestone/milestone.py`. A dry run went through the whole unit path, live.
-- **Done: milestone [0.12.3](https://github.com/dmytrobsp/ttyak/milestone/4)**, the trial of the new workflow
-  (2026-10-29, merged into `master` by [#71](https://github.com/dmytrobsp/ttyak/pull/71); released as 0.12.3): plan
-  [2026-10-29-milestone-0.12.3.md](superpowers/plans/2026-10-29-milestone-0.12.3.md), ledger with the retro
-  [2026-10-29-milestone-0.12.3.md](superpowers/ledgers/2026-10-29-milestone-0.12.3.md). It brought: 307/308
-  redirects followed only to Slack's own hosts (#51); mouse buttons 10 and 11 decoded and ignored (#47); the "new"
-  line placed right with more unread than a page (#56); the huddles view's "1 h", names instead of ids and a
-  reliable start notice, its short audio line translated (#50, #36); timeouts in pages.yml (#41). About 1½ hours
-  from the first dispatch to the milestone pull request; the retro's changes are in workflow.md, live-testing.md and
-  the report template, and a milestone's branches are now deleted after its merge.
-- Last done: the above; before it #29 and #30.
+- **Milestone [0.13.0](https://github.com/dmytrobsp/ttyak/milestone/5)** (started 2026-12-14, from the maintainer's
+  daily use): plan [2026-12-14-milestone-0.13.0.md](superpowers/plans/2026-12-14-milestone-0.13.0.md), ledger
+  [2026-12-14-milestone-0.13.0.md](superpowers/ledgers/2026-12-14-milestone-0.13.0.md). Units:
+  - `keys` — shortcuts in Russian and Ukrainian layouts ([#73](https://github.com/dmytrobsp/ttyak/issues/73)) and
+    AltGr on Windows ([#76](https://github.com/dmytrobsp/ttyak/issues/76)); design
+    [2026-12-14-keyboard-layouts-design.md](superpowers/specs/2026-12-14-keyboard-layouts-design.md);
+  - `presence` — staying online while ttyak runs ([#74](https://github.com/dmytrobsp/ttyak/issues/74));
+  - `rail` — the mention count in the workspace tile's corner ([#75](https://github.com/dmytrobsp/ttyak/issues/75));
+  - `small` — the retired `macos-14` runner ([#77](https://github.com/dmytrobsp/ttyak/issues/77): the next release
+    needs it) and the Hyprland 0.57 raise ([#72](https://github.com/dmytrobsp/ttyak/issues/72)).
+
+  The smaller units' design: [2026-12-14-milestone-0.13.0-design.md](superpowers/specs/2026-12-14-milestone-0.13.0-design.md).
+- Last done: milestone 0.12.3 (released 2026-10-29); before it the milestone workflow (#29) and the test machines
+  (#30).
 
 ## Outside waits
 
@@ -71,8 +56,8 @@ a milestone to the maintainer (a few related issues, and why they go together), 
 
 The maintainer's next topics, about how the work gets done (`process`, `needs-user`):
 
-- The next milestone, proposed to the maintainer and run by
-  [Running a milestone](agents/workflow.md#running-a-milestone).
+- After 0.13.0: the navigation rework ([#2](https://github.com/dmytrobsp/ttyak/issues/2), the maintainer: "we will
+  get to it soon"), and layout detection for shortcuts ([#78](https://github.com/dmytrobsp/ttyak/issues/78)).
 - [#39](https://github.com/dmytrobsp/ttyak/issues/39) — maintenance: watch dependencies and Slack for changes,
   re-test when they change.
 
