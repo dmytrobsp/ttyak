@@ -414,7 +414,7 @@ fn view_line(ws: &Workspace, item: &Item, selected: bool, hover: bool, in_call: 
         spans.push(Span::styled(format!(" {mentions} "), Style::default().fg(p.badge_fg).bg(p.badge_bg).add_modifier(Modifier::BOLD)));
     }
     let line = Line::from(spans);
-    if selected { line.style(Style::default().bg(p.selection)) } else if hover { line.style(super::theme::hover_style()) } else { line }
+    if selected { super::theme::on_selection(line) } else if hover { line.style(super::theme::hover_style()) } else { line }
 }
 
 /// The first column of a row: a bar in the accent colour when it has something you have not
@@ -443,7 +443,7 @@ fn folded_line(ws: &Workspace, name: &str, ids: &[String], selected: bool, width
         spans.push(Span::styled(badge, Style::default().fg(p.badge_fg).bg(p.badge_bg).add_modifier(Modifier::BOLD)));
     }
     let line = Line::from(spans);
-    if selected { line.style(Style::default().bg(p.selection)) } else { line }
+    if selected { super::theme::on_selection(line) } else { line }
 }
 
 fn conversation_line(ws: &Workspace, id: &str, selected: bool, draft: bool, width: usize) -> Line<'static> {
@@ -506,7 +506,7 @@ fn conversation_line(ws: &Workspace, id: &str, selected: bool, draft: bool, widt
     }
     let mut line = Line::from(spans);
     if selected {
-        line = line.style(Style::default().bg(super::theme::p().selection));
+        line = super::theme::on_selection(line);
     }
     line
 }

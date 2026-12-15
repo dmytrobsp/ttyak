@@ -245,7 +245,7 @@ impl Menu {
                 }
                 let pad = " ".repeat(label_w - unicode_width::UnicodeWidthStr::width(label.as_str()));
                 let line = Line::from(vec![Span::raw(format!(" {label}{pad} ")), Span::styled(format!("{key:>key_w$} "), Style::default().fg(p.dim))]);
-                if n == self.selected { line.style(Style::default().bg(p.selection).add_modifier(Modifier::BOLD)) } else { line }
+                if n == self.selected { super::theme::on_selection(line).patch_style(Style::default().add_modifier(Modifier::BOLD)) } else { line }
             })
             .collect();
         f.render_widget(Paragraph::new(lines).block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(p.accent))), self.area);

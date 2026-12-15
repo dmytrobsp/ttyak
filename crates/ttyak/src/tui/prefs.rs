@@ -1480,7 +1480,6 @@ impl Prefs {
         let inner = block.inner(popup);
         f.render_widget(block, popup);
         let [left, right] = Layout::horizontal([Constraint::Length(22), Constraint::Min(10)]).areas(inner);
-        let highlight = Style::default().bg(super::theme::p().selection);
         let cats: Vec<Line> = CATEGORIES
             .iter()
             .map(|c| c.0)
@@ -1488,7 +1487,7 @@ impl Prefs {
             .enumerate()
             .map(|(n, name)| {
                 let line = Line::raw(format!(" {}", super::i18n::tr(name)));
-                if n == self.category { line.style(highlight.add_modifier(Modifier::BOLD)) } else if self.hover_category == Some(n) { line.style(super::theme::hover_style()) } else { line }
+                if n == self.category { super::theme::on_selection(line).patch_style(Style::default().add_modifier(Modifier::BOLD)) } else if self.hover_category == Some(n) { line.style(super::theme::hover_style()) } else { line }
             })
             .collect();
         f.render_widget(Paragraph::new(cats), left);
@@ -1574,7 +1573,7 @@ impl Prefs {
                     Line::from(spans)
                 }
             };
-            rows.push(if selected { line.style(highlight) } else if self.hover == Some(n) { line.style(super::theme::hover_style()) } else { line });
+            rows.push(if selected { super::theme::on_selection(line) } else if self.hover == Some(n) { line.style(super::theme::hover_style()) } else { line });
         }
         let shown = rows.len() as u16;
         let rows_shown = rows.len();

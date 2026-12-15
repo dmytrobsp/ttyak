@@ -570,10 +570,9 @@ impl Threads {
         }
         let selected = self.selected.as_ref().filter(|_| focused);
         if let Some(sel) = selected {
-            let highlight = Style::default().bg(p.selection);
             for (line, owner) in lines.iter_mut().zip(&rows) {
                 if owner.as_ref() == Some(sel) {
-                    *line = std::mem::take(line).patch_style(highlight);
+                    *line = super::theme::on_selection(std::mem::take(line));
                 }
             }
         }
@@ -957,6 +956,17 @@ mod tests {
         t.apply_live(&parent(1, "2.000200"));
         t.apply_live(&serde_json::json!({"type": "message", "subtype": "message_deleted", "channel": "C1", "deleted_ts": "2.000400"}));
         assert_eq!(root(&t).reply_count, 1, "not counted off twice");
+    }
+
+    #[test]
+    fn dim_text_is_readable_on_the_selected_thread_message() {
+        let mut t = Threads::default();
+        t.add_page(three(), false);
+        let pal = super::super::theme::TERMINAL;
+        super::super::theme::with_palette(pal, || {
+            let terminal = drawn(&mut t);
+            super::super::theme::assert_readable_on_selection(terminal.backend().buffer(), &pal);
+        });
     }
 
     #[test]

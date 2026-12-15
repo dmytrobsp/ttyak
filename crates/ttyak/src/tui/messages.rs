@@ -578,7 +578,7 @@ impl MessagePane {
             if let Some(sel) = &self.selected {
                 for (line, owner) in lines.iter_mut().zip(&owners) {
                     if owner.as_ref() == Some(sel) {
-                        *line = highlight_line(std::mem::take(line), &pal);
+                        *line = super::theme::on_selection_in(std::mem::take(line), &pal);
                     }
                 }
             }
@@ -769,29 +769,13 @@ fn snippet_preview(file: &File, width: usize, open_key: &str) -> Vec<Line<'stati
 }
 
 /// Highlight the lines of message `ts` and tag its first line "✎ editing".
-/// A line of a selected (or edited) message: on the selection's background, its dim text in the colour that stays
-/// readable there ([`super::theme::dim_on_selection`]).
-fn highlight_line(mut line: Line<'static>, pal: &super::theme::Palette) -> Line<'static> {
-    let dim = Some(pal.dim);
-    let readable = super::theme::dim_on_selection(pal);
-    if line.style.fg == dim {
-        line.style.fg = Some(readable);
-    }
-    for span in &mut line.spans {
-        if span.style.fg == dim {
-            span.style.fg = Some(readable);
-        }
-    }
-    line.patch_style(Style::default().bg(pal.selection))
-}
-
 fn mark_editing(lines: &mut [Line<'static>], owners: &[Option<String>], ts: &str, pal: &super::theme::Palette) {
     let mut first = true;
     for (line, owner) in lines.iter_mut().zip(owners) {
         if owner.as_deref() == Some(ts) {
-            *line = highlight_line(std::mem::take(line), pal);
+            *line = super::theme::on_selection_in(std::mem::take(line), pal);
             if first {
-                line.spans.push(Span::styled("  ✎ editing", Style::default().fg(super::theme::p().accent).add_modifier(Modifier::ITALIC)));
+                line.spans.push(Span::styled("  ✎ editing", Style::default().fg(pal.accent).add_modifier(Modifier::ITALIC)));
                 first = false;
             }
         }
@@ -1514,37 +1498,41 @@ mod tests {
 
     #[test]
     fn dim_text_is_readable_on_the_selected_message() {
-        use ratatui::{buffer::Buffer, widgets::Widget};
         let mut ws = Workspace::default();
         let mut bot = slack_core::types::User { id: "U0TEST00001".into(), name: "claude".into(), real_name: Some("Claude".into()), is_bot: true, ..Default::default() };
         bot.profile.real_name = "Claude".into();
         bot.profile.api_app_id = Some("A08SF47R6P4".into());
         ws.users.insert(bot.id.clone(), bot);
         ws.users.insert("U2".into(), slack_core::types::User { id: "U2".into(), name: "yuriy".into(), ..Default::default() });
-        let mut m: Message = serde_json::from_value(serde_json::json!({"app_id": "A08SF47R6P4", "team": "T1", "text": "a reply", "ts": "1.0", "type": "message", "user": "U2"})).unwrap();
-        m.edited = Some(serde_json::from_value(serde_json::json!({"user": "U2", "ts": "2.0"})).unwrap());
-        // The palette in use (whichever tests run beside this one) and the same with the selection as dim as the
-        // dim text: what the `terminal` theme draws.
-        let current = crate::tui::theme::p();
-        for pal in [current, crate::tui::theme::Palette { selection: current.dim, ..current }] {
-            let mut lines = message_body(&Here::alone(&ws), &m, 40, false, &|_, _| None).0;
-            assert!(lines.iter().any(|l| l.spans.iter().any(|s| s.style.fg == Some(pal.dim)) || l.style.fg == Some(pal.dim)), "{}: there is dim text", pal.name);
-            for line in lines.iter_mut() {
-                *line = highlight_line(std::mem::take(line), &pal);
-            }
-            let area = Rect { x: 0, y: 0, width: 40, height: lines.len() as u16 };
-            let mut buf = Buffer::empty(area);
-            Paragraph::new(lines.clone()).render(area, &mut buf);
-            for (y, line) in lines.iter().enumerate() {
-                for x in 0..line.width() {
-                    let cell = &buf[(x as u16, y as u16)];
-                    if cell.symbol() != " " {
-                        assert_eq!(cell.bg, pal.selection, "{}: row {y} is highlighted", pal.name);
-                        assert_ne!(cell.fg, cell.bg, "{}: row {y} col {x} {:?} is readable", pal.name, cell.symbol());
+        let mut t = Timeline { loaded: true, ..Default::default() };
+        let mut m: Message = serde_json::from_value(serde_json::json!({"app_id": "A08SF47R6P4", "team": "T1", "text": "a reply", "ts": "1729440000.000100", "type": "message", "user": "U2"})).unwrap();
+        m.edited = Some(serde_json::from_value(serde_json::json!({"user": "U2", "ts": "1729440001.000000"})).unwrap());
+        t.upsert(m);
+        let (workspaces, names) = (vec![], vec![]);
+        let authors = crate::tui::applink::Authors::new();
+        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None };
+        let media = Media::with(ratatui_image::picker::Picker::halfblocks());
+        // The `terminal` theme: dim is the selection's own colour.
+        let pal = crate::tui::theme::TERMINAL;
+        crate::tui::theme::with_palette(pal, || {
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 8)).unwrap();
+            let mut pane = MessagePane { selected: Some("1729440000.000100".into()), ..Default::default() };
+            terminal.draw(|f| pane.draw(f, f.area(), &here, "t", Some(&t), true, &media)).unwrap();
+            let buf = terminal.backend().buffer().clone();
+            let mut seen = 0;
+            for y in 1..7u16 {
+                for x in 1..39u16 {
+                    let cell = &buf[(x, y)];
+                    if cell.symbol().trim().is_empty() || pane.rows.get(y as usize - 1) != Some(&Some("1729440000.000100".to_string())) {
+                        continue;
                     }
+                    seen += 1;
+                    assert_ne!(cell.fg, cell.bg, "row {y} col {x} {:?} is readable", cell.symbol());
                 }
             }
-        }
+            assert_eq!(buf[(1, 1 + pane.rows.iter().position(|r| r.is_some()).unwrap() as u16)].bg, pal.selection);
+            assert!(seen > 20, "the message ({seen} cells), its time, edited mark and Sent using were drawn");
+        });
     }
 
     #[test]

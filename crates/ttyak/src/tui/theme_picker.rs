@@ -79,7 +79,7 @@ impl ThemePicker {
     /// one that does not load leaves the screen as it is and says why.
     pub fn preview(&mut self, base: &str) {
         let Some(name) = self.highlighted().map(|n| if n == COLOUR_THEME { base.to_string() } else { n.to_string() }) else { return };
-        self.problem = super::theme::set(&name).err().or_else(|| super::theme::dim_warning(&super::theme::p()).map(String::from));
+        self.problem = super::theme::set(&name).err().or_else(|| super::theme::dim_warning(&super::theme::p()).map(|w| super::i18n::tr(w).into_owned()));
     }
 
     pub fn draw(&mut self, f: &mut Frame, area: Rect, base: &str) {
@@ -105,7 +105,7 @@ impl ThemePicker {
             let mut spans = vec![Span::raw(label), Span::raw(" ".repeat(pad))];
             spans.extend(swatch);
             let line = Line::from(spans);
-            lines.push(if n == self.selected { line.style(Style::default().bg(p.selection)) } else if self.hover == Some(n) { line.style(super::theme::hover_style()) } else { line });
+            lines.push(if n == self.selected { super::theme::on_selection(line) } else if self.hover == Some(n) { line.style(super::theme::hover_style()) } else { line });
         }
         if let Some(problem) = &self.problem {
             lines.push(Line::styled(format!(" {problem}"), Style::default().fg(p.danger)));

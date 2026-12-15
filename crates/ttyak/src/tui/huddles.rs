@@ -297,10 +297,9 @@ impl Huddles {
         self.at_end = (height > 0 && end == owners.len()) || (last_past.is_some() && self.selected.as_ref() == last_past);
         let selected = self.selected.as_ref().filter(|_| focused);
         if let Some(sel) = selected {
-            let highlight = Style::default().bg(p.selection);
             for (line, owner) in shown.iter_mut().zip(&rows) {
                 if owner.as_ref() == Some(sel) {
-                    *line = std::mem::take(line).patch_style(highlight);
+                    *line = super::theme::on_selection(std::mem::take(line));
                 }
             }
         }
