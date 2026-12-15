@@ -654,9 +654,11 @@ impl MessagePane {
                 }
             }
         }
-        let own: std::collections::HashSet<&str> = t.messages.iter().filter(|m| m.user.as_deref() == Some(ws.self_id.as_str()) && !is_system(m)).map(|m| m.ts.as_str()).collect();
-        let system: std::collections::HashSet<&str> = t.messages.iter().filter(|m| is_system(m)).map(|m| m.ts.as_str()).collect();
-        let authors: HashMap<&str, &str> = t.messages.iter().filter_map(|m| Some((m.ts.as_str(), m.user.as_deref()?))).collect();
+        // (The messages built only: a long history costs no more per build than a short one.)
+        let built: Vec<Message> = shown_messages(t, self.thread).skip(from).take(to.saturating_sub(from)).cloned().collect();
+        let own: std::collections::HashSet<&str> = built.iter().filter(|m| m.user.as_deref() == Some(ws.self_id.as_str()) && !is_system(m)).map(|m| m.ts.as_str()).collect();
+        let system: std::collections::HashSet<&str> = built.iter().filter(|m| is_system(m)).map(|m| m.ts.as_str()).collect();
+        let authors: HashMap<&str, &str> = built.iter().filter_map(|m| Some((m.ts.as_str(), m.user.as_deref()?))).collect();
         add_gutter(&mut lines, &owners, &own, &system, &authors);
         let mut items: Vec<(String, Range<usize>)> = Vec::new();
         for (n, owner) in owners.iter().enumerate() {
@@ -667,8 +669,8 @@ impl MessagePane {
             }
         }
         let index = items.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)).collect();
-        let links = link_spots(here, &t.messages, &lines, &owners);
-        let pills = pill_spots(ws, &t.messages, &lines, &owners);
+        let links = link_spots(here, &built, &lines, &owners);
+        let pills = pill_spots(ws, &built, &lines, &owners);
         let older = !self.thread && t.has_more;
         PaneLayout { lines, owners, slots, links, pills, items, index, from, to, count: order.len(), older, new_line, held: false, nothing_new: false, width, height }
     }

@@ -11243,6 +11243,60 @@ mod tests {
         assert_eq!(next(&mut asked), None, "pref off");
     }
 
+    /// What a whole frame of the app costs while the conversation glides (the frame tick: the lines built are drawn
+    /// again) and at the key that starts the glide (everything built afresh), in a conversation of 1 000 and 20 000
+    /// messages, at the newest and far up: `cargo test --release --target-dir <scratch> -p ttyak glide_frame_cost --
+    /// --ignored --nocapture` (never into `target/release`).
+    #[tokio::test]
+    #[ignore]
+    async fn glide_frame_cost() {
+        use super::super::state::Timeline;
+        use super::super::viewport::{Edge, Intent};
+        use slack_core::types::Message;
+        let texts = [
+            "short one",
+            "a *bold* and _italic_ line with a <https://example.com|link> and <@U2>",
+            "```fn main() {\n    println!(\"hi\");\n}```",
+            "a longer message that wraps over several rows of the pane because it goes on and on about nothing in particular, like real chat does",
+        ];
+        for n in [1_000usize, 20_000] {
+            let (mut app, _net) = with_channels(&["C2", "C1"]);
+            let messages = (0..n).map(|i| Message { ts: format!("{}.000100", 1_700_000_000 + i * 97), user: Some(["U2", "U0", "U3"][i % 3].into()), text: texts[i % texts.len()].into(), ..Default::default() }).collect();
+            app.ws.timelines.insert("C1".into(), Timeline { messages, loaded: true, ..Default::default() });
+            app.ws.settings.messages.smooth_scrolling = true;
+            app.jump_to("C1");
+            settle(&mut app, true);
+            app.focus = super::Focus::Messages;
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 40)).unwrap();
+            let mut draw = |app: &mut super::App| {
+                let start = std::time::Instant::now();
+                terminal.draw(|f| super::draw(f, app)).unwrap();
+                start.elapsed().as_secs_f64() * 1000.0
+            };
+            draw(&mut app);
+            for (place, far) in [("at the newest", false), ("far up", true)] {
+                if far {
+                    app.messages.push(Intent::Edge(Edge::Top));
+                    draw(&mut app);
+                    app.messages.push(Intent::Lines((n * 2) as isize));
+                    draw(&mut app);
+                }
+                let (runs, mut key, mut frame, mut frames) = (20, 0.0, 0.0, 0);
+                for r in 0..runs {
+                    app.messages.push(Intent::Half(if r % 2 == 0 { -1 } else { 1 }));
+                    key += draw(&mut app);
+                    // (The frame tick's draws: the glide is still under way, they come microseconds apart here.)
+                    while app.gliding() && frames < (r + 1) * 9 {
+                        app.glide_frame(std::time::Instant::now());
+                        frame += draw(&mut app);
+                        frames += 1;
+                    }
+                }
+                println!("{n} messages, {place}: a glide's frame {:.3} ms, the key's draw {:.3} ms ({frames} frames)", frame / frames.max(1) as f64, key / runs as f64);
+            }
+        }
+    }
+
     /// What a large, busy workspace costs per frame and per pass (VX4's before/after):
     /// `cargo test -p ttyak busy_workspace_cost -- --ignored --nocapture` (a debug build).
     #[test]
