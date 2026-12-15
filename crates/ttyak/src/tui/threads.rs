@@ -577,70 +577,6 @@ impl Threads {
     }
 }
 
-/// The scroll (lines above the view) that shows lines `first..=last` of a top-anchored list: moved as little as it
-/// takes; one taller than the view shows from its start, unless it fills the view already.
-// (Unused since the lists moved onto the viewport; the unit of milestone 0.14.0 that merges second removes the old
-// helpers left unused.)
-#[allow(dead_code)]
-pub(super) fn bring_into_view(scroll: usize, height: usize, first: usize, last: usize) -> usize {
-    let tall = last + 1 - first > height;
-    if tall && first <= scroll && last + 1 >= scroll + height {
-        scroll
-    } else if tall || first < scroll {
-        first
-    } else if last >= scroll + height {
-        last + 1 - height
-    } else {
-        scroll
-    }
-}
-
-/// The item to select instead of `sel` once a list (`owners`: the item of each of its lines) shows lines `start..end`
-/// in a view `height` rows high: none while `sel` is on screen (all of it, or any of it when it is taller than the
-/// view), or is not in the list; else the nearest one on screen ([`view_edge`]): the top one when `sel` is above the
-/// view, the bottom one when it is below; none when that is `sel` itself (nothing else shows whole).
-pub(super) fn follow_view<T: PartialEq + Clone>(owners: &[Option<T>], start: usize, end: usize, height: usize, sel: &T) -> Option<T> {
-    let (first, last) = span(owners, sel)?;
-    let shown = first < end && last >= start;
-    if (first >= start && last < end) || (shown && last + 1 - first > height) {
-        return None;
-    }
-    view_edge(owners, start, end, first < start).filter(|next| next != sel)
-}
-
-/// The item on screen (lines `start..end` of a list, `owners` as in [`follow_view`]) nearest its top (`top`) or its
-/// bottom edge: one shown whole, if any is.
-pub(super) fn view_edge<T: PartialEq + Clone>(owners: &[Option<T>], start: usize, end: usize, top: bool) -> Option<T> {
-    let end = end.min(owners.len());
-    let mut shown: Vec<&T> = owners.get(start..end)?.iter().flatten().collect();
-    shown.dedup();
-    let whole = |t: &&T| span(owners, t).is_some_and(|(first, last)| first >= start && last < end);
-    let full: Vec<&T> = shown.iter().copied().filter(whole).collect();
-    let pick = if full.is_empty() { shown } else { full };
-    if top { pick.first() } else { pick.last() }.map(|t| (*t).clone())
-}
-
-/// The scroll of a list (`owners` as in [`follow_view`], `height` rows) that nothing scrolled since its last draw, and
-/// whether its selection `sel` must still be brought into view: back on the row it was on (`spot`: the selection then
-/// and that row) after the list changed above it (a reply, a message coming in, a pill row, an edit), which is not a
-/// scroll and never moves the selection.
-// (Unused since the lists moved onto the viewport; the unit of milestone 0.14.0 that merges second removes the old
-// helpers left unused.)
-#[allow(dead_code)]
-pub(super) fn keep_spot<T: PartialEq + Clone>(owners: &[Option<T>], scroll: usize, height: usize, sel: &T, spot: Option<(&T, isize)>) -> (usize, bool) {
-    let mut scroll = scroll;
-    if let (Some((_, row)), Some((first, _))) = (spot.filter(|(was, _)| *was == sel), span(owners, sel)) {
-        scroll = (first as isize - row).max(0) as usize;
-    }
-    let off = follow_view(owners, scroll, (scroll + height).min(owners.len()), height, sel).is_some();
-    (scroll, off)
-}
-
-/// The first and last lines of item `t` in a list (`owners` as in [`follow_view`]).
-fn span<T: PartialEq>(owners: &[Option<T>], t: &T) -> Option<(usize, usize)> {
-    Some((owners.iter().position(|o| o.as_ref() == Some(t))?, owners.iter().rposition(|o| o.as_ref() == Some(t))?))
-}
-
 /// What a test saw of a list (a message pane, a view) after a draw, for [`wheel_through_tall`].
 #[cfg(test)]
 pub(super) struct OnScreen {
@@ -1403,24 +1339,6 @@ mod tests {
         let parent = (reply.0.clone(), reply.1.replace("000200", "000100"));
         assert_eq!(t.selected, Some(parent.clone()), "its parent");
         assert_eq!((t.thread_at(t.list.x + 5, t.list.y), t.message_at(t.list.x + 5, t.list.y + 1)), (Some(parent.clone()), Some(parent)), "the thread's header on the top row, then the parent");
-    }
-
-    #[test]
-    fn keeping_lines_in_view() {
-        // A 10-line view from line 20 shows 20..30.
-        assert_eq!(bring_into_view(20, 10, 22, 24), 20, "already shown");
-        assert_eq!(bring_into_view(20, 10, 15, 17), 15, "above: to the top of the view");
-        assert_eq!(bring_into_view(20, 10, 31, 33), 24, "below: to the bottom of the view");
-        assert_eq!(bring_into_view(20, 10, 25, 60), 25, "taller, partly shown: from its start");
-        assert_eq!(bring_into_view(20, 10, 10, 60), 20, "taller, filling the view: left alone");
-        // Lines 0..3 a, 3..18 t (taller than the view), 18..20 b, 20..30 c.
-        let owners: Vec<Option<char>> = [('a', 3), ('t', 15), ('b', 2), ('c', 10)].iter().flat_map(|&(c, n)| std::iter::repeat_n(Some(c), n)).collect();
-        assert_eq!(follow_view(&owners, 10, 20, 10, &'t'), None, "taller, its end on screen: it stays");
-        assert_eq!(follow_view(&owners, 17, 27, 10, &'t'), None, "its last line");
-        assert_eq!(follow_view(&owners, 18, 28, 10, &'t'), Some('b'), "off screen: the top one");
-        // Lines 0..8 m, 8..16 n: in a 10-line view from line 4 neither shows whole: the selection stays.
-        let owners: Vec<Option<char>> = [('m', 8), ('n', 8)].iter().flat_map(|&(c, n)| std::iter::repeat_n(Some(c), n)).collect();
-        assert_eq!((follow_view(&owners, 4, 14, 10, &'m'), follow_view(&owners, 4, 14, 10, &'n')), (None, None));
     }
 
     #[test]
