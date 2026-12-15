@@ -2545,9 +2545,12 @@ impl App {
         let pane = if w.in_thread { &self.thread_pane } else { &self.messages };
         let (here, width) = (super::applink::Here { ws: &self.ws, workspaces: &self.addresses, names: &self.workspaces, shown: self.workspace, authors: &self.authors, message: None, fold: Default::default() }, pane.area.width);
         let Some(m) = self.find_message(&w.channel, &w.ts) else {
-            // Not loaded, and no reply page (a thread's) is still on its way to it: gone. (A conversation's message is
-            // given up when its seek ends: `continue_seek`.)
-            let loaded = w.in_thread && self.thread.as_ref().and_then(|(c, t)| self.ws.threads.get(&super::state::thread_key(c, t))).is_some_and(|t| t.loaded);
+            // Not loaded, and nothing is on its way: the replies of its thread are in, or its conversation's history is
+            // in and no seek is still looking for it. Gone.
+            let loaded = match w.in_thread {
+                true => self.thread.as_ref().and_then(|(c, t)| self.ws.threads.get(&super::state::thread_key(c, t))).is_some_and(|t| t.loaded),
+                false => self.seeking.is_none() && self.ws.timelines.get(&w.channel).is_some_and(|t| t.loaded && !t.loading),
+            };
             if loaded {
                 self.match_wanted = None;
             }
@@ -2628,9 +2631,6 @@ impl App {
         match step {
             Seek::Done => {
                 (self.seeking, self.seek_unread) = (None, None);
-                if !found {
-                    self.end_match(&channel);
-                }
                 self.clear_seek_note();
                 if let Some(hit) = self.seek_hit.take() {
                     self.select_hit(hit);
@@ -2661,7 +2661,6 @@ impl App {
             Seek::Missing(note) => {
                 // A link's message was never selected: the conversation stays as it is.
                 (self.seeking, self.seek_hit) = (None, None);
-                self.end_match(&channel);
                 if self.seek_back.is_some() {
                     // (Its thread's reply is still looked for.)
                     self.land_nearest(&channel, &ts);
@@ -2673,13 +2672,6 @@ impl App {
             }
         }
         Some(step)
-    }
-
-    /// The seek in `channel` ended without the hit's message: its match is not waited for any more.
-    fn end_match(&mut self, channel: &str) {
-        if self.match_wanted.as_ref().is_some_and(|w| !w.in_thread && w.channel == channel) {
-            self.match_wanted = None;
-        }
     }
 
     /// A step back or forward still paging its conversation back to its message: given up (you did something), the
@@ -4742,17 +4734,19 @@ impl App {
             v.set_text(result.clone());
         }
         self.snippet_texts.insert(id.to_string(), result);
-        let grown = |pane: &super::messages::MessagePane, channel: Option<&String>| -> Option<String> {
-            let k = pane.selected().filter(|k| pane.expanded.contains(*k))?;
-            self.ws.find_message(channel?, k)?.files.iter().any(|f| f.id == id).then(|| k.clone())
+        // Every expanded message that holds the file grew: the view keeps its place (the top of what it shows, or the
+        // focus's row), whichever message is the focus.
+        let grown = |pane: &super::messages::MessagePane, channel: Option<&String>| -> Vec<String> {
+            let Some(channel) = channel else { return vec![] };
+            pane.expanded.iter().filter(|k| self.ws.find_message(channel, k).is_some_and(|m| m.files.iter().any(|f| f.id == id))).cloned().collect()
         };
         let thread_channel = self.thread.as_ref().map(|(c, _)| c);
         let (main, thread) = (grown(&self.messages, self.current.as_ref()), grown(&self.thread_pane, thread_channel));
-        if let Some(k) = main {
-            self.messages.push(Intent::Toggle(k));
+        for k in main {
+            self.messages.push(Intent::Resized(k));
         }
-        if let Some(k) = thread {
-            self.thread_pane.push(Intent::Toggle(k));
+        for k in thread {
+            self.thread_pane.push(Intent::Resized(k));
         }
     }
 
@@ -6247,8 +6241,8 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 Some(Action::Close) => app.switcher = None,
                 Some(Action::Up) => sw.move_by(-1, len),
                 Some(Action::Down) => sw.move_by(1, len),
-                Some(Action::PageUp) => sw.move_by(-(sw.height.max(1) as isize), len),
-                Some(Action::PageDown) => sw.move_by(sw.height.max(1) as isize, len),
+                Some(Action::PageUp) => sw.move_by(-half_of(sw.height as u16), len),
+                Some(Action::PageDown) => sw.move_by(half_of(sw.height as u16), len),
                 Some(Action::Open) => app.switch(),
                 Some(Action::Erase) => {
                     sw.query.pop();
@@ -6376,6 +6370,12 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 Some(Action::Down) => d.move_by(1),
                 Some(Action::PageUp) => d.half(-1),
                 Some(Action::PageDown) => d.half(1),
+                Some(Action::HalfPageUp) => d.half(-1),
+                Some(Action::HalfPageDown) => d.half(1),
+                Some(Action::LineUp) => d.scroll(-1),
+                Some(Action::LineDown) => d.scroll(1),
+                Some(Action::Top) => d.edge(super::viewport::Edge::Top),
+                Some(Action::Bottom) => d.edge(super::viewport::Edge::Bottom),
                 Some(Action::Open) => app.details_enter(),
                 _ => {}
             }
@@ -6466,8 +6466,8 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 Some(Action::Close) => app.picker = None,
                 Some(Action::Up) => picker.move_by(-1, len),
                 Some(Action::Down) => picker.move_by(1, len),
-                Some(Action::PageUp) => picker.move_by(-10, len),
-                Some(Action::PageDown) => picker.move_by(10, len),
+                Some(Action::PageUp) => picker.move_by(-picker.half_page(), len),
+                Some(Action::PageDown) => picker.move_by(picker.half_page(), len),
                 Some(Action::Erase) => {
                     picker.query.pop();
                     picker.selected = 0;
@@ -15069,5 +15069,125 @@ mod tests {
         let file = app.ws.timelines["C1"].messages[9].files[0].clone();
         app.open_thing("C1", &top_ts(10), super::super::open::Thing::Snippet(file));
         assert!(app.snippet.as_ref().is_some_and(|v| v.text.is_some()), "no fetch for the viewer");
+    }
+
+    #[tokio::test]
+    async fn a_late_text_after_moving_off_keeps_the_view_where_it_was() {
+        let (mut app, mut net) = with_channels(&["C1"]);
+        snippet_c1(&mut app, "http://127.0.0.1:9/");
+        let top = |app: &mut super::App| drawn(app).iter().position(|r| r.contains("run.rs"));
+        let before = top(&mut app);
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        // The next message is selected before the text comes.
+        go(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        drawn(&mut app);
+        let before_text = top(&mut app);
+        assert!(before_text.is_some() && before.is_some());
+        let _refused = snippet_text(&mut net).await;
+        let text: String = (1..=60).map(|n| format!("text {n}")).collect::<Vec<_>>().join("\n");
+        super::handle_net(&mut app, super::Net::SnippetText { id: "F1".into(), result: Ok(text) });
+        assert_eq!(top(&mut app), before_text, "the text arriving grows it downward: the view stays");
+    }
+
+    #[tokio::test]
+    async fn details_takes_the_view_keys() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let (mut app, _net) = test_app();
+        let topic = (1..=120).map(|n| format!("topic word {n}")).collect::<Vec<_>>().join(" ");
+        app.ws.conversations.insert("C1".into(), slack_core::types::Conversation { id: "C1".into(), name: "general".into(), is_channel: true, topic: slack_core::types::TextValue { value: topic, ..Default::default() }, ..Default::default() });
+        let mut d = super::super::details::Details::new("C1".into());
+        d.members = Some((0..60).map(|n| format!("U{n}")).collect());
+        d.tab = super::super::details::Tab::Members;
+        app.details = Some(d);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 16)).unwrap();
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let selected = |app: &super::App| app.details.as_ref().unwrap().selected;
+        press(&mut app, KeyCode::End, KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(selected(&app), 59, "End: the last member");
+        press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(selected(&app), 0, "Home: the first");
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let first_row = |app: &super::App| app.details.as_ref().unwrap().first;
+        assert!(first_row(&app) > 0, "Ctrl+D: half a page on ({})", first_row(&app));
+        let at = first_row(&app);
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert!(first_row(&app) < at, "Ctrl+U: back");
+        let before = app.details.as_ref().unwrap().first;
+        press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(app.details.as_ref().unwrap().first, before + 2, "Shift+Down: a line");
+        // About: lines.
+        press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let list = app.details.as_ref().unwrap().list;
+        let start = drawn_rows(&terminal, list);
+        press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let one = drawn_rows(&terminal, list);
+        assert_eq!(one[..one.len() - 1], start[1..], "About, Shift+Down: a line");
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_ne!(drawn_rows(&terminal, list), one, "About, Ctrl+D: half pages");
+        press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(drawn_rows(&terminal, list), start, "About, Home: the top");
+    }
+
+    #[tokio::test]
+    async fn a_seek_over_at_its_first_step_leaves_no_match_waiting() {
+        use super::super::search::Hit;
+        let (mut app, _net) = with_channels(&["C1"]);
+        long_c1(&mut app, 20, 0);
+        drawn(&mut app);
+        // The conversation is loaded whole and has not this message: the seek ends at once.
+        app.open_hit(Hit { channel: "C1".into(), ts: "999.000000".into(), query: "needle".into(), ..Default::default() });
+        settle(&mut app, true);
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert!(app.match_wanted.is_none(), "nothing to wait for");
+    }
+
+    #[tokio::test]
+    async fn a_thread_hit_the_loaded_replies_lack_leaves_no_match_waiting() {
+        use super::super::search::Hit;
+        let (mut app, _net) = with_channels(&["C1"]);
+        long_c1(&mut app, 20, 2);
+        drawn(&mut app);
+        app.open_hit(Hit { channel: "C1".into(), ts: "1001.999999".into(), thread_ts: Some(top_ts(1)), query: "needle".into(), ..Default::default() });
+        settle(&mut app, true);
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert!(app.match_wanted.is_none(), "the thread is loaded and does not hold it");
+    }
+
+    #[tokio::test]
+    async fn the_switcher_and_the_picker_page_by_half_a_list() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let (mut app, _net) = with_channels(&["C1"]);
+        for n in 0..60 {
+            app.ws.conversations.insert(format!("C{n:02}x"), slack_core::types::Conversation { id: format!("C{n:02}x"), name: format!("room{n:02}"), is_channel: true, is_member: true, ..Default::default() });
+        }
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        app.switcher = Some(super::super::switcher::Switcher::default());
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let height = app.switcher.as_ref().unwrap().height;
+        assert!(height > 3, "a list to page ({height})");
+        press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        assert_eq!(app.switcher.as_ref().unwrap().selected, (height / 2).max(1), "the switcher: half the list's height");
+        press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+        assert_eq!(app.switcher.as_ref().unwrap().selected, 0);
+        app.switcher = None;
+        app.picker = Some((super::super::picker::EmojiPicker::default(), "C1".into(), "1.0".into()));
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let half = app.picker.as_ref().unwrap().0.half_page();
+        assert!(half > 0 && half != 10, "half of the visible rows, not ten ({half})");
+        press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        assert_eq!(app.picker.as_ref().unwrap().0.selected, half as usize, "the picker: half the list's height");
     }
 }

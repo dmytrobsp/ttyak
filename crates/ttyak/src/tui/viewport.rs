@@ -11,10 +11,6 @@
 //!
 //! Time comes in as `now` parameters, so the tests run on a fake clock.
 
-// The surfaces move onto it from the next wave (units `panes` and `lists` of milestone 0.14.0); until then nothing
-// outside the tests calls it.
-#![allow(dead_code)]
-
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -74,6 +70,9 @@ pub enum Intent<K> {
     /// top line stays where it was; an item that got shorter with its top above the view brings its top into view.
     /// The focus goes to the item.
     Toggle(K),
+    /// The item changed height without being the focus's doing (long text collapsed by leaving, a snippet's text
+    /// arriving, the setting changed): as [`Intent::Toggle`], but the focus stays where it is.
+    Resized(K),
     /// What is laid out changed: `rewrap` when the view's width or height did (the view snaps to its target),
     /// else content (a glide goes on).
     Relayout { rewrap: bool },
@@ -318,7 +317,7 @@ impl<K: Clone + PartialEq> Viewport<K> {
         }
         // An item toggled since the last draw: the view keeps its top line, by the item and line there (nothing above
         // the item changed), before any intent of this batch moves it.
-        if self.intents.iter().any(|i| matches!(i, Intent::Toggle(_)))
+        if self.intents.iter().any(|i| matches!(i, Intent::Toggle(_) | Intent::Resized(_)))
             && let Some(kept) = self.pinned(l)
         {
             self.target = self.anchor(l, kept);
@@ -330,6 +329,7 @@ impl<K: Clone + PartialEq> Viewport<K> {
         let mut snapped = false;
         for intent in std::mem::take(&mut self.intents) {
             let top = self.target_line(l);
+            let toggled = matches!(intent, Intent::Toggle(_));
             match intent {
                 Intent::Lines(n) => {
                     self.scroll(l, n);
@@ -371,12 +371,14 @@ impl<K: Clone + PartialEq> Viewport<K> {
                         }
                     }
                 }
-                Intent::Toggle(k) => {
+                Intent::Toggle(k) | Intent::Resized(k) => {
                     // Collapsed with its top above the view: the view goes to its top.
                     if let Some(s) = l.span(&k).filter(|s| s.start < top && self.shrunk(&k, s.len())) {
                         self.set_top(l, s.start);
                     }
-                    self.focus = Some(k);
+                    if toggled {
+                        self.focus = Some(k);
+                    }
                 }
                 Intent::Relayout { rewrap } => {
                     if rewrap {
@@ -1122,7 +1124,7 @@ mod tests {
         }
         for k in [0, 1, 2, 5, 99] {
             all.extend([Intent::Reveal(k, Edge::Top), Intent::Reveal(k, Edge::Bottom)]);
-            all.extend([Intent::Focus(k), Intent::Toggle(k)]);
+            all.extend([Intent::Focus(k), Intent::Toggle(k), Intent::Resized(k)]);
         }
         all.extend([Intent::Newest, Intent::Edge(Edge::Top), Intent::Edge(Edge::Bottom), Intent::JumpNew]);
         all.extend([Intent::Relayout { rewrap: false }, Intent::Relayout { rewrap: true }]);
@@ -1252,6 +1254,26 @@ mod tests {
         v.resolve(&l, start, true);
         assert_eq!((v.frame(&l, start), v.target_line(&l)), (10, 6));
         assert_eq!(v.frame(&l, start + GLIDE), 6);
+    }
+
+    #[test]
+    fn resized_keeps_its_top_and_leaves_the_focus() {
+        let mut l = Fake::new(&[5, 3, 5, 5, 5], 10);
+        let mut v = placed(&l, true, 4, Some(3));
+        let start = Instant::now();
+        v.frame(&l, start);
+        // Grown (a text arrived): the top stays, the focus is not taken.
+        l.items[1].1 = 20;
+        v.push(Intent::Resized(1));
+        v.resolve(&l, start, true);
+        assert_eq!((v.frame(&l, start), v.gliding(), v.focus), (4, false, Some(3)));
+        // Collapsed with its top above the view: its top comes in, the focus still where it was.
+        let mut v = placed(&l, true, 10, Some(3));
+        v.frame(&l, start);
+        l.items[1].1 = 3;
+        v.push(Intent::Resized(1));
+        v.resolve(&l, start, true);
+        assert_eq!((v.target_line(&l), v.focus), (6, Some(3)));
     }
 
     #[test]

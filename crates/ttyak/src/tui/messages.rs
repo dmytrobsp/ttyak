@@ -185,6 +185,8 @@ pub struct PaneLayout {
     nothing_new: bool,
     width: u16,
     height: usize,
+    /// The lines after which a long message was cut (0: never).
+    limit: u32,
 }
 
 impl PaneLayout {
@@ -362,7 +364,7 @@ impl MessagePane {
     /// A cause that moves the view or the selection (a key, the wheel, a click, a link), resolved at the next draw.
     /// One of yours drops what still waits: a message selected not loaded yet, the jump to the "— new —" line.
     pub fn push(&mut self, intent: Intent<String>) {
-        if !matches!(intent, Intent::JumpNew | Intent::Relayout { .. }) {
+        if !matches!(intent, Intent::JumpNew | Intent::Relayout { .. } | Intent::Resized(_)) {
             self.drop_jump();
             self.waiting = None;
         }
@@ -378,9 +380,12 @@ impl MessagePane {
         self.expanded.clear();
     }
 
-    /// Every long message collapsed again (another conversation or view, the thread closed).
+    /// Every long message collapsed again (another conversation or view, the thread closed): the view keeps its place
+    /// through it, as it does through `z` (once, when this resolves).
     pub fn collapse_all(&mut self) {
-        self.expanded.clear();
+        for ts in std::mem::take(&mut self.expanded) {
+            self.pending.push(Intent::Resized(ts));
+        }
     }
 
     /// Message `ts` expanded if it was collapsed and the other way round (`z`); the view keeps its top where it is.
@@ -454,7 +459,7 @@ impl MessagePane {
         for intent in self.pending.iter().rev() {
             match intent {
                 Intent::Reveal(k, _) | Intent::Focus(k) | Intent::Toggle(k) => return Some(k),
-                Intent::JumpNew | Intent::Relayout { .. } => {}
+                Intent::JumpNew | Intent::Relayout { .. } | Intent::Resized(_) => {}
                 // (Moved by the rules at the next draw: as it is until then.)
                 _ => break,
             }
@@ -626,7 +631,7 @@ impl MessagePane {
                     steps += n.unsigned_abs();
                     reach += n.unsigned_abs() * height;
                 }
-                Intent::Reveal(k, _) | Intent::Focus(k) | Intent::Toggle(k) => kept.extend(pos(k)),
+                Intent::Reveal(k, _) | Intent::Focus(k) | Intent::Toggle(k) | Intent::Resized(k) => kept.extend(pos(k)),
                 Intent::Edge(Edge::Top) => kept.push(0),
                 Intent::Edge(Edge::Bottom) | Intent::Newest => kept.push(last),
                 Intent::JumpNew => {
@@ -732,7 +737,7 @@ impl MessagePane {
         let links = link_spots(here, &built, &lines, &owners);
         let pills = pill_spots(ws, &built, &lines, &owners);
         let older = !self.thread && t.has_more;
-        PaneLayout { lines, owners, slots, links, pills, items, index, from, to, count: order.len(), older, new_line, held: false, nothing_new: false, width, height }
+        PaneLayout { lines, owners, slots, links, pills, items, index, from, to, count: order.len(), older, new_line, held: false, nothing_new: false, width, height, limit: ws.settings.messages.collapse_lines }
     }
 
     /// Take up the lines built for this draw: a change in what is laid out goes to the view first (`rewrap`: another
@@ -743,6 +748,15 @@ impl MessagePane {
             Some(old) if (old.width, old.height) != (fresh.width, fresh.height) => self.view.push(Intent::Relayout { rewrap: true }),
             Some(old) if old.same(&fresh) => {}
             _ => self.view.push(Intent::Relayout { rewrap: false }),
+        }
+        // The setting for the cut changed (F6): the messages on the view change height, the view keeps its place.
+        if self.layout.as_ref().is_some_and(|o| o.limit != fresh.limit && !o.items.is_empty() && !fresh.items.is_empty()) {
+            let mut shown: Vec<String> = self.rows.iter().flatten().cloned().collect();
+            shown.dedup();
+            self.view.push(Intent::Relayout { rewrap: false });
+            for ts in shown {
+                self.view.push(Intent::Resized(ts));
+            }
         }
         let jump_ready = fresh.new_line.is_some() && !fresh.held;
         for intent in std::mem::take(&mut self.pending) {
@@ -3819,5 +3833,55 @@ mod tests {
         looks_changed();
         crate::tui::highlight::expanded(&file, "let a = 1;", plain);
         assert_eq!(crate::tui::highlight::calls(), once + 1, "a theme edited under its name shows its new colours");
+    }
+
+    /// A 60-line message read 30 lines into (a view of 20 rows), selected: the driver, and its ts.
+    fn read_into(limit: u32) -> (Driver, String) {
+        let (mut d, long) = long_third(60, 20);
+        d.ws.settings.messages.collapse_lines = limit;
+        d.select(&long);
+        if limit != 0 {
+            d.pane.toggle(long.clone());
+        }
+        d.draw();
+        d.push(Intent::Lines(30));
+        let rows = d.wait(1000);
+        assert!(row_of(&rows, "line 01").is_none() && row_of(&rows, "line 3").is_some(), "read into it: {rows:?}");
+        (d, long)
+    }
+
+    #[test]
+    fn collapse_all_keeps_the_views_place() {
+        let (mut d, long) = read_into(12);
+        // Left for a view and back: the pane hidden, then drawn again.
+        d.pane.collapse_all();
+        d.pane.hide();
+        d.draw();
+        let rows = d.wait(1000);
+        assert!(row_of(&rows, "line 01").is_some(), "the message's top is in view: {rows:?}");
+        assert!(d.pane.rows.contains(&Some(long.clone())), "and the selection is on screen");
+        assert_eq!(d.selected().as_deref(), Some(long.as_str()));
+    }
+
+    #[test]
+    fn a_shorter_collapse_setting_keeps_the_views_place() {
+        let (mut d, long) = read_into(0);
+        d.ws.settings.messages.collapse_lines = 12;
+        d.draw();
+        let rows = d.wait(1000);
+        assert!(row_of(&rows, "line 01").is_some(), "the message's top is in view: {rows:?}");
+        assert!(d.pane.rows.contains(&Some(long.clone())), "and the selection is on screen");
+    }
+
+    #[test]
+    fn cut_inside_quote() {
+        let ws = Workspace::default();
+        let quote: String = (1..=20).map(|n| format!("> quoted {n}")).collect::<Vec<_>>().join("\n");
+        let m = msg("1.0", "U1", &quote);
+        let rows = body(&folding(&ws, 12, None), &m);
+        assert_eq!(rows.len(), 13, "{rows:?}");
+        assert!(rows[..12].iter().all(|r| r.contains("quoted")), "twelve quoted rows, each with its bar: {rows:?}");
+        assert_eq!(rows[11].trim_start_matches(|c: char| !c.is_alphanumeric()).trim(), "quoted 12");
+        assert_eq!(rows[12], "+8 more lines", "the note stands outside the quote");
     }
 }
