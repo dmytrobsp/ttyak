@@ -941,7 +941,13 @@ impl App {
             }
             Command::Away(away) => {
                 let done = if away { "you appear away" } else { "you appear active" };
-                self.spawn_simple(done.into(), async move |client: Client| client.set_presence(away).await);
+                let rtm = self.rtm_commands.clone();
+                self.spawn_simple(done.into(), async move |client: Client| {
+                    client.set_presence(away).await?;
+                    // (The connection keeps its tickles to itself while away; back, it tells Slack at once.)
+                    away_commands(away).into_iter().for_each(|c| drop(rtm.send(c)));
+                    Ok(())
+                });
             }
             Command::Dnd(action) => {
                 use super::commands::DndAction;
@@ -7593,6 +7599,13 @@ const REQUEUE_DOWN: Duration = Duration::from_secs(30);
 /// ... or the last reconnect's look-up was this long ago (a short drop misses few pushes).
 const REQUEUE_EVERY: Duration = Duration::from_secs(300);
 
+/// What the live connection is told after `/away` (`away`) or `/active` worked: no tickles while away by choice;
+/// when back, a tickle at once so the dot turns green without waiting for the next one.
+fn away_commands(away: bool) -> Vec<slack_core::rtm::RtmCommand> {
+    use slack_core::rtm::RtmCommand;
+    if away { vec![RtmCommand::ManualAway(true)] } else { vec![RtmCommand::ManualAway(false), RtmCommand::Tickle] }
+}
+
 /// Whether a reconnect after `down` (None: not known) looks the people shown up again, the last time having
 /// been `since_last` ago (None: never).
 fn requeue_people(down: Option<Duration>, since_last: Option<Duration>) -> bool {
@@ -8142,6 +8155,13 @@ fn attachment_at(area: Rect, closable: usize, column: u16, row: u16) -> Option<u
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn away_stops_the_tickles_and_active_clears_the_stop_and_tickles_at_once() {
+        use slack_core::rtm::RtmCommand::{ManualAway, Tickle};
+        assert!(matches!(super::away_commands(true).as_slice(), [ManualAway(true)]));
+        assert!(matches!(super::away_commands(false).as_slice(), [ManualAway(false), Tickle]));
+    }
+
     #[test]
     fn a_gap_separates_the_call_bar_from_the_status_line() {
         use ratatui::layout::Rect; use super::bottom_rows;

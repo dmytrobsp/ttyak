@@ -628,6 +628,12 @@ impl Client {
         self.call_raw("users.prefs.set", &[("name", name.into()), ("value", value.into())]).await.map(|_| ())
     }
 
+    /// Whether the user has set themselves away (`users.getPresence`'s `manual_away` for themselves).
+    pub async fn manual_away(&self) -> Result<bool> {
+        let v = self.call_raw("users.getPresence", &[("user", self.session.user_id.clone())]).await?;
+        Ok(v["manual_away"].as_bool().unwrap_or(false))
+    }
+
     pub async fn set_presence(&self, away: bool) -> Result<()> {
         self.call_raw("users.setPresence", &[("presence", if away { "away" } else { "auto" }.into())]).await.map(|_| ())
     }

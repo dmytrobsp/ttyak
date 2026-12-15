@@ -34,7 +34,15 @@ pub enum RtmCommand {
     /// Ask for `user_change` events of these users (at most [`USER_CHANGE_SUB_MAX`]), as the
     /// web client does for the people it shows: Slack sends them only for people asked for.
     UserChangeSub { users: Vec<String> },
+    /// One tickle now, whatever the loop knows of a manual away (after `/active`).
+    Tickle,
+    /// The user set (or cleared) a manual away themselves (`/away`, `/active`): no tickles while it holds.
+    ManualAway(bool),
 }
+
+/// How often the loop tells Slack the user is active (its `tickle` frame): Slack marks a user away after 10 minutes
+/// without one, and pings do not count. The web client does not do it while the user is away by choice.
+pub const TICKLE_EVERY: Duration = Duration::from_secs(60);
 
 /// The most users one `user_change` subscription names (the web client's limit).
 pub const USER_CHANGE_SUB_MAX: usize = 100;
@@ -51,6 +59,85 @@ fn frame(cmd: RtmCommand, id: u64) -> Value {
         }
         RtmCommand::PresenceSub { users } => json!({"id": id, "type": "presence_sub", "ids": users}),
         RtmCommand::UserChangeSub { users } => json!({"id": id, "type": "subscription_update", "subtype": "user_change_subscribe_request", "ids": users}),
+        RtmCommand::Tickle => json!({"id": id, "type": "tickle", "reason": "polling"}),
+        // (Not a frame: `run_once` keeps it and never passes it here; a ping, should it come, is harmless.)
+        RtmCommand::ManualAway(_) => json!({"id": id, "type": "ping"}),
+    }
+}
+
+/// When the loop sends a tickle: right after Slack's hello once it is known whether the user is away by choice, then
+/// every [`TICKLE_EVERY`], never while they are. A loop that is not `enabled` (`ctl`: a script must not change
+/// anyone's presence) never does. The manual-away flag outlives a connection (a look-up that fails keeps what was
+/// known), nothing else does: [`Tickler::down`] clears the timer, so nothing goes out before the next hello.
+#[derive(Debug)]
+struct Tickler {
+    enabled: bool,
+    manual_away: bool,
+    next: Option<tokio::time::Instant>,
+    /// The hello tickle is owed, waiting for the look-up of the manual away.
+    awaiting: bool,
+    /// The flag was set by an event since the hello: newer than the look-up's answer.
+    fresh: bool,
+}
+
+impl Tickler {
+    fn new(enabled: bool) -> Tickler {
+        Tickler { enabled, manual_away: false, next: None, awaiting: false, fresh: false }
+    }
+
+    /// The connection ended (or a new one is starting): no timer until its hello.
+    fn down(&mut self) {
+        self.next = None;
+        self.awaiting = false;
+    }
+
+    /// Slack said hello at `now`: true if the manual away is to be looked up now ([`Tickler::answered`] follows).
+    fn hello(&mut self, now: tokio::time::Instant) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        self.next = Some(now + TICKLE_EVERY);
+        self.awaiting = true;
+        self.fresh = false;
+        true
+    }
+
+    /// The look-up's answer (None: it failed): true if the hello tickle goes out now.
+    fn answered(&mut self, away: Option<bool>) -> bool {
+        match away {
+            Some(a) if !self.fresh => self.manual_away = a,
+            _ => {}
+        }
+        std::mem::take(&mut self.awaiting) && !self.manual_away
+    }
+
+    /// True (once) when a tickle is due at `now`; the next is a full period later.
+    fn due(&mut self, now: tokio::time::Instant) -> bool {
+        match self.next {
+            Some(t) if now >= t => {
+                self.next = Some(now + TICKLE_EVERY);
+                !self.manual_away
+            }
+            _ => false,
+        }
+    }
+
+    fn next(&self) -> Option<tokio::time::Instant> {
+        self.next
+    }
+
+    fn set_manual_away(&mut self, away: bool) {
+        self.manual_away = away;
+        self.fresh = true;
+    }
+}
+
+/// `Some(away)` for the event that says the user set their own presence (`manual_presence_change`); an automatic
+/// change (`presence_change`, which comes for anyone) is not one.
+fn manual_presence_of(v: &Value) -> Option<bool> {
+    match (v["type"].as_str(), v["presence"].as_str()) {
+        (Some("manual_presence_change"), Some(p)) => Some(p == "away"),
+        _ => None,
     }
 }
 
@@ -163,15 +250,25 @@ impl Route {
 
 /// Start the RTM loop on the current tokio runtime.
 pub fn spawn(client: Client) -> Rtm {
+    spawn_with(client, true)
+}
+
+/// Like [`spawn`], but the connection never tickles: for a script (`ctl`), which must not keep anyone active.
+pub fn spawn_quiet(client: Client) -> Rtm {
+    spawn_with(client, false)
+}
+
+fn spawn_with(client: Client, tickles: bool) -> Rtm {
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<RtmCommand>();
     tokio::spawn(async move {
         let mut backoff = 1u64;
         let mut route = Route::default();
+        let mut tickler = Tickler::new(tickles);
         loop {
             // (Which socket it was and how it ended; none when no address was had.)
             let mut opened = None;
-            let result = run_once(&client, &ev_tx, &mut cmd_rx, route.gateway(std::time::Instant::now()), &mut opened).await;
+            let result = run_once(&client, &ev_tx, &mut cmd_rx, route.gateway(std::time::Instant::now()), &mut opened, &mut tickler).await;
             if let Some((socket, outcome)) = opened {
                 route.ended(socket, outcome, std::time::Instant::now());
             }
@@ -206,6 +303,7 @@ async fn run_once(
     cmd_rx: &mut mpsc::UnboundedReceiver<RtmCommand>,
     gateway: bool,
     opened: &mut Option<(Socket, Outcome)>,
+    tickler: &mut Tickler,
 ) -> anyhow::Result<()> {
     let (url, socket) = client.socket_url(gateway).await?;
     // (Until Slack's hello, or the server is seen refusing or closing: a network drop.)
@@ -227,13 +325,16 @@ async fn run_once(
     })?;
     drop(url);
     let (mut sink, mut stream) = ws.split();
+    tickler.down();
+    // The answers of the manual-away look-up, made beside the loop (the Web API may be slow while the socket is not).
+    let (away_tx, mut away_rx) = mpsc::unbounded_channel::<Option<bool>>();
     let mut next_id = 1u64;
     let mut ping = tokio::time::interval(Duration::from_secs(20));
     let mut last_seen = tokio::time::Instant::now();
     loop {
         tokio::select! {
-            frame = stream.next() => {
-                let Some(frame) = frame else {
+            msg = stream.next() => {
+                let Some(msg) = msg else {
                     closed_before_hello(opened);
                     anyhow::bail!("websocket closed")
                 };
@@ -242,13 +343,24 @@ async fn run_once(
                     anyhow::bail!("signed out");
                 }
                 last_seen = tokio::time::Instant::now();
-                match frame? {
+                match msg? {
                     WsMessage::Text(text) => {
                         let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
                         match incoming(&v) {
                             Incoming::Hello => {
                                 *opened = Some((socket, Outcome::Hello));
                                 let _ = ev_tx.send(RtmEvent::Connected(socket));
+                                // (A manual away may have been set or cleared while the connection was down.)
+                                if tickler.hello(tokio::time::Instant::now()) {
+                                    let (client, tx) = (client.clone(), away_tx.clone());
+                                    drop(tokio::spawn(async move {
+                                        let r = tokio::time::timeout(Duration::from_secs(10), client.manual_away()).await;
+                                        if !matches!(r, Ok(Ok(_))) {
+                                            tracing::debug!("rtm: users.getPresence: {r:?}");
+                                        }
+                                        let _ = tx.send(r.ok().and_then(Result::ok));
+                                    }));
+                                }
                             }
                             Incoming::Skip => {}
                             Incoming::Goodbye => {
@@ -256,6 +368,9 @@ async fn run_once(
                                 anyhow::bail!("server said goodbye")
                             }
                             Incoming::Event => {
+                                if let Some(away) = manual_presence_of(&v) {
+                                    tickler.set_manual_away(away);
+                                }
                                 if ev_tx.send(RtmEvent::Event(v)).is_err() {
                                     return Ok(());
                                 }
@@ -280,8 +395,35 @@ async fn run_once(
                 next_id += 1;
                 sink.send(WsMessage::Text(json!({"id": next_id, "type": "ping"}).to_string().into())).await?;
             }
+            _ = async {
+                match tickler.next() {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if tickler.due(tokio::time::Instant::now()) {
+                    next_id += 1;
+                    tracing::debug!("rtm: tickle");
+                    sink.send(WsMessage::Text(frame(RtmCommand::Tickle, next_id).to_string().into())).await?;
+                }
+            }
+            Some(away) = away_rx.recv() => {
+                if tickler.answered(away) {
+                    next_id += 1;
+                    tracing::debug!("rtm: tickle (hello)");
+                    sink.send(WsMessage::Text(frame(RtmCommand::Tickle, next_id).to_string().into())).await?;
+                }
+            }
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else { return Ok(()) };
+                if let RtmCommand::ManualAway(away) = cmd {
+                    tickler.set_manual_away(away);
+                    continue;
+                }
+                // (A tickle asked for before this connection's hello: the hello's covers it.)
+                if matches!(cmd, RtmCommand::Tickle) && (tickler.next().is_none() || !tickler.enabled) {
+                    continue;
+                }
                 next_id += 1;
                 sink.send(WsMessage::Text(frame(cmd, next_id).to_string().into())).await?;
             }
@@ -305,6 +447,83 @@ mod tests {
         let f = frame(RtmCommand::UserChangeSub { users: vec!["U2".into(), "U3".into()] }, 7);
         assert_eq!(f, json!({"id": 7, "type": "subscription_update", "subtype": "user_change_subscribe_request", "ids": ["U2", "U3"]}));
         assert_eq!(frame(RtmCommand::PresenceSub { users: vec!["U2".into()] }, 8), json!({"id": 8, "type": "presence_sub", "ids": ["U2"]}));
+    }
+
+    #[test]
+    fn the_tickle_frame() {
+        assert_eq!(frame(RtmCommand::Tickle, 9), json!({"id": 9, "type": "tickle", "reason": "polling"}));
+    }
+
+    #[test]
+    fn tickles_at_hello_and_every_minute_but_not_while_manually_away() {
+        let t0 = tokio::time::Instant::now();
+        let mut t = Tickler::new(true);
+        assert!(t.hello(t0) && t.answered(Some(false)), "right after hello");
+        assert!(!t.due(t0 + TICKLE_EVERY - Duration::from_secs(1)), "not before the minute is up");
+        assert!(t.due(t0 + TICKLE_EVERY), "one per TICKLE_EVERY");
+        assert!(!t.due(t0 + TICKLE_EVERY), "once");
+        assert_eq!(t.next(), Some(t0 + TICKLE_EVERY * 2));
+        // A manual away: no tickles, and the clock goes on.
+        t.set_manual_away(true);
+        assert!(!t.due(t0 + TICKLE_EVERY * 2), "manually away: none");
+        // A reconnect while manually away sends none either (the flag outlives the connection).
+        t.down();
+        assert!(t.hello(t0 + TICKLE_EVERY * 2 + Duration::from_secs(5)) && !t.answered(None), "hello while manually away");
+        // Back to automatic: the next tick sends again.
+        t.set_manual_away(false);
+        assert!(t.due(t0 + TICKLE_EVERY * 3 + Duration::from_secs(5)));
+        // A late tick (the machine slept) is one tickle, the next a full period after it.
+        let late = t0 + TICKLE_EVERY * 10;
+        assert!(t.due(late));
+        assert_eq!(t.next(), Some(late + TICKLE_EVERY));
+    }
+
+    #[test]
+    fn a_new_connection_sends_no_tickle_before_hello_and_asks_the_manual_away_afresh() {
+        let t0 = tokio::time::Instant::now();
+        let mut t = Tickler::new(true);
+        assert!(t.hello(t0));
+        assert!(t.answered(Some(false)), "hello: asked, not away: tickle");
+        // The connection drops; the reconnect comes after more than the rest of the minute.
+        t.down();
+        assert_eq!(t.next(), None, "nothing armed before the next hello");
+        assert!(!t.due(t0 + TICKLE_EVERY * 5), "no tickle before hello");
+        // An away set while disconnected: the answer at hello says so, and nothing goes out.
+        let t1 = t0 + TICKLE_EVERY * 5;
+        t.hello(t1);
+        assert!(!t.answered(Some(true)), "away set during the outage: no hello tickle");
+        assert!(!t.due(t1 + TICKLE_EVERY), "and none later");
+        // An event that came while the answer was awaited is newer than the answer.
+        t.down();
+        t.hello(t1);
+        t.set_manual_away(false);
+        assert!(t.answered(Some(true)), "the newer event wins, the hello tickle goes");
+        assert!(t.due(t1 + TICKLE_EVERY));
+        // A failed look-up keeps what was known.
+        t.set_manual_away(true);
+        t.down();
+        t.hello(t1);
+        assert!(!t.answered(None));
+    }
+
+    #[test]
+    fn a_quiet_loop_never_tickles() {
+        let t0 = tokio::time::Instant::now();
+        let mut t = Tickler::new(false);
+        assert!(!t.hello(t0));
+        assert!(!t.answered(Some(false)));
+        assert_eq!(t.next(), None);
+        assert!(!t.due(t0 + TICKLE_EVERY * 3));
+    }
+
+    #[test]
+    fn only_a_manual_change_of_your_own_presence_sets_manual_away() {
+        assert_eq!(manual_presence_of(&json!({"type": "manual_presence_change", "presence": "away"})), Some(true));
+        assert_eq!(manual_presence_of(&json!({"type": "manual_presence_change", "presence": "active"})), Some(false));
+        // An automatic away (for oneself or anyone) says nothing about the manual one.
+        assert_eq!(manual_presence_of(&json!({"type": "presence_change", "presence": "away", "user": "U1"})), None);
+        assert_eq!(manual_presence_of(&json!({"type": "message", "text": "hi"})), None);
+        assert_eq!(manual_presence_of(&json!({"type": "manual_presence_change"})), None);
     }
 
     #[test]
