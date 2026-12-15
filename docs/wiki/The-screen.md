@@ -46,12 +46,14 @@ scrolling); a glide under way goes on to the same message and line whatever come
 
 ### Long messages and snippets
 
-A message whose text runs past 12 lines (code blocks and the text of attachments count; one hidden line is shown rather
-than cut) shows its first 12 and an italic "+N more lines · z to expand" (in the accent colour) under them. Its pictures, files, reactions,
-"Sent using" and reply count always show below. `z` on the selected message shows it whole, ending with an italic "z to collapse" row (the key as you bound it; an expanded snippet adds its viewer key: "z to collapse · ␣o to view"), and `z` again cuts it; the
-view keeps the message's top where it is, so you read on downward, and ↑ / ↓ read through an expanded message that is
-taller than the view as they do any tall one. A collapsed one is a single step. F6 → Messages & media → Collapse long
-messages after sets the length (5 to 40 lines, or never). The Threads feed and Activity cut their own way.
+A message whose text runs past 12 lines (code blocks and the text of attachments count; one hidden line is shown
+rather than cut) shows its first 12 and an italic "+N more lines · z to expand" (in the accent colour) under them. Its
+pictures, files, reactions, "Sent using" and reply count always show below. `z` on the selected message shows it
+whole, ending with an italic "z to collapse" row (the key as you bound it; an expanded snippet adds its viewer key: "z
+to collapse · ␣o to view"), and `z` again cuts it; the view keeps the message's top where it is, so you read on
+downward, and ↑ / ↓ read through an expanded message that is taller than the view as they do any tall one. A collapsed
+one is a single step. F6 → Messages & media → Collapse long messages after sets the length (5 to 40 lines, or never).
+The Threads feed and Activity cut their own way.
 
 `z` also shows a snippet's text in place of its 5-line preview: the first time it is fetched ("loading…" meanwhile, a
 "could not load" row if it fails), then kept for the session, so cutting and showing it again is instant. In place it

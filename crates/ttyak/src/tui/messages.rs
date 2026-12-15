@@ -1053,13 +1053,15 @@ fn more_lines_note(more: u64, open_key: &str, width: usize) -> Line<'static> {
 
 /// An expanded snippet: its text up to [`SNIPPET_EXPANDED`] lines in a code box (clipped, not wrapped), as the
 /// preview, then what is left of it for the viewer; a row for the time the text comes, or for why it did not.
-fn snippet_expanded(file: &File, text: Option<&Result<String, String>>, width: usize, open_key: &str) -> Vec<Line<'static>> {
+fn snippet_expanded(file: &File, text: Option<&Result<String, String>>, width: usize, open_key: &str, hint: bool) -> Vec<Line<'static>> {
     let dim = Style::default().fg(super::theme::p().dim);
     // The row for the wait (or the failure) fills the rows the preview had: the message does not shrink under a view that
     // follows the newest, so what you read stays on its rows until the text comes.
+    let hint_row = || collapse_hint(&expand_key(), Some(open_key), width.saturating_sub(2)).filter(|_| hint);
     let held = |row: Line<'static>| {
         let mut rows = vec![row];
         rows.resize(snippet_preview(file, width, open_key).len().max(1), Line::raw(""));
+        rows.extend(hint_row());
         text::shaded(rows, width)
     };
     let text = match text {
@@ -1081,7 +1083,7 @@ fn snippet_expanded(file: &File, text: Option<&Result<String, String>>, width: u
     if total > SNIPPET_EXPANDED {
         out.push(more_lines_note((total - SNIPPET_EXPANDED) as u64, open_key, width));
     }
-    out.extend(collapse_hint(&expand_key(), Some(open_key), width.saturating_sub(2)));
+    out.extend(hint_row());
     text::shaded(out, width)
 }
 
@@ -1558,10 +1560,12 @@ pub fn message_body(here: &Here, m: &Message, width: usize, summary: bool, thumb
         let hidden = out.len() - text_from - kept;
         out.truncate(text_from + kept);
         out.push(collapse_note(hidden, &expand_key(), width));
-    } else if kept > 0 && out.len() - text_from > kept + 1 {
-        // Expanded (and long enough to be cut): the way back is said on its last row.
+    } else if kept > 0 && out.len() - text_from > kept + 1 && !m.files.iter().any(File::is_snippet) {
+        // Expanded (and long enough to be cut): the way back is said on its last row (a snippet's, when it has one).
         out.extend(collapse_hint(&expand_key(), None, width));
     }
+    // One row says how to collapse the message: on its last snippet when it has any.
+    let last_snippet = m.files.iter().rev().find(|f| f.is_snippet()).map(|f| f.id.as_str());
     for file in &m.files {
         let icon = if file.is_image() {
             "🖼\u{fe0f} "
@@ -1581,7 +1585,7 @@ pub fn message_body(here: &Here, m: &Message, width: usize, summary: bool, thumb
         if file.is_snippet() {
             let open_key = OPEN_KEY.read().unwrap_or_else(|e| e.into_inner());
             if here.fold.expanded.is_some_and(|open| open.contains(&m.ts)) {
-                out.extend(snippet_expanded(file, here.fold.snippets.and_then(|texts| texts.get(&file.id)), width, &open_key));
+                out.extend(snippet_expanded(file, here.fold.snippets.and_then(|texts| texts.get(&file.id)), width, &open_key, last_snippet == Some(file.id.as_str())));
             } else {
                 out.extend(snippet_preview(file, width, &open_key));
             }
@@ -4070,5 +4074,31 @@ mod tests {
         let rows = d.draw();
         assert_eq!(row_of(&rows, "line 01"), Some(top));
         assert!(row_of(&rows, "to collapse").is_none());
+    }
+
+    #[test]
+    fn one_collapse_row_per_message_and_on_the_wait_and_error_rows() {
+        expand_key_for_test("z");
+        let ws = Workspace::default();
+        let file = File { id: "FONE".into(), name: "r.txt".into(), mode: "snippet".into(), filetype: "text".into(), preview: Some("one\ntwo".into()), lines: Some(40), ..Default::default() };
+        let m = Message { files: vec![file], ..msg("1.0", "U1", &numbered_lines("line", 30)) };
+        let open: std::collections::HashSet<String> = ["1.0".to_string()].into();
+        let mut texts = crate::tui::applink::SnippetTexts::new();
+        let count = |texts: &crate::tui::applink::SnippetTexts| {
+            let fold = crate::tui::applink::Fold { limit: 12, expanded: Some(&open), snippets: Some(texts) };
+            let rows = body(&Here { fold, ..Here::alone(&ws) }, &m);
+            (rows.iter().filter(|r| r.contains("to collapse")).count(), rows)
+        };
+        // Long text and a snippet: one row, at the very end of the message.
+        texts.insert("FONE".into(), Ok(numbered_lines("text", 20)));
+        let (n, rows) = count(&texts);
+        assert_eq!((n, rows.last().map(|r| r.trim().to_string())), (1, Some("z to collapse".into())), "{rows:?}");
+        // While the text comes, and when it could not: the message is expanded, so the row is there.
+        texts.clear();
+        let (n, rows) = count(&texts);
+        assert_eq!((n, rows.last().map(|r| r.trim().to_string())), (1, Some("z to collapse".into())), "loading: {rows:?}");
+        texts.insert("FONE".into(), Err("no".into()));
+        let (n, rows) = count(&texts);
+        assert_eq!((n, rows.last().map(|r| r.trim().to_string())), (1, Some("z to collapse".into())), "error: {rows:?}");
     }
 }
