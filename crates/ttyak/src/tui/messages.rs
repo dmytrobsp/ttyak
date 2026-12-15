@@ -62,6 +62,7 @@ thread_local! {
 
 /// The theme, the time zone, the open key or the language changed: lines built before are built again.
 pub fn looks_changed() {
+    super::highlight::forget();
     #[cfg(not(test))]
     LOOK_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(test)]
@@ -275,6 +276,8 @@ pub struct MessagePane {
     /// part may start above what is loaded. While it does, there is no line: older pages are on their way to it (the
     /// jump waits for them), or a note at the top ([`MORE_NEW_ABOVE`]) says so, until scrolling up loads it.
     pub new_above: bool,
+    /// The messages (ts) shown whole though long, and with their snippets' texts: kept per visit.
+    pub expanded: std::collections::HashSet<String>,
 }
 
 impl Default for MessagePane {
@@ -301,6 +304,7 @@ impl Default for MessagePane {
             wanted: Vec::new(),
             new_since: None,
             new_above: false,
+            expanded: std::collections::HashSet::new(),
         }
     }
 }
@@ -315,7 +319,39 @@ const LOADING_OLDER: &str = "Loading older messages…";
 const BEGINNING: &str = "— beginning of conversation —";
 
 /// The pane's words shown through `tr`.
-pub const WORDS: &[&str] = &[LOADING_OLDER, BEGINNING, MORE_NEW_ABOVE];
+pub const WORDS: &[&str] = &[LOADING_OLDER, BEGINNING, MORE_NEW_ABOVE, COLLAPSED_ONE, COLLAPSED, COLLAPSED_ONE_UNBOUND, COLLAPSED_UNBOUND, SNIPPET_LOADING, SNIPPET_FAILED];
+
+/// Under the first lines of a long message: how many are left, and the key that shows them (`{key}`, `{n}`).
+const COLLAPSED_ONE: &str = "+1 more line · {key} to expand";
+const COLLAPSED: &str = "+{n} more lines · {key} to expand";
+/// The same while no key is bound to expanding.
+const COLLAPSED_ONE_UNBOUND: &str = "+1 more line";
+const COLLAPSED_UNBOUND: &str = "+{n} more lines";
+
+/// In the place of an expanded snippet's text while it comes, and when it could not (`{name}`, `{error}`).
+const SNIPPET_LOADING: &str = "loading…";
+const SNIPPET_FAILED: &str = "could not load {name}: {error}";
+
+/// The expand key as the note under a long message names it (empty: not bound, or not set yet).
+static EXPAND_KEY: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+
+/// The key that expands a message, for "+N more lines · z to expand".
+pub fn set_expand_key(key: String) {
+    *EXPAND_KEY.write().unwrap_or_else(|e| e.into_inner()) = key;
+    looks_changed();
+}
+
+/// The note under a cut message: `hidden` lines left, dim, clipped to `width`.
+fn collapse_note(hidden: usize, key: &str, width: usize) -> Line<'static> {
+    let word = match (hidden == 1, key.is_empty()) {
+        (true, false) => COLLAPSED_ONE,
+        (false, false) => COLLAPSED,
+        (true, true) => COLLAPSED_ONE_UNBOUND,
+        (false, true) => COLLAPSED_UNBOUND,
+    };
+    let note = super::i18n::tr(word).replace("{n}", &hidden.to_string()).replace("{key}", key);
+    Line::from(super::highlight::clip_spans(vec![Span::styled(note, Style::default().fg(super::theme::p().dim))], width))
+}
 
 impl MessagePane {
     /// A pane in thread mode.
@@ -339,6 +375,23 @@ impl MessagePane {
         (self.layout, self.waiting, self.frame_at, self.older) = (None, None, None, false);
         self.pending.clear();
         self.rows.clear();
+        self.expanded.clear();
+    }
+
+    /// Every long message collapsed again (another conversation or view, the thread closed).
+    pub fn collapse_all(&mut self) {
+        self.expanded.clear();
+    }
+
+    /// Message `ts` expanded if it was collapsed and the other way round (`z`); the view keeps its top where it is.
+    /// Whether it is expanded now.
+    pub fn toggle(&mut self, ts: String) -> bool {
+        let now = self.expanded.insert(ts.clone());
+        if !now {
+            self.expanded.remove(&ts);
+        }
+        self.push(Intent::Toggle(ts));
+        now
     }
 
     /// Back to the newest message, following new ones, the selection on it (you sent).
@@ -627,6 +680,7 @@ impl MessagePane {
     #[allow(clippy::too_many_arguments)]
     fn lay_out(&self, here: &Here, t: &Timeline, order: &[&str], from: usize, to: usize, width: u16, height: usize, thumb_size: ThumbSize, avatars: Avatars, first_new: Option<&str>, above: bool) -> PaneLayout {
         let ws = here.ws;
+        let here = &Here { fold: super::applink::Fold { limit: ws.settings.messages.collapse_lines as usize, expanded: Some(&self.expanded), ..here.fold }, ..*here };
         let text_width = width.saturating_sub(1 + GUTTER) as usize;
         let (mut lines, mut owners, mut slots) = build_lines_range(here, t, from, to, text_width, self.thread, thumb_size, avatars, first_new);
         let mut new_line = None;
@@ -898,6 +952,64 @@ pub fn set_open_key(key: String) {
     looks_changed();
 }
 
+/// Whether what was searched for (`query`: its words, not the `in:`-like modifiers) is in the text of `m` only below
+/// the cut: some word is in the message drawn whole, none in the rows it keeps when cut. `pane_width`: the pane's
+/// whole width (as the pane lays out: borders, gutter and the large avatars' indent come off it).
+pub fn match_under_cut(here: &Here, m: &Message, pane_width: u16, query: &str) -> bool {
+    let limit = here.ws.settings.messages.collapse_lines as usize;
+    let words: Vec<String> = query.split_whitespace().filter(|w| !w.contains(':')).map(|w| w.trim_matches('"').to_lowercase()).filter(|w| !w.is_empty()).collect();
+    if limit == 0 || words.is_empty() {
+        return false;
+    }
+    let settings = &here.ws.settings.messages;
+    let indent = if settings.avatars && settings.large_avatars { super::media::AVATAR_SIZE_LARGE.0 as usize + 1 } else { 0 };
+    let width = (pane_width.saturating_sub(2 + 1 + GUTTER) as usize).saturating_sub(indent);
+    let rows = |fold: super::applink::Fold| message_body(&Here { fold, ..*here }, m, width, true, &|_, _| None).0.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>().to_lowercase()).collect::<Vec<_>>();
+    let (cut, whole) = (rows(super::applink::Fold { limit, ..Default::default() }), rows(Default::default()));
+    // The cut rows are the first of the whole ones; then comes the note (which is no text of the message).
+    let Some(kept) = cut.iter().zip(&whole).position(|(c, w)| c != w) else { return false };
+    // (The cut has the note and so one row more than the text rows it keeps are fewer than the whole's.)
+    let hidden = whole.len() + 1 - cut.len();
+    let has = |rows: &[String]| rows.iter().any(|r| words.iter().any(|w| r.contains(w.as_str())));
+    !has(&cut[..kept]) && has(&whole[kept..kept + hidden])
+}
+
+/// The most lines of an expanded snippet shown in place (the viewer shows the rest).
+const SNIPPET_EXPANDED: usize = 500;
+
+/// "+N more lines · ␣o to view" under a snippet's lines, dim, clipped.
+fn more_lines_note(more: u64, open_key: &str, width: usize) -> Line<'static> {
+    let view = if open_key.is_empty() { String::new() } else { format!(" · {open_key} to view") };
+    let note = Span::styled(format!("+{more} more line{}{view}", if more == 1 { "" } else { "s" }), Style::default().fg(super::theme::p().dim));
+    Line::from(super::highlight::clip_spans(vec![note], width.saturating_sub(2)))
+}
+
+/// An expanded snippet: its text up to [`SNIPPET_EXPANDED`] lines in a code box (clipped, not wrapped), as the
+/// preview, then what is left of it for the viewer; a row for the time the text comes, or for why it did not.
+fn snippet_expanded(file: &File, text: Option<&Result<String, String>>, width: usize, open_key: &str) -> Vec<Line<'static>> {
+    let dim = Style::default().fg(super::theme::p().dim);
+    let text = match text {
+        None => return text::shaded(vec![Line::styled(super::i18n::tr(SNIPPET_LOADING).into_owned(), dim)], width),
+        Some(Err(e)) => {
+            let name = if file.title.is_empty() { &file.name } else { &file.title };
+            let row = super::i18n::tr(SNIPPET_FAILED).replace("{name}", name).replace("{error}", e);
+            return text::shaded(vec![Line::from(super::highlight::clip_spans(vec![Span::styled(row, dim)], width.saturating_sub(2)))], width);
+        }
+        Some(Ok(text)) => text,
+    };
+    let total = text.lines().count();
+    // (Only what is shown is highlighted.)
+    let shown: String = text.lines().take(SNIPPET_EXPANDED).collect::<Vec<_>>().join("\n");
+    let mut out: Vec<Line<'static>> = super::highlight::expanded(file, &shown, Style::default().fg(super::theme::p().code_fg))
+        .into_iter()
+        .map(|spans| Line::from(super::highlight::clip_spans(spans, width.saturating_sub(2))))
+        .collect();
+    if total > SNIPPET_EXPANDED {
+        out.push(more_lines_note((total - SNIPPET_EXPANDED) as u64, open_key, width));
+    }
+    text::shaded(out, width)
+}
+
 /// A snippet's first lines in a code box (clipped, not wrapped), then how many are left.
 fn snippet_preview(file: &File, width: usize, open_key: &str) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = super::highlight::preview(file, Style::default().fg(super::theme::p().code_fg))
@@ -909,9 +1021,7 @@ fn snippet_preview(file: &File, width: usize, open_key: &str) -> Vec<Line<'stati
     // Slack's own count first: `lines` includes a trailing newline as a line.
     let more = file.lines_more.or(file.lines.map(|n| n.saturating_sub(shown))).unwrap_or(0);
     if more > 0 {
-        let view = if open_key.is_empty() { String::new() } else { format!(" · {open_key} to view") };
-        let note = Span::styled(format!("+{more} more line{}{view}", if more == 1 { "" } else { "s" }), Style::default().fg(super::theme::p().dim));
-        out.push(Line::from(super::highlight::clip_spans(vec![note], width.saturating_sub(2))));
+        out.push(more_lines_note(more, open_key, width));
     }
     text::shaded(out, width)
 }
@@ -1346,6 +1456,7 @@ pub fn message_body(here: &Here, m: &Message, width: usize, summary: bool, thumb
     if summary && m.subtype.as_deref() == Some("thread_broadcast") {
         out.push(Line::styled("↳ replied to a thread", Style::default().fg(super::theme::p().dim)));
     }
+    let text_from = out.len();
     out.extend(body);
     for att in &m.attachments {
         let detail = att["text"].as_str().unwrap_or("");
@@ -1365,6 +1476,14 @@ pub fn message_body(here: &Here, m: &Message, width: usize, summary: bool, thumb
             }
         }
     }
+    // Long text is cut here, in what the text built (not as lines cut after the layout): the pictures, files, "Sent
+    // using", reactions and replies below it always show. One hidden line is shown (the note would take its row).
+    let kept = here.fold.limit;
+    if kept > 0 && out.len() - text_from > kept + 1 && !here.fold.expanded.is_some_and(|open| open.contains(&m.ts)) {
+        let hidden = out.len() - text_from - kept;
+        out.truncate(text_from + kept);
+        out.push(collapse_note(hidden, &EXPAND_KEY.read().unwrap_or_else(|e| e.into_inner()), width));
+    }
     for file in &m.files {
         let icon = if file.is_image() {
             "🖼\u{fe0f} "
@@ -1382,7 +1501,12 @@ pub fn message_body(here: &Here, m: &Message, width: usize, summary: bool, thumb
             Span::styled(format!("  {}", text::human_size(file.size)), Style::default().fg(super::theme::p().dim)),
         ]));
         if file.is_snippet() {
-            out.extend(snippet_preview(file, width, &OPEN_KEY.read().unwrap_or_else(|e| e.into_inner())));
+            let open_key = OPEN_KEY.read().unwrap_or_else(|e| e.into_inner());
+            if here.fold.expanded.is_some_and(|open| open.contains(&m.ts)) {
+                out.extend(snippet_expanded(file, here.fold.snippets.and_then(|texts| texts.get(&file.id)), width, &open_key));
+            } else {
+                out.extend(snippet_preview(file, width, &open_key));
+            }
         }
         // Fitted to the pane (the thread pane is narrow); a smaller fit is cached separately.
         if let Some(size) = thumb_size(file, width.min(u16::MAX as usize) as u16).filter(|(cols, _)| (*cols as usize) <= width) {
@@ -1587,7 +1711,7 @@ mod tests {
         let workspaces = vec![("https://acme.slack.com/".to_string(), "T1".to_string())];
         let names = vec!["acme".to_string()];
         let authors = crate::tui::applink::Authors::new();
-        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None };
+        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None, fold: Default::default() };
         let url = "https://acme.slack.com/archives/C1/p1729440000123456";
         let m = msg("1.0", "U2", &format!("see <{url}|> and <https://x.y> then <{url}|the fix>"));
         let (lines, _) = message_body(&here, &m, 12, false, &|_, _| None);
@@ -1624,7 +1748,7 @@ mod tests {
         let workspaces = vec![("https://acme.slack.com/".to_string(), "T1".to_string())];
         let names = vec!["acme".to_string()];
         let authors = crate::tui::applink::Authors::new();
-        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None };
+        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None, fold: Default::default() };
         let media = Media::with(ratatui_image::picker::Picker::halfblocks());
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 8)).unwrap();
         let mut pane = MessagePane::default();
@@ -1667,7 +1791,7 @@ mod tests {
         t.upsert(m);
         let (workspaces, names) = (vec![], vec![]);
         let authors = crate::tui::applink::Authors::new();
-        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None };
+        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None, fold: Default::default() };
         let media = Media::with(ratatui_image::picker::Picker::halfblocks());
         // The `terminal` theme: dim is the selection's own colour.
         let pal = crate::tui::theme::TERMINAL;
@@ -1700,7 +1824,7 @@ mod tests {
         t.upsert(msg("1729440000.000200", "U3", "```code```"));
         let (workspaces, names) = (vec![], vec![]);
         let authors = crate::tui::applink::Authors::new();
-        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None };
+        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None, fold: Default::default() };
         let media = Media::with(ratatui_image::picker::Picker::halfblocks());
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10)).unwrap();
         let p = crate::tui::theme::p();
@@ -1739,7 +1863,7 @@ mod tests {
         t.upsert(msg("1729440000.000200", "U3", "there"));
         let (workspaces, names) = (vec![], vec![]);
         let authors = crate::tui::applink::Authors::new();
-        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None };
+        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None, fold: Default::default() };
         let media = Media::with(ratatui_image::picker::Picker::halfblocks());
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10)).unwrap();
         let p = crate::tui::theme::p();
@@ -1773,7 +1897,7 @@ mod tests {
         t.upsert(Message { files: vec![image], ..msg("1729440000.000100", "U2", "look") });
         let (workspaces, names) = (vec![], vec![]);
         let authors = crate::tui::applink::Authors::new();
-        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None };
+        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None, fold: Default::default() };
         // kitty's placeholder cells keep the background under them (half blocks paint their own).
         let mut picker = ratatui_image::picker::Picker::halfblocks();
         picker.set_protocol_type(ratatui_image::picker::ProtocolType::Kitty);
@@ -1811,7 +1935,7 @@ mod tests {
         let workspaces = vec![("https://acme.slack.com/".to_string(), "T1".to_string())];
         let names = vec!["acme".to_string()];
         let authors = crate::tui::applink::Authors::new();
-        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None };
+        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None, fold: Default::default() };
         let media = Media::with(ratatui_image::picker::Picker::halfblocks());
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 8)).unwrap();
         let mut pane = MessagePane::default();
@@ -1886,7 +2010,7 @@ mod tests {
         t.upsert(Message { reactions: vec![r("eyes", &["U2", "U3"]), r("piggy", &["U0"]), r("tada", &["U2"])], ..msg("1729440000.000100", "U2", "look") });
         let (workspaces, names) = (vec![], vec![]);
         let authors = crate::tui::applink::Authors::new();
-        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None };
+        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None, fold: Default::default() };
         let media = Media::with(ratatui_image::picker::Picker::halfblocks());
         // Narrow: the pills wrap onto two rows.
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(18, 10)).unwrap();
@@ -1930,7 +2054,7 @@ mod tests {
         t.upsert(Message { reactions: vec![r(long), r("ok"), r("eyes")], ..msg("1729440000.000100", "U2", "look") });
         let (workspaces, names) = (vec![], vec![]);
         let authors = crate::tui::applink::Authors::new();
-        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None };
+        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None, fold: Default::default() };
         let media = Media::with(ratatui_image::picker::Picker::halfblocks());
         for width in [30, 100] {
             let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 10)).unwrap();
@@ -2110,7 +2234,7 @@ mod tests {
     #[test]
     fn a_message_taller_than_the_view_stays_put_when_selected() {
         let mut ws = Workspace::default();
-        ws.settings.messages.smooth_scrolling = false;
+        (ws.settings.messages.smooth_scrolling, ws.settings.messages.collapse_lines) = (false, 0);
         ws.users.insert("U1".into(), slack_core::types::User { id: "U1".into(), name: "ann".into(), ..Default::default() });
         let mut t = Timeline { loaded: true, ..Default::default() };
         t.upsert(msg("1700000000.000000", "U1", "before"));
@@ -2189,6 +2313,9 @@ mod tests {
         fn new(ws: Workspace, t: Timeline, thread: bool, h: u16) -> Driver {
             let mut pane = if thread { MessagePane::thread() } else { MessagePane::default() };
             pane.clock = Some(Instant::now());
+            // (Long messages are shown whole here: these tests walk through tall ones. The collapse has its own.)
+            let mut ws = ws;
+            ws.settings.messages.collapse_lines = 0;
             Driver { ws, t, pane, w: 60, h, media: Media::with(ratatui_image::picker::Picker::halfblocks()) }
         }
 
@@ -3426,7 +3553,7 @@ mod tests {
         let workspaces = vec![("https://acme.slack.com/".to_string(), "T1".to_string())];
         let names = vec!["acme".to_string()];
         let authors = crate::tui::applink::Authors::new();
-        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None };
+        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None, fold: Default::default() };
         let media = Media::with(ratatui_image::picker::Picker::halfblocks());
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 12)).unwrap();
         let mut pane = MessagePane::default();
@@ -3440,5 +3567,257 @@ mod tests {
         assert_eq!(pane.authors_wanted().count(), 0);
         assert_eq!(pane.app_links_drawn(), 0);
         assert_eq!(pane.area, Rect::default());
+    }
+
+    /// Message `k` of a conversation: its text.
+    fn long(n: usize) -> Message {
+        msg("1.0", "U1", &numbered_lines("line", n))
+    }
+
+    /// `here` folding messages after `limit` lines, `open` expanded.
+    fn folding<'a>(ws: &'a Workspace, limit: usize, open: Option<&'a std::collections::HashSet<String>>) -> Here<'a> {
+        Here { fold: crate::tui::applink::Fold { limit, expanded: open, snippets: None }, ..Here::alone(ws) }
+    }
+
+    fn body(here: &Here, m: &Message) -> Vec<String> {
+        plain(&message_body(here, m, 60, true, &|_, _| None).0)
+    }
+
+    #[test]
+    fn long_text_cut_at_collapse_lines() {
+        let ws = Workspace::default();
+        let mut m = long(14);
+        m.files = vec![File { id: "F1".into(), name: "a.zip".into(), mimetype: "application/zip".into(), ..Default::default() }];
+        m.reactions = vec![slack_core::types::Reaction { name: "tada".into(), users: vec![], count: 2 }];
+        m.reply_count = 2;
+        let rows = body(&folding(&ws, 12, None), &m);
+        assert_eq!(rows[..12], numbered_lines("line", 12).lines().collect::<Vec<_>>(), "the first twelve lines of the text");
+        assert_eq!(rows[12], "+2 more lines", "the note (the expand key is not set in a test)");
+        assert!(rows[13].contains("a.zip"), "the file still shows under the cut: {rows:?}");
+        assert!(rows[14].contains('2'), "the reactions still show: {rows:?}");
+        assert!(rows[15].contains("2 replies"), "the reply count still shows: {rows:?}");
+        assert_eq!(rows.len(), 16);
+    }
+
+    #[test]
+    fn one_hidden_line_is_not_worth_a_cut() {
+        let ws = Workspace::default();
+        assert_eq!(body(&folding(&ws, 12, None), &long(13)).len(), 13, "the note would take the line it hides");
+        assert_eq!(body(&folding(&ws, 12, None), &long(12)).len(), 12);
+        assert_eq!(body(&folding(&ws, 12, None), &long(14)).len(), 13, "twelve and the note");
+    }
+
+    #[test]
+    fn collapse_zero_never_cuts() {
+        let ws = Workspace::default();
+        assert_eq!(body(&folding(&ws, 0, None), &long(80)).len(), 80);
+        assert_eq!(body(&Here::alone(&ws), &long(80)).len(), 80, "no fold given: the Threads feed and Activity cut their own");
+    }
+
+    #[test]
+    fn an_expanded_message_shows_all_of_it() {
+        let ws = Workspace::default();
+        let open: std::collections::HashSet<String> = ["1.0".to_string()].into();
+        assert_eq!(body(&folding(&ws, 12, Some(&open)), &long(30)).len(), 30);
+        let other: std::collections::HashSet<String> = ["2.0".to_string()].into();
+        assert_eq!(body(&folding(&ws, 12, Some(&other)), &long(30)).len(), 13, "another message's expansion is not this one's");
+    }
+
+    #[test]
+    fn the_note_names_the_expand_key_through_tr() {
+        assert_eq!(plain(&[collapse_note(1, "z", 60)]), ["+1 more line · z to expand"]);
+        assert_eq!(plain(&[collapse_note(5, "ctrl+e", 60)]), ["+5 more lines · ctrl+e to expand"], "a rebound key shows its own name");
+        assert_eq!(plain(&[collapse_note(5, "", 60)]), ["+5 more lines"], "no key bound: no promise");
+        assert!(WORDS.contains(&COLLAPSED) && WORDS.contains(&COLLAPSED_ONE) && WORDS.contains(&COLLAPSED_UNBOUND) && WORDS.contains(&COLLAPSED_ONE_UNBOUND));
+    }
+
+    #[test]
+    fn the_cut_counts_attachment_text_too() {
+        let ws = Workspace::default();
+        let mut m = msg("1.0", "U1", &numbered_lines("text", 6));
+        m.attachments = vec![serde_json::json!({"title": "T", "text": numbered_lines("att", 10)})];
+        let rows = body(&folding(&ws, 12, None), &m);
+        assert_eq!(rows.len(), 13, "{rows:?}");
+        assert_eq!(rows[12], "+5 more lines", "6 + title + 10 = 17 lines, 12 shown");
+        assert!(rows[11].contains("att 05"), "{rows:?}");
+    }
+
+    #[test]
+    fn cut_inside_code_block() {
+        let ws = Workspace::default();
+        let code: String = (1..=20).map(|n| format!("let v{n} = {n};")).collect::<Vec<_>>().join("\n");
+        let m = msg("1.0", "U1", &format!("```{code}```"));
+        let lines = message_body(&folding(&ws, 12, None), &m, 40, true, &|_, _| None).0;
+        assert_eq!(lines.len(), 13);
+        let bg = crate::tui::theme::p().code_bg;
+        assert!(lines[..12].iter().all(|l| l.spans.iter().all(|s| s.style.bg == Some(bg))), "the twelve rows are the box, each whole");
+        assert_eq!(plain(&lines)[11].trim(), "let v12 = 12;");
+        assert!(lines[12].spans.iter().all(|s| s.style.bg != Some(bg)), "the note is outside the box");
+        assert_eq!(plain(&lines)[12], "+8 more lines");
+        // The next message starts under its own header, none of the cut one's rows bleed into it.
+        let (ws, mut t) = conversation(&[]);
+        t.upsert(msg(&at(0), "U1", &format!("```{code}```")));
+        t.upsert(msg(&at(1), "U1", "next"));
+        let (lines, owners, _) = build_shown(&folding(&ws, 12, None), &t.messages.iter().collect::<Vec<_>>(), 0, 2, 40, false, None, &|_, _| None, Avatars::Off, None);
+        let rows = plain(&lines);
+        let note = rows.iter().position(|r| r.contains("more lines")).unwrap();
+        assert_eq!(owners[note].as_deref(), Some(at(0).as_str()));
+        assert!(rows[note + 1].is_empty() && rows[note + 2].contains("ann"), "{rows:?}");
+        assert_eq!(rows.iter().filter(|r| r.contains("next")).count(), 1);
+    }
+
+    /// Message 15 of 30 is long (`n` lines); the driver `h` rows high, collapsing as the app does.
+    fn long_third(n: usize, h: u16) -> (Driver, String) {
+        let texts: Vec<String> = (0..30).map(|k| if k == 15 { numbered_lines("line", n) } else { format!("message {k:02}") }).collect();
+        let (ws, t) = conversation(&texts);
+        let mut d = Driver::new(ws, t, false, h);
+        d.ws.settings.messages.collapse_lines = 12;
+        (d, at(15))
+    }
+
+    fn row_of(rows: &[String], what: &str) -> Option<usize> {
+        rows.iter().position(|r| r.contains(what))
+    }
+
+    #[test]
+    fn z_toggles_keeping_top() {
+        let (mut d, long) = long_third(30, 40);
+        d.select(&long);
+        d.push(Intent::Lines(-6));
+        let rows = d.wait(500);
+        let top = row_of(&rows, "line 01").expect("drawn");
+        assert!(top > 3, "its top is in the middle of the view: {top}");
+        assert!(row_of(&rows, "line 13").is_none() && row_of(&rows, "+18 more lines").is_some(), "collapsed first: {rows:?}");
+        assert!(d.pane.toggle(long.clone()), "expanded");
+        let rows = d.draw();
+        assert_eq!(row_of(&rows, "line 01"), Some(top), "the top stays where it was when it expands");
+        assert!(row_of(&rows, "line 30").is_some());
+        assert!(!d.pane.toggle(long.clone()), "collapsed");
+        let rows = d.draw();
+        assert_eq!(row_of(&rows, "line 01"), Some(top), "and when it collapses");
+        assert_eq!(d.selected().as_deref(), Some(long.as_str()));
+        assert!(!d.pane.gliding(), "in place: no glide");
+    }
+
+    #[test]
+    fn collapsing_with_the_top_above_the_view_brings_it_in() {
+        let (mut d, long) = long_third(60, 20);
+        d.select(&long);
+        d.pane.toggle(long.clone());
+        d.draw();
+        // Read down through it: its top leaves the view.
+        d.push(Intent::Lines(30));
+        let rows = d.wait(1000);
+        assert!(row_of(&rows, "line 01").is_none() && row_of(&rows, "line 3").is_some(), "{rows:?}");
+        d.pane.toggle(long.clone());
+        d.draw();
+        let rows = d.wait(1000);
+        assert!(row_of(&rows, "line 01").is_some(), "its top glided into view: {rows:?}");
+        assert!(row_of(&rows, "more lines").is_some(), "and the note under it: {rows:?}");
+    }
+
+    #[test]
+    fn steps_over_collapsed() {
+        let (mut d, long) = long_third(40, 22);
+        d.select(&at(14));
+        d.step(1);
+        assert_eq!(d.selected().as_deref(), Some(long.as_str()));
+        d.step(1);
+        assert_eq!(d.selected().as_deref(), Some(at(16).as_str()), "collapsed, it is one step like any message");
+        d.step(-1);
+        d.pane.toggle(long.clone());
+        d.draw();
+        d.step(1);
+        assert_eq!(d.selected().as_deref(), Some(long.as_str()), "expanded and taller than the view: the step reads on in it");
+    }
+
+    #[test]
+    fn expansion_cleared_on_reset() {
+        let mut pane = MessagePane::default();
+        assert!(pane.toggle("1.0".into()));
+        assert!(pane.expanded.contains("1.0"));
+        pane.reset();
+        assert!(pane.expanded.is_empty(), "another conversation, another thread: collapsed again");
+        let mut thread = MessagePane::thread();
+        thread.toggle("1.0".into());
+        thread.collapse_all();
+        assert!(thread.expanded.is_empty(), "the thread closed");
+    }
+
+    #[test]
+    fn an_expanded_snippet_shows_up_to_500_lines_then_the_viewer() {
+        let ws = Workspace::default();
+        let file = File { id: "FCAP".into(), name: "run.txt".into(), mode: "snippet".into(), filetype: "text".into(), preview: Some("one\ntwo".into()), lines: Some(600), ..Default::default() };
+        let m = Message { files: vec![file], ..msg("1.0", "U1", "see") };
+        let open: std::collections::HashSet<String> = ["1.0".to_string()].into();
+        let mut texts = crate::tui::applink::SnippetTexts::new();
+        let rows_with = |texts: &crate::tui::applink::SnippetTexts| body(&Here { fold: crate::tui::applink::Fold { limit: 12, expanded: Some(&open), snippets: Some(texts) }, ..Here::alone(&ws) }, &m);
+        // Nothing yet: a row for it.
+        let rows = rows_with(&texts);
+        assert_eq!(rows[2].trim(), "loading…", "{rows:?}");
+        texts.insert("FCAP".into(), Ok(numbered_lines("text", 600)));
+        let rows = rows_with(&texts);
+        assert_eq!(rows.len(), 1 + 1 + 500 + 1, "the text line, the file line, 500 lines and the note: {}", rows.len());
+        assert_eq!(rows[2].trim(), "text 01");
+        assert_eq!(rows[501].trim(), "text 500");
+        assert_eq!(rows[502].trim(), "+100 more lines");
+        texts.insert("FCAP".into(), Ok(numbered_lines("text", 40)));
+        assert_eq!(rows_with(&texts).len(), 2 + 40, "all of a shorter one, no note");
+        texts.insert("FCAP".into(), Err("no download URL".into()));
+        let rows = rows_with(&texts);
+        assert_eq!(rows[2].trim(), "could not load run.txt: no download URL");
+        // Collapsed: the preview as always, whatever is held.
+        texts.insert("FCAP".into(), Ok(numbered_lines("text", 600)));
+        let none = std::collections::HashSet::new();
+        let closed = crate::tui::applink::Fold { limit: 12, expanded: Some(&none), snippets: Some(&texts) };
+        let rows = body(&Here { fold: closed, ..Here::alone(&ws) }, &m);
+        assert_eq!(rows[2].trim(), "one");
+    }
+
+    #[test]
+    fn an_expanded_snippet_is_highlighted_once() {
+        let ws = Workspace::default();
+        let text = (1..=50).map(|n| format!("let v{n} = {n};")).collect::<Vec<_>>().join("\n");
+        let file = File { id: "FHL".into(), name: "a.rs".into(), mode: "snippet".into(), filetype: "rust".into(), preview: Some("let v1 = 1;".into()), lines: Some(50), ..Default::default() };
+        let m = Message { files: vec![file], ..msg("1.0", "U1", "see") };
+        let open: std::collections::HashSet<String> = ["1.0".to_string()].into();
+        let texts = crate::tui::applink::SnippetTexts::from([("FHL".to_string(), Ok(text.clone()))]);
+        let here = Here { fold: crate::tui::applink::Fold { limit: 12, expanded: Some(&open), snippets: Some(&texts) }, ..Here::alone(&ws) };
+        let first = body(&here, &m);
+        let after_first = crate::tui::highlight::calls();
+        assert!(after_first > 0 && first.len() > 50);
+        assert_eq!(body(&here, &m), first);
+        assert_eq!(crate::tui::highlight::calls(), after_first, "a second build does not highlight again");
+        // Another text for the same file (a fetch after an error) is its own.
+        let other = crate::tui::applink::SnippetTexts::from([("FHL".to_string(), Ok("let other = 1;".to_string()))]);
+        let rows = body(&Here { fold: crate::tui::applink::Fold { snippets: Some(&other), ..here.fold }, ..here }, &m);
+        assert!(rows.iter().any(|r| r.contains("other")), "{rows:?}");
+    }
+
+    #[test]
+    fn the_note_is_no_text_of_the_message_for_a_search_hit() {
+        let ws = Workspace::default();
+        let text = (1..=30).map(|r| if r == 25 { "a needle".to_string() } else { format!("row {r:02}") }).collect::<Vec<_>>().join("\n");
+        let m = msg("1.0", "U1", &text);
+        let here = Here::alone(&ws);
+        assert!(match_under_cut(&here, &m, 60, "needle"));
+        assert!(!match_under_cut(&here, &m, 60, "row"), "a word above the cut");
+        assert!(!match_under_cut(&here, &m, 60, "more lines"), "the note's own words are not the message's");
+        assert!(!match_under_cut(&here, &m, 60, "from:ann"), "modifiers are no words");
+        let with_file = Message { files: vec![File { id: "FN".into(), name: "needle.zip".into(), ..Default::default() }], ..msg("2.0", "U1", &text.replace("needle", "pin")) };
+        assert!(!match_under_cut(&here, &with_file, 60, "needle"), "a word shown in a file's name is not hidden");
+    }
+
+    #[test]
+    fn a_look_changed_highlights_the_expanded_text_again() {
+        let file = File { id: "FLC".into(), name: "a.rs".into(), mode: "snippet".into(), filetype: "rust".into(), ..Default::default() };
+        let plain = Style::default();
+        crate::tui::highlight::expanded(&file, "let a = 1;", plain);
+        let once = crate::tui::highlight::calls();
+        crate::tui::highlight::expanded(&file, "let a = 1;", plain);
+        assert_eq!(crate::tui::highlight::calls(), once, "kept");
+        looks_changed();
+        crate::tui::highlight::expanded(&file, "let a = 1;", plain);
+        assert_eq!(crate::tui::highlight::calls(), once + 1, "a theme edited under its name shows its new colours");
     }
 }

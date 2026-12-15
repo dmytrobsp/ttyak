@@ -56,6 +56,7 @@ pub enum Field {
     EmojiAsNames,
     CustomEmojiPictures,
     SmoothScrolling,
+    CollapseLines,
     SaveDir,
     Clock24,
     DateFormat,
@@ -142,6 +143,8 @@ pub const ALONE_VOLUME: u32 = 40;
 const RING_TIMEOUTS: &[u32] = &[15, 30, 45, 60, 90, 120];
 /// Seconds between fetches of a previewed channel (0: off).
 const PREVIEW_REFRESH: &[u32] = &[0, 5, 10, 15, 30, 60, 120];
+/// Lines of a message's text before it collapses (0: never).
+const COLLAPSE_LINES: &[u32] = &[0, 5, 8, 12, 16, 24, 40];
 const STATUS_REFRESH: &[u32] = &[0, 60, 300, 600, 1800, 3600];
 /// Seconds a thread's block is on screen in the Threads feed before it is marked read (0: only when opened).
 const THREAD_READ: &[u32] = &[0, 1, 2, 3, 5, 10];
@@ -172,7 +175,7 @@ const UNKNOWN_SCHEDULE: &str = "unknown to ttyak — change it in Slack";
 pub const CATEGORIES: &[(&str, &[Field])] = &[
     ("Availability", &[Field::Status, Field::Away, Field::Notifications, Field::Schedule]),
     ("Appearance", &[Field::Theme, Field::WorkspaceTheme, Field::Compact, Field::HideInactive]),
-    ("Messages & media", &[Field::InlineImages, Field::Avatars, Field::LargeAvatars, Field::PreviewRefresh, Field::StatusRefresh, Field::ThreadRead, Field::Graphics, Field::EmojiAsNames, Field::CustomEmojiPictures, Field::SmoothScrolling, Field::SaveDir]),
+    ("Messages & media", &[Field::InlineImages, Field::Avatars, Field::LargeAvatars, Field::PreviewRefresh, Field::StatusRefresh, Field::ThreadRead, Field::Graphics, Field::EmojiAsNames, Field::CustomEmojiPictures, Field::SmoothScrolling, Field::CollapseLines, Field::SaveDir]),
     ("Language & region", &[Field::Clock24, Field::DateFormat, Field::TimeZone, Field::Language]),
     // What notifies you (on Slack) · how you are told · quiet · on this machine (shown only, and the test).
     ("Notifications", &[Field::ConversationLevel, Field::ChannelDefault, Field::Keywords, Field::Vips, Field::VipOverride, Field::Desktop, Field::Sound, Field::SoundVolume, Field::Bell, Field::TitleMark, Field::Notifications, Field::Schedule, Field::FollowSystemDnd, Field::ShownBy, Field::ClickResult, Field::SystemDnd, Field::TestNotification]),
@@ -244,6 +247,7 @@ impl Field {
             Field::EmojiAsNames => "Show emoji as :names:",
             Field::CustomEmojiPictures => "Custom emoji as pictures",
             Field::SmoothScrolling => "Smooth scrolling",
+            Field::CollapseLines => "Collapse long messages after",
             Field::SaveDir => "Save files to",
             Field::Clock24 => "24-hour clock",
             Field::DateFormat => "Date format",
@@ -347,6 +351,10 @@ impl Field {
             Field::EmojiAsNames => yes(s.messages.emoji_as_names),
             Field::CustomEmojiPictures => yes(s.messages.custom_emoji_pictures),
             Field::SmoothScrolling => yes(s.messages.smooth_scrolling),
+            Field::CollapseLines => match s.messages.collapse_lines {
+                0 => "never".into(),
+                n => format!("{n} lines"),
+            },
             Field::SaveDir if s.messages.save_dir.trim().is_empty() => format!("{} (your downloads folder)", super::save::shown_folder(&super::files::download_dir(""))),
             Field::SaveDir => s.messages.save_dir.clone(),
             Field::Clock24 => yes(s.region.clock_24h),
@@ -467,6 +475,7 @@ impl Field {
             Field::SoundVolume => s.notifications.sound_volume = step(VOLUMES, s.notifications.sound_volume, up, wrap),
             Field::RingTimeout => s.huddle.ring_timeout_secs = step(RING_TIMEOUTS, s.huddle.ring_timeout_secs, up, wrap),
             Field::AloneSecs => s.huddle.alone_secs = step(ALONE_SECS, s.huddle.alone_secs, up, wrap),
+            Field::CollapseLines => s.messages.collapse_lines = step(COLLAPSE_LINES, s.messages.collapse_lines, up, wrap),
             Field::PreviewRefresh => s.messages.preview_refresh_secs = step(PREVIEW_REFRESH, s.messages.preview_refresh_secs, up, wrap),
             Field::StatusRefresh => s.messages.status_refresh_secs = step(STATUS_REFRESH, s.messages.status_refresh_secs, up, wrap),
             Field::ThreadRead => s.threads.read_after_secs = step(THREAD_READ, s.threads.read_after_secs, up, wrap),
@@ -513,7 +522,7 @@ impl Field {
             Field::InlineImages => s.messages.inline_images ^= true,
             Field::Avatars => s.messages.avatars ^= true,
             Field::LargeAvatars => s.messages.large_avatars ^= true,
-            Field::PreviewRefresh | Field::StatusRefresh | Field::ThreadRead | Field::HideInactive => {
+            Field::PreviewRefresh | Field::StatusRefresh | Field::ThreadRead | Field::HideInactive | Field::CollapseLines => {
                 self.adjust(s, true, true);
             }
             Field::Graphics => {
@@ -926,7 +935,7 @@ pub fn by_position_change(keys: &Keymap) -> super::keys_file::Change {
 /// Category names and fixed labels, for translation templates.
 pub fn translatable() -> Vec<String> {
     let all = [
-        Field::Theme, Field::WorkspaceTheme, Field::Compact, Field::HideInactive, Field::InlineImages, Field::Avatars, Field::LargeAvatars, Field::PreviewRefresh, Field::StatusRefresh, Field::ThreadRead, Field::Graphics, Field::EmojiAsNames, Field::CustomEmojiPictures, Field::SmoothScrolling, Field::SaveDir, Field::Clock24, Field::DateFormat, Field::TimeZone, Field::Language, Field::Desktop, Field::Sound, Field::Bell, Field::TitleMark, Field::FollowSystemDnd, Field::ShownBy, Field::ClickResult, Field::SystemDnd, Field::TestNotification,
+        Field::Theme, Field::WorkspaceTheme, Field::Compact, Field::HideInactive, Field::InlineImages, Field::Avatars, Field::LargeAvatars, Field::PreviewRefresh, Field::StatusRefresh, Field::ThreadRead, Field::Graphics, Field::EmojiAsNames, Field::CustomEmojiPictures, Field::SmoothScrolling, Field::CollapseLines, Field::SaveDir, Field::Clock24, Field::DateFormat, Field::TimeZone, Field::Language, Field::Desktop, Field::Sound, Field::Bell, Field::TitleMark, Field::FollowSystemDnd, Field::ShownBy, Field::ClickResult, Field::SystemDnd, Field::TestNotification,
         Field::ConversationLevel, Field::ChannelDefault, Field::Keywords, Field::Vips, Field::VipOverride, Field::Status, Field::Away, Field::Notifications, Field::Schedule, Field::ScheduleHours, Field::Input, Field::Output,
         Field::HuddleVolume, Field::SoundVolume, Field::MicGain, Field::SpeakingThreshold, Field::NoiseSuppression, Field::EchoCancellation, Field::Camera, Field::JoinSound, Field::SomeoneJoined, Field::SomeoneLeft, Field::RingSound, Field::RingTimeout, Field::AutoDecline, Field::AloneSound, Field::AloneSecs,
         Field::UpdateVersion, Field::UpdateCheck, Field::UpdateEvery, Field::UpdateCheckTimeout, Field::UpdateTimeout, Field::UpdateCheckNow, Field::UpdateCommand, Field::UpdateOpen,
@@ -2640,6 +2649,27 @@ mod tests {
         assert!(ws.settings.messages.smooth_scrolling, "and back on");
         assert!(translatable().iter().any(|w| w == "Smooth scrolling"), "through tr");
         assert!(!super::super::prefs_help::help(Field::SmoothScrolling, &ws, &keys).lines.is_empty(), "with its help");
+    }
+
+    #[test]
+    fn collapse_lines_row_steps_through_the_lengths() {
+        let keys = Keymap::default();
+        let mut ws = Workspace::default();
+        let messages = CATEGORIES.iter().find(|c| c.0 == "Messages & media").unwrap().1;
+        assert!(messages.contains(&Field::CollapseLines), "with the messages' settings");
+        assert_eq!((Field::CollapseLines.fixed_label(), Field::CollapseLines.value(&ws, None, &keys).as_str()), ("Collapse long messages after", "12 lines"));
+        // Enter goes up the list and round again; `0` is never.
+        let mut seen = vec![];
+        for _ in 0..COLLAPSE_LINES.len() {
+            Field::CollapseLines.change(&mut ws.settings, &Default::default());
+            seen.push(Field::CollapseLines.value(&ws, None, &keys));
+        }
+        assert_eq!(seen, ["16 lines", "24 lines", "40 lines", "never", "5 lines", "8 lines", "12 lines"]);
+        (ws.settings.messages.collapse_lines, ) = (0, );
+        let text = toml::to_string(&ws.settings).unwrap();
+        assert!(text.contains("collapse_lines = 0\n"), "kept in settings.toml: {text}");
+        assert!(translatable().iter().any(|w| w == "Collapse long messages after"), "through tr");
+        assert!(!super::super::prefs_help::help(Field::CollapseLines, &ws, &keys).lines.is_empty(), "with its help");
     }
 
     #[test]

@@ -373,6 +373,7 @@ pub enum Action {
     MoveToSection,
     FoldSection,
     OpenThread,
+    Expand,
     Back,
     Type,
     React,
@@ -551,6 +552,7 @@ actions! {
         HalfPageDown "half_page_down" "half a page down" "half page down" "⏬" ["ctrl+d"]
         LineUp "line_up" "one line up" "line up" "🔼" ["shift+up"]
         LineDown "line_down" "one line down" "line down" "🔽" ["shift+down"]
+        Expand "expand" "expand / collapse a long message and its snippets" "expand" "📖" ["z"]
         OpenThread "open_thread" "open the message's thread" "thread" "🧵" ["enter", "<leader> t"]
         Back "back" "close the thread (in the messages pane: stop looking for a message)" "back" "🔙" ["esc"]
         Type "type" "type (in a thread: reply)" "type" "💬" ["i"]
@@ -2194,8 +2196,9 @@ mod tests {
                 assert_eq!(map.resolve(&[c, Global], mode, &[], k(key)), Resolved::None, "{key} in {c:?}");
             }
         }
-        // No single printable key in a NORMAL pane acts on anything: they move, open, type, fold.
-        let looks = [Action::Up, Action::Down, Action::Top, Action::Bottom, Action::Type, Action::FoldSection, Action::Help, Action::Open, Action::PrevTab, Action::NextTab];
+        // No single printable key in a NORMAL pane acts on anything: they move, open, type, fold (and expand: `z` folds
+        // a message as it folds a section).
+        let looks = [Action::Expand, Action::Up, Action::Down, Action::Top, Action::Bottom, Action::Type, Action::FoldSection, Action::Help, Action::Open, Action::PrevTab, Action::NextTab];
         for ((c, seq), action) in &map.bindings {
             if matches!(c, Global | Sidebar | Messages | Huddle) && seq.len() == 1 && seq[0].is_text() {
                 assert!(looks.contains(action), "{c:?} {} acts: {action:?}", map.label(seq));

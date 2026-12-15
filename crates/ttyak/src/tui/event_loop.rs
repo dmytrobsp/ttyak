@@ -350,6 +350,12 @@ struct App {
     viewer: Option<super::viewer::Viewer>,
     /// Open snippet view.
     snippet: Option<super::snippet::SnippetView>,
+    /// The snippets' full texts of the session, by file id (what the viewer's or `z`'s fetch brought).
+    snippet_texts: super::applink::SnippetTexts,
+    /// The snippets whose text was asked for (`z`): asked once, until a fetch fails.
+    snippet_asked: std::collections::HashSet<String>,
+    /// The message a search hit went to, to be shown whole once loaded when its match is under the cut.
+    match_wanted: Option<MatchWanted>,
     media: super::media::Media,
     /// The terminal window has focus (focus-change reporting).
     terminal_focused: bool,
@@ -1263,6 +1269,7 @@ impl App {
             Some(Action::LineUp) => pane.push(Intent::Lines(-1)),
             Some(Action::LineDown) => pane.push(Intent::Lines(1)),
             // Esc closes a thread; the messages pane has nothing to go back to.
+            Some(Action::Expand) => self.expand(in_thread),
             Some(Action::Back) if in_thread => self.close_thread(),
             Some(Action::Back) => self.stop_seek(),
             Some(Action::Type) if in_thread => self.focus = Focus::ThreadComposer,
@@ -1827,6 +1834,7 @@ impl App {
             self.note_place();
         }
         self.sidebar.remember_thread(None);
+        self.thread_pane.collapse_all();
         if let Some((c, t)) = self.thread.take() {
             stash(&mut self.drafts, &super::state::thread_key(&c, &t), &mut self.thread_composer);
             self.save_drafts();
@@ -1893,7 +1901,8 @@ impl App {
 
     /// Close the search and open its selected hit (Enter, or a click on it).
     fn open_search_hit(&mut self) {
-        let Some(hit) = self.search.as_ref().and_then(|s| s.hits.get(s.selected).cloned()) else { return };
+        let Some(mut hit) = self.search.as_ref().and_then(|s| s.hits.get(s.selected).cloned()) else { return };
+        hit.query = self.search.as_ref().map(|s| s.searched.trim().to_string()).unwrap_or_default();
         self.search = None;
         self.open_hit(hit);
     }
@@ -2209,6 +2218,8 @@ impl App {
             self.note_place();
             self.end_view_edit(true);
             (self.activity.want, self.threads.want) = (None, None);
+            // Expanded long messages are shown whole while you stay; the conversation is left for a view or back.
+            self.messages.collapse_all();
         }
         let old = self.composer_key();
         if v != View::Threads {
@@ -2499,14 +2510,57 @@ impl App {
                 if let Some(r) = reply.as_ref().filter(|r| (self.seek_from_link || self.seek_back.is_some()) && **r != parent) {
                     self.link_reply = Some((hit.channel.clone(), parent.clone(), r.clone()));
                 }
-                self.open_thread_at(hit.channel, parent);
-                self.thread_pane.select(reply);
+                self.open_thread_at(hit.channel.clone(), parent);
+                self.thread_pane.select(reply.clone());
+                self.want_match(&hit.channel, reply, &hit.query, true);
                 self.check_link_reply();
             }
             None => {
-                self.messages.select(Some(hit.ts));
+                self.messages.select(Some(hit.ts.clone()));
+                self.want_match(&hit.channel, Some(hit.ts), &hit.query, false);
                 self.focus = Focus::Messages;
             }
+        }
+    }
+
+    /// A search hit was selected: message `ts` of `channel` (in the thread pane, `in_thread`) is looked at for what was
+    /// searched for once it is loaded ([`App::apply_match`]); a link or a notification has nothing searched for.
+    fn want_match(&mut self, channel: &str, ts: Option<String>, query: &str, in_thread: bool) {
+        self.match_wanted = ts.filter(|_| !query.is_empty()).map(|ts| MatchWanted { channel: channel.to_string(), ts, query: query.to_string(), in_thread });
+    }
+
+    /// After an event: a hit's message that is loaded now, with the pane drawn once (its width known), is shown whole
+    /// when what was searched for is in the part a long message cuts; then it is done. Dropped when you are no longer
+    /// in the hit's conversation (or thread).
+    fn apply_match(&mut self) {
+        let Some(w) = self.match_wanted.as_ref() else { return };
+        let there = match w.in_thread {
+            true => self.thread.as_ref().is_some_and(|(c, _)| *c == w.channel),
+            false => self.view == View::Conversation && self.current.as_deref() == Some(w.channel.as_str()),
+        };
+        if !there {
+            self.match_wanted = None;
+            return;
+        }
+        let pane = if w.in_thread { &self.thread_pane } else { &self.messages };
+        let (here, width) = (super::applink::Here { ws: &self.ws, workspaces: &self.addresses, names: &self.workspaces, shown: self.workspace, authors: &self.authors, message: None, fold: Default::default() }, pane.area.width);
+        let Some(m) = self.find_message(&w.channel, &w.ts) else {
+            // Not loaded, and no reply page (a thread's) is still on its way to it: gone. (A conversation's message is
+            // given up when its seek ends: `continue_seek`.)
+            let loaded = w.in_thread && self.thread.as_ref().and_then(|(c, t)| self.ws.threads.get(&super::state::thread_key(c, t))).is_some_and(|t| t.loaded);
+            if loaded {
+                self.match_wanted = None;
+            }
+            return;
+        };
+        if width == 0 {
+            return;
+        }
+        let hidden = super::messages::match_under_cut(&here, m, width, &w.query);
+        let Some(w) = self.match_wanted.take() else { return };
+        if hidden {
+            if w.in_thread { &mut self.thread_pane } else { &mut self.messages }.expanded.insert(w.ts.clone());
+            self.fetch_snippets_of(&w.channel, &w.ts);
         }
     }
 
@@ -2574,6 +2628,9 @@ impl App {
         match step {
             Seek::Done => {
                 (self.seeking, self.seek_unread) = (None, None);
+                if !found {
+                    self.end_match(&channel);
+                }
                 self.clear_seek_note();
                 if let Some(hit) = self.seek_hit.take() {
                     self.select_hit(hit);
@@ -2604,6 +2661,7 @@ impl App {
             Seek::Missing(note) => {
                 // A link's message was never selected: the conversation stays as it is.
                 (self.seeking, self.seek_hit) = (None, None);
+                self.end_match(&channel);
                 if self.seek_back.is_some() {
                     // (Its thread's reply is still looked for.)
                     self.land_nearest(&channel, &ts);
@@ -2615,6 +2673,13 @@ impl App {
             }
         }
         Some(step)
+    }
+
+    /// The seek in `channel` ended without the hit's message: its match is not waited for any more.
+    fn end_match(&mut self, channel: &str) {
+        if self.match_wanted.as_ref().is_some_and(|w| !w.in_thread && w.channel == channel) {
+            self.match_wanted = None;
+        }
     }
 
     /// A step back or forward still paging its conversation back to its message: given up (you did something), the
@@ -2785,7 +2850,7 @@ impl App {
             return Some(super::picker::who_reacted(r, &self.ws.self_id, &|u| self.ws.user_name(u)));
         }
         let (url, app) = self.thread.as_ref().and_then(|_| self.thread_pane.link_under(column, row)).or_else(|| self.messages.link_under(column, row)).or_else(|| self.threads.link_under(column, row)).or_else(|| self.activity.link_under(column, row))?;
-        let here = super::applink::Here { ws: &self.ws, workspaces: &self.addresses, names: &self.workspaces, shown: self.workspace, authors: &self.authors, message: None };
+        let here = super::applink::Here { ws: &self.ws, workspaces: &self.addresses, names: &self.workspaces, shown: self.workspace, authors: &self.authors, message: None, fold: Default::default() };
         Some(super::applink::hover_note(&url, app.as_ref(), &here))
     }
 
@@ -3408,6 +3473,7 @@ impl App {
         };
         if written.is_ok() {
             super::messages::set_open_key(map.first_shown(Context::Messages, Action::Open).unwrap_or_default());
+            super::messages::set_expand_key(map.first_shown(Context::Messages, Action::Expand).unwrap_or_default());
             self.keys = map;
         }
         if let Some(p) = self.prefs.as_mut() {
@@ -4574,7 +4640,7 @@ impl App {
     /// `o` on message `t`: open what it holds — at once when it is one thing, else from a
     /// list of them beside the message.
     fn open_things(&mut self, t: &MessageTarget) {
-        let here = super::applink::Here { ws: &self.ws, workspaces: &self.addresses, names: &self.workspaces, shown: self.workspace, authors: &self.authors, message: None };
+        let here = super::applink::Here { ws: &self.ws, workspaces: &self.addresses, names: &self.workspaces, shown: self.workspace, authors: &self.authors, message: None, fold: Default::default() };
         let Some(m) = self.find_message(&t.channel, &t.ts) else { return };
         let things = super::open::things(m, Some(&here));
         let here = here.of(m);
@@ -4622,17 +4688,71 @@ impl App {
                 });
             }
             Thing::Snippet(file) => {
-                let (client, tx, id) = (self.client.clone(), self.net.clone(), file.id.clone());
-                let url = file.url_private_download.clone().or(file.url_private.clone());
-                self.snippet = Some(super::snippet::SnippetView::new(file));
-                tokio::spawn(async move {
-                    let result = match url {
-                        Some(url) => client.download(&url).await.map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| e.to_string()),
-                        None => Err("no download URL".into()),
-                    };
-                    let _ = tx.send(Net::SnippetText { id, result });
-                });
+                let mut view = super::snippet::SnippetView::new(file.clone());
+                match self.snippet_texts.get(&file.id) {
+                    Some(Ok(text)) => view.set_text(Ok(text.clone())),
+                    _ => self.fetch_snippet(&file),
+                }
+                self.snippet = Some(view);
             }
+        }
+    }
+
+    /// `z` on the message in the messages pane or (`in_thread`) the thread pane: its long text and its snippets shown
+    /// whole, or cut again. The view keeps the message's top where it is.
+    fn expand(&mut self, in_thread: bool) {
+        let Some(t) = self.message_target(in_thread) else { return };
+        let pane = if in_thread { &mut self.thread_pane } else { &mut self.messages };
+        if !pane.toggle(t.ts.clone()) {
+            return;
+        }
+        self.fetch_snippets_of(&t.channel, &t.ts);
+    }
+
+    /// The full texts of the snippets of message `ts` of `channel`, asked for.
+    fn fetch_snippets_of(&mut self, channel: &str, ts: &str) {
+        let files: Vec<slack_core::types::File> = self.find_message(channel, ts).map(|m| m.files.iter().filter(|f| f.is_snippet()).cloned().collect()).unwrap_or_default();
+        for file in files {
+            self.fetch_snippet(&file);
+        }
+    }
+
+    /// Ask for a snippet's full text, once: not when it is held, or already on its way (a failure is asked again).
+    fn fetch_snippet(&mut self, file: &slack_core::types::File) {
+        if matches!(self.snippet_texts.get(&file.id), Some(Ok(_))) || !self.snippet_asked.insert(file.id.clone()) {
+            return;
+        }
+        self.snippet_texts.remove(&file.id);
+        let (client, tx, id) = (self.client.clone(), self.net.clone(), file.id.clone());
+        let url = file.url_private_download.clone().or(file.url_private.clone());
+        tokio::spawn(async move {
+            let result = match url {
+                Some(url) => client.download(&url).await.map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| e.to_string()),
+                None => Err("no download URL".into()),
+            };
+            let _ = tx.send(Net::SnippetText { id, result });
+        });
+    }
+
+    /// A snippet's text came (for the viewer or for `z`): kept for the session. The message in a pane that is
+    /// expanded and selected, whose snippet it is, grew: the view keeps its top where it is.
+    fn snippet_arrived(&mut self, id: &str, result: Result<String, String>) {
+        self.snippet_asked.remove(id);
+        if let Some(v) = self.snippet.as_mut().filter(|v| v.file.id == id) {
+            v.set_text(result.clone());
+        }
+        self.snippet_texts.insert(id.to_string(), result);
+        let grown = |pane: &super::messages::MessagePane, channel: Option<&String>| -> Option<String> {
+            let k = pane.selected().filter(|k| pane.expanded.contains(*k))?;
+            self.ws.find_message(channel?, k)?.files.iter().any(|f| f.id == id).then(|| k.clone())
+        };
+        let thread_channel = self.thread.as_ref().map(|(c, _)| c);
+        let (main, thread) = (grown(&self.messages, self.current.as_ref()), grown(&self.thread_pane, thread_channel));
+        if let Some(k) = main {
+            self.messages.push(Intent::Toggle(k));
+        }
+        if let Some(k) = thread {
+            self.thread_pane.push(Intent::Toggle(k));
         }
     }
 
@@ -5396,6 +5516,7 @@ pub async fn run(profile: slack_core::session::Profile, account: Option<(&str, &
         // A graphics mode this terminal cannot draw: said once, at the first workspace.
         keymap.1.extend(media.note.take());
         super::messages::set_open_key(keymap.0.first_shown(Context::Messages, Action::Open).unwrap_or_default());
+        super::messages::set_expand_key(keymap.0.first_shown(Context::Messages, Action::Expand).unwrap_or_default());
         let (next, kept_media, kept_clipboard) = run_workspace(client, (labels.clone(), index, badges.clone(), open_after.clone(), logos.clone(), signed_out.clone(), addresses.clone()), (&clicks_tx, &mut clicks), &keymap, &settings, &mut terminal, &mut events, media, clipboard, histories.entry(index).or_default(), &mut update, &title, &notifier).await?;
         (media, clipboard) = (kept_media, kept_clipboard);
         match next {
@@ -5444,6 +5565,9 @@ impl App {
             media,
             viewer: None,
             snippet: None,
+            snippet_texts: Default::default(),
+            snippet_asked: Default::default(),
+            match_wanted: None,
             help: None,
             switcher: None,
             search: None,
@@ -5750,6 +5874,7 @@ async fn run_workspace(
             app.mark_signed_out();
         }
         app.sync_current();
+        app.apply_match();
         // (After the sidebar's selection is followed: what leaving a view did with its edit is said last.)
         app.show_edit_note();
         app.track_place(went);
@@ -6760,6 +6885,14 @@ fn prefill_box(c: &Composer, other_editing: bool, command: &str, wrap: Wrap) -> 
     if c.attachments.is_empty() { prefilled(&c.text(), c.editing.is_some() || other_editing, command, wrap) } else { Err("the message box is in use") }
 }
 
+/// See [`App::match_wanted`].
+struct MatchWanted {
+    channel: String,
+    ts: String,
+    query: String,
+    in_thread: bool,
+}
+
 /// Where you are, as far as which actions apply (see [`applies`]).
 #[derive(Debug, Clone, Copy, Default)]
 struct Here {
@@ -7589,11 +7722,7 @@ fn handle_net(app: &mut App, msg: Net) {
         Net::ActivityMessage { channel, ts, message } => {
             app.activity.add_message((channel, ts), message);
         }
-        Net::SnippetText { id, result } => {
-            if let Some(v) = app.snippet.as_mut().filter(|v| v.file.id == id) {
-                v.set_text(result);
-            }
-        }
+        Net::SnippetText { id, result } => app.snippet_arrived(&id, result),
         Net::FullImage { id, result } => {
             if let Some(v) = app.viewer.as_mut() {
                 v.set_image(&id, result);
@@ -7795,7 +7924,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
         let title = format!("Thread · {} · {} close", app.ws.channel_label(&channel), app.keys.first_key(Context::Messages, Action::Back).unwrap_or_default());
         let timeline = app.ws.threads.get(&super::state::thread_key(&channel, &ts));
         app.thread_pane.editing = app.thread_composer.editing.clone();
-        let here = super::applink::Here { ws: &app.ws, workspaces: &app.addresses, names: &app.workspaces, shown: app.workspace, authors: &app.authors, message: None };
+        let here = super::applink::Here { ws: &app.ws, workspaces: &app.addresses, names: &app.workspaces, shown: app.workspace, authors: &app.authors, message: None, fold: super::applink::Fold { snippets: Some(&app.snippet_texts), ..Default::default() } };
         app.thread_pane.draw(f, pane, &here, &title, timeline, app.focus == Focus::Thread, &app.media);
         app.thread_composer_area = comp;
         draw_composer(f, comp, app, true);
@@ -7828,7 +7957,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
             View::Threads => {
                 let composer_h = app.composer.height(main.width.saturating_sub(2) as usize);
                 let [feed, comp] = Layout::vertical([Constraint::Min(3), Constraint::Length(composer_h)]).areas(main);
-                let here = super::applink::Here { ws: &app.ws, workspaces: &app.addresses, names: &app.workspaces, shown: app.workspace, authors: &app.authors, message: None };
+                let here = super::applink::Here { ws: &app.ws, workspaces: &app.addresses, names: &app.workspaces, shown: app.workspace, authors: &app.authors, message: None, fold: Default::default() };
                 app.threads.draw(f, feed, &here, focused, &app.media);
                 app.composer_area = comp;
                 draw_composer(f, comp, app, false);
@@ -7838,7 +7967,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
                 let editing = app.view_edit.is_some();
                 let composer_h = if editing { app.composer.height(main.width.saturating_sub(2) as usize) } else { 0 };
                 let [list, comp] = Layout::vertical([Constraint::Min(3), Constraint::Length(composer_h)]).areas(main);
-                let here = super::applink::Here { ws: &app.ws, workspaces: &app.addresses, names: &app.workspaces, shown: app.workspace, authors: &app.authors, message: None };
+                let here = super::applink::Here { ws: &app.ws, workspaces: &app.addresses, names: &app.workspaces, shown: app.workspace, authors: &app.authors, message: None, fold: Default::default() };
                 app.activity.draw(f, list, &here, focused, &app.media);
                 if editing {
                     app.composer_area = comp;
@@ -7864,7 +7993,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
         let timeline = current.as_deref().and_then(|c| app.ws.timelines.get(c));
         let title = current.as_deref().map(|c| super::text::conversation_title(&app.ws, c, chrono::Utc::now().timestamp())).unwrap_or_default();
         app.messages.editing = app.composer.editing.clone();
-        let here = super::applink::Here { ws: &app.ws, workspaces: &app.addresses, names: &app.workspaces, shown: app.workspace, authors: &app.authors, message: None };
+        let here = super::applink::Here { ws: &app.ws, workspaces: &app.addresses, names: &app.workspaces, shown: app.workspace, authors: &app.authors, message: None, fold: super::applink::Fold { snippets: Some(&app.snippet_texts), ..Default::default() } };
         app.messages.draw(f, msgs, &here, &title, timeline, app.focus == Focus::Messages, &app.media);
         app.composer_area = comp;
         draw_composer(f, comp, app, false);
@@ -12011,6 +12140,7 @@ mod tests {
     /// After an event, as the event loop does: the sidebar's selection followed, and the place kept (`went`: by your doing).
     fn settle(app: &mut super::App, went: bool) {
         app.sync_current();
+        app.apply_match();
         app.track_place(if went { super::Went::Yes } else { super::Went::No });
     }
 
@@ -14671,5 +14801,273 @@ mod tests {
         app.which_key = Some(Default::default());
         assert!(super::handle_terminal(&mut app, ctrl_v()));
         assert!(app.search.is_some(), "search opened, no paging");
+    }
+
+    /// The next snippet text the app asked for (other answers of the fake workspace pass).
+    async fn snippet_text(net: &mut tokio::sync::mpsc::UnboundedReceiver<super::Net>) -> super::Net {
+        loop {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(10), net.recv()).await.expect("the text").unwrap();
+            if matches!(msg, super::Net::SnippetText { .. }) {
+                return msg;
+            }
+        }
+    }
+
+    /// C1 with eighty short messages, the 10th a snippet of 40 lines (its preview the first five; its text at `url`).
+    fn snippet_c1(app: &mut super::App, url: &str) {
+        use slack_core::types::{File, Message};
+        let mut messages: Vec<Message> = (1..=80).map(|k| Message { ts: top_ts(k), user: Some("U2".into()), text: format!("message number {k:03}"), ..Default::default() }).collect();
+        messages[9].files = vec![File { id: "F1".into(), name: "run.rs".into(), title: "run.rs".into(), mode: "snippet".into(), filetype: "text".into(), preview: Some("p1\np2\np3\np4\np5".into()), lines: Some(40), url_private_download: Some(format!("{url}files/F1")), ..Default::default() }];
+        app.ws.timelines.insert("C1".into(), super::super::state::Timeline { messages, loaded: true, ..Default::default() });
+        app.focus = super::Focus::Messages;
+        app.messages.select(Some(top_ts(10)));
+    }
+
+    fn shown(app: &mut super::App, what: &str) -> bool {
+        drawn(app).iter().any(|r| r.contains(what))
+    }
+
+    #[tokio::test]
+    async fn search_hit_under_cut_expands() {
+        use super::super::search::Hit;
+        let (mut app, _net) = with_channels(&["C1"]);
+        long_c1(&mut app, 80, 3);
+        let at = |n: usize, k: usize| (1..=30).map(|r| if r == k { format!("a needle {n}") } else { format!("row {r:02}") }).collect::<Vec<_>>().join("\n");
+        {
+            let messages = &mut app.ws.timelines.get_mut("C1").unwrap().messages;
+            (messages[9].text, messages[19].text, messages[29].text) = (at(10, 25), at(20, 3), at(30, 25));
+        }
+        let hit = |n: usize, query: &str| Hit { channel: "C1".into(), ts: top_ts(n), query: query.into(), ..Default::default() };
+        app.open_hit(hit(10, "needle"));
+        settle(&mut app, true);
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert!(app.messages.expanded.contains(&top_ts(10)), "the match is under the cut: shown whole");
+        assert!(shown(&mut app, "a needle 10"));
+        app.open_hit(hit(20, "needle"));
+        settle(&mut app, true);
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert!(!app.messages.expanded.contains(&top_ts(20)), "the match is above the cut: left collapsed");
+        app.open_hit(hit(30, ""));
+        settle(&mut app, true);
+        drawn(&mut app);
+        assert!(!app.messages.expanded.contains(&top_ts(30)), "a link has no match to show");
+    }
+
+    /// A conversation `C2`'s history of 30 messages, message 5 of 30 lines with "a needle" on line 25.
+    fn history_c2(app: &mut super::App) {
+        let messages: Vec<slack_core::types::Message> = (1..=30)
+            .map(|k| {
+                let text = if k == 5 { (1..=30).map(|r| if r == 25 { "a needle".to_string() } else { format!("row {r:02}") }).collect::<Vec<_>>().join("\n") } else { format!("message number {k:03}") };
+                slack_core::types::Message { ts: top_ts(k), user: Some("U2".into()), text, ..Default::default() }
+            })
+            .collect();
+        app.ws.timelines.insert("C2".into(), super::super::state::Timeline { messages, loaded: true, ..Default::default() });
+    }
+
+    #[tokio::test]
+    async fn a_hit_in_a_conversation_whose_history_comes_later_expands_it() {
+        use super::super::search::Hit;
+        let (mut app, _net) = with_channels(&["C1", "C2"]);
+        long_c1(&mut app, 20, 0);
+        drawn(&mut app);
+        app.open_hit(Hit { channel: "C2".into(), ts: top_ts(5), query: "needle".into(), ..Default::default() });
+        settle(&mut app, true);
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert!(app.messages.expanded.is_empty(), "nothing loaded yet");
+        history_c2(&mut app);
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert_eq!(app.current.as_deref(), Some("C2"));
+        assert!(app.messages.expanded.contains(&top_ts(5)), "the history came: the match is under the cut, shown whole");
+        assert!(shown(&mut app, "a needle"));
+    }
+
+    #[tokio::test]
+    async fn a_hit_whose_message_never_loads_expands_nothing_later() {
+        use super::super::search::Hit;
+        let (mut app, _net) = with_channels(&["C1", "C2"]);
+        long_c1(&mut app, 20, 0);
+        drawn(&mut app);
+        app.open_hit(Hit { channel: "C2".into(), ts: top_ts(5), query: "needle".into(), ..Default::default() });
+        settle(&mut app, true);
+        // The history comes whole, without the message: the seek ends.
+        history_c2(&mut app);
+        let gone = app.ws.timelines.get_mut("C2").unwrap().messages.remove(4);
+        // (As the history's arrival does.)
+        app.continue_seek();
+        drawn(&mut app);
+        settle(&mut app, true);
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert!(app.match_wanted.is_none(), "the seek is over: the hit is not waited for any more");
+        // It turns up much later (paged back by hand): nothing expands.
+        app.ws.timelines.get_mut("C2").unwrap().upsert(gone);
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert!(app.messages.expanded.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_hit_on_a_thread_reply_whose_replies_come_later_expands_it() {
+        use super::super::search::Hit;
+        let (mut app, _net) = with_channels(&["C1"]);
+        long_c1(&mut app, 20, 0);
+        app.ws.threads.clear();
+        drawn(&mut app);
+        app.open_hit(Hit { channel: "C1".into(), ts: reply_ts(1), thread_ts: Some(top_ts(1)), query: "needle".into(), ..Default::default() });
+        settle(&mut app, true);
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert!(app.thread_pane.expanded.is_empty());
+        let text: String = (1..=30).map(|r| if r == 25 { "a needle".to_string() } else { format!("row {r:02}") }).collect::<Vec<_>>().join("\n");
+        let key = super::super::state::thread_key("C1", &top_ts(1));
+        let parent = app.ws.timelines["C1"].messages[0].clone();
+        let reply = slack_core::types::Message { ts: reply_ts(1), user: Some("U2".into()), text, thread_ts: Some(top_ts(1)), ..Default::default() };
+        app.ws.threads.insert(key, super::super::state::Timeline { messages: vec![parent, reply], loaded: true, ..Default::default() });
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert!(app.thread_pane.expanded.contains(&reply_ts(1)), "the replies came: the reply is shown whole");
+    }
+
+    #[tokio::test]
+    async fn z_expands_the_selected_message_and_leaving_collapses_it() {
+        let (mut app, _net) = with_channels(&["C1", "C2"]);
+        long_c1(&mut app, 80, 3);
+        app.ws.timelines.get_mut("C1").unwrap().messages[9].text = (1..=20).map(|n| format!("row {n:02}")).collect::<Vec<_>>().join("\n");
+        app.focus = super::Focus::Messages;
+        app.messages.select(Some(top_ts(10)));
+        assert!(shown(&mut app, "row 12") && !shown(&mut app, "row 13") && shown(&mut app, "+8 more lines"), "collapsed: 12 lines and the note");
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert!(shown(&mut app, "row 20") && !shown(&mut app, "more lines"), "z expands it");
+        assert_eq!(app.messages.selected(), Some(&top_ts(10)), "the message stays selected");
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert!(!shown(&mut app, "row 20") && shown(&mut app, "+8 more lines"), "z again collapses it");
+        // Expanded, then another conversation, and back: collapsed again.
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        app.jump_to("C2");
+        settle(&mut app, true);
+        assert!(app.messages.expanded.is_empty(), "left the conversation");
+        app.jump_to("C1");
+        settle(&mut app, true);
+        assert!(!shown(&mut app, "row 20"));
+        // A view in between.
+        app.focus = super::Focus::Messages;
+        app.messages.select(Some(top_ts(10)));
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert!(!app.messages.expanded.is_empty());
+        app.open_view(super::View::Threads);
+        assert!(app.messages.expanded.is_empty(), "left for a view");
+        // The thread pane: closed, collapsed again.
+        app.close_view();
+        app.open_thread(&top_ts(1));
+        app.thread_pane.toggle(top_ts(1));
+        assert!(!app.thread_pane.expanded.is_empty());
+        app.close_thread();
+        assert!(app.thread_pane.expanded.is_empty(), "the thread closed");
+    }
+
+    #[tokio::test]
+    async fn z_on_snippet_fetches_once() {
+        let (url, mut asked) = fake_slack(&[]).await;
+        let (mut app, mut net) = test_app_at(&url);
+        app.ws.conversations.insert("C1".into(), slack_core::types::Conversation { id: "C1".into(), name: "chan1".into(), is_channel: true, is_member: true, ..Default::default() });
+        app.loading = false;
+        app.jump_to("C1");
+        settle(&mut app, false);
+        snippet_c1(&mut app, &url);
+        assert!(shown(&mut app, "p5") && shown(&mut app, "35 more lines"), "the preview first");
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert!(shown(&mut app, "loading…"), "a row while the text comes");
+        let req = loop {
+            let req = tokio::time::timeout(std::time::Duration::from_secs(10), asked.recv()).await.expect("a request").unwrap();
+            if req.contains("/files/F1") {
+                break req;
+            }
+        };
+        assert!(req.starts_with("GET "), "{req}");
+        let msg = snippet_text(&mut net).await;
+        assert!(matches!(&msg, super::Net::SnippetText { id, result: Ok(_) } if id == "F1"), "the text, not another answer");
+        super::handle_net(&mut app, msg);
+        assert!(shown(&mut app, "\"ok\"") && !shown(&mut app, "loading…") && !shown(&mut app, "p5"), "the text, in place of the preview: {:?}", drawn(&mut app));
+        // Collapsed, then expanded again: the held text, no request.
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert!(shown(&mut app, "p5") && !shown(&mut app, "\"ok\""));
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert!(shown(&mut app, "\"ok\""), "shown again at once");
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(300), asked.recv()).await.is_err(), "asked once");
+    }
+
+    #[tokio::test]
+    async fn snippet_fetch_error_row() {
+        let (mut app, mut net) = with_channels(&["C1"]);
+        snippet_c1(&mut app, "http://127.0.0.1:9/");
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        let msg = snippet_text(&mut net).await;
+        assert!(matches!(&msg, super::Net::SnippetText { result: Err(_), .. }), "a refused fetch");
+        super::handle_net(&mut app, msg);
+        assert!(shown(&mut app, "could not load run.rs"), "an error row: {:?}", drawn(&mut app));
+        assert!(!shown(&mut app, "loading…"));
+    }
+
+    #[tokio::test]
+    async fn late_snippet_text_expands_nothing() {
+        let (mut app, mut net) = with_channels(&["C1", "C2"]);
+        snippet_c1(&mut app, "http://127.0.0.1:9/");
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        let _refused = snippet_text(&mut net).await;
+        // Within the visit: collapsed again while the fetch is on its way, the text comes: nothing expands.
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert!(app.messages.expanded.is_empty());
+        super::handle_net(&mut app, super::Net::SnippetText { id: "F1".into(), result: Ok("early late text".into()) });
+        assert!(app.messages.expanded.is_empty(), "the text of a collapsed message expands nothing");
+        assert!(!shown(&mut app, "early late text") && shown(&mut app, "p5"));
+        app.snippet_texts.remove("F1");
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        let _again = snippet_text(&mut net).await;
+        app.jump_to("C2");
+        settle(&mut app, true);
+        super::handle_net(&mut app, super::Net::SnippetText { id: "F1".into(), result: Ok("late text".into()) });
+        assert_eq!(app.snippet_texts.get("F1"), Some(&Ok("late text".to_string())), "kept for the session");
+        app.jump_to("C1");
+        settle(&mut app, true);
+        assert!(app.messages.expanded.is_empty());
+        app.messages.select(Some(top_ts(10)));
+        assert!(!shown(&mut app, "late text") && shown(&mut app, "p5"), "still the preview: nothing expanded by it");
+    }
+
+    #[tokio::test]
+    async fn late_text_keeps_the_top_of_the_message_where_it_was() {
+        let (mut app, mut net) = with_channels(&["C1"]);
+        snippet_c1(&mut app, "http://127.0.0.1:9/");
+        let top = |app: &mut super::App| drawn(app).iter().position(|r| r.contains("run.rs"));
+        let before = top(&mut app);
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert_eq!(top(&mut app), before, "expanded in place");
+        let _refused = snippet_text(&mut net).await;
+        let text: String = (1..=60).map(|n| format!("text {n}")).collect::<Vec<_>>().join("\n");
+        super::handle_net(&mut app, super::Net::SnippetText { id: "F1".into(), result: Ok(text) });
+        assert_eq!(top(&mut app), before, "and the text arriving grows it downward");
+        assert!(shown(&mut app, "text 3"));
+    }
+
+    #[tokio::test]
+    async fn viewer_and_z_share_the_text() {
+        let (mut app, _net) = with_channels(&["C1"]);
+        snippet_c1(&mut app, "http://127.0.0.1:9/");
+        // The viewer's download is kept: z shows it without asking.
+        let file = app.ws.timelines["C1"].messages[9].files[0].clone();
+        app.open_thing("C1", &top_ts(10), super::super::open::Thing::Snippet(file));
+        super::handle_net(&mut app, super::Net::SnippetText { id: "F1".into(), result: Ok("from the viewer".into()) });
+        assert_eq!(app.snippet.as_ref().map(|v| v.file.id.as_str()), Some("F1"));
+        app.snippet = None;
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert!(shown(&mut app, "from the viewer") && !shown(&mut app, "loading…"), "{:?}", drawn(&mut app));
+        // And the other way: the viewer opened on a text z fetched is shown it at once.
+        let file = app.ws.timelines["C1"].messages[9].files[0].clone();
+        app.open_thing("C1", &top_ts(10), super::super::open::Thing::Snippet(file));
+        assert!(app.snippet.as_ref().is_some_and(|v| v.text.is_some()), "no fetch for the viewer");
     }
 }

@@ -312,12 +312,26 @@ pub struct Here<'a> {
     pub shown: usize,
     pub authors: &'a Authors,
     pub message: Option<&'a Message>,
+    pub fold: Fold<'a>,
+}
+
+/// The snippets' full texts held for the session (by file id): what a fetch for the viewer or for `z` brought.
+pub type SnippetTexts = std::collections::HashMap<String, Result<String, String>>;
+
+/// What the collapsing of long messages needs (the message panes' own; the default folds nothing, as the Threads feed
+/// and Activity, which cut in their own way, draw): the lines after which a message's text is cut (0: never), the
+/// messages expanded, and the snippets' texts.
+#[derive(Clone, Copy, Default)]
+pub struct Fold<'a> {
+    pub limit: usize,
+    pub expanded: Option<&'a std::collections::HashSet<String>>,
+    pub snippets: Option<&'a SnippetTexts>,
 }
 
 impl<'a> Here<'a> {
     /// This workspace alone, which no link matches: every link is drawn as an external one.
     pub fn alone(ws: &'a Workspace) -> Here<'a> {
-        Here { ws, workspaces: &[], names: &[], shown: 0, authors: &*NO_AUTHORS, message: None }
+        Here { ws, workspaces: &[], names: &[], shown: 0, authors: &*NO_AUTHORS, message: None, fold: Default::default() }
     }
 
     /// The same, for links in message `m`.
@@ -517,7 +531,7 @@ mod tests {
         let names = vec!["acme".to_string(), "beta".to_string()];
         let mut authors = Authors::new();
         authors.insert("C1", "1729440000.000200", "Cy");
-        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None };
+        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None, fold: Default::default() };
         let l = |url: &str, here: &Here| label(&parse(url).unwrap(), here, None);
         let a = "https://acme.slack.com";
         assert_eq!(l(&format!("{a}/archives/C1"), &here).as_deref(), Some("#deploys"));
@@ -666,7 +680,7 @@ mod tests {
         let workspaces = vec![("https://acme.slack.com/".to_string(), "T1".to_string())];
         let names = vec!["acme".to_string()];
         let authors = Authors::new();
-        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None };
+        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None, fold: Default::default() };
         let url = "https://acme.slack.com/archives/C1/p1729440000000500";
         let link = parse(url).unwrap();
         let mut m = Message { ts: "9.0".into(), text: format!("<{url}>"), ..Default::default() };
@@ -697,7 +711,7 @@ mod tests {
         let names = vec!["acme".to_string()];
         let mut authors = Authors::new();
         authors.insert("C1", "1729440000.000200", "C\u{202E}y");
-        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None };
+        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None, fold: Default::default() };
         let link = parse("https://acme.slack.com/archives/C1/p1729440000000200").unwrap();
         assert_eq!(label(&link, &here, None).as_deref(), Some("a channel › message from Cy"));
         assert_eq!(label(&link, &here, Some("\u{202E}xif eht")).as_deref(), Some("xif eht"), "the author's words too");
@@ -715,7 +729,7 @@ mod tests {
         authors.want("C1", "1729440000.000200", None);
         authors.next_requests(&on_screen, std::time::Instant::now());
         authors.finish("C1", "1729440000.000200", None);
-        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None };
+        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None, fold: Default::default() };
         assert_eq!(label(&link, &here, None).as_deref(), Some("a channel › message"));
         authors.want("C1", "1729440000.000200", None);
         assert!(authors.next_requests(&on_screen, std::time::Instant::now()).is_empty(), "a missing message is not asked for again");

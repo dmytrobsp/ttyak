@@ -24,6 +24,8 @@ pub struct Hit {
     pub preview: String,
     /// The first attachment's fallback/title/text, for posts with neither text nor files.
     pub attachment: String,
+    /// What was searched for, once the hit is picked from the results (empty: a link, a notification).
+    pub query: String,
 }
 
 /// Shown when a hit has nothing else to say.
@@ -62,6 +64,7 @@ pub fn parse_hits(v: &Value) -> Vec<Hit> {
                 files: m["files"].as_array().into_iter().flatten().filter_map(|f| f["title"].as_str().filter(|t| !t.is_empty()).or(f["name"].as_str())).map(String::from).collect(),
                 attachment: m["attachments"].as_array().into_iter().flatten().find_map(|a| ["fallback", "title", "text"].into_iter().filter_map(|k| a[k].as_str()).map(|t| t.trim().replace('\n', " ")).find(|t| !t.is_empty())).unwrap_or_default(),
                 preview: m["files"].as_array().into_iter().flatten().find_map(|f| f["preview"].as_str()).and_then(|p| p.lines().find(|l| !l.trim().is_empty())).unwrap_or_default().trim().to_string(),
+                query: String::new(),
             })
         })
         .collect()
