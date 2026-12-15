@@ -869,9 +869,11 @@ impl Pending {
     }
 
     /// The keys as shown (the status line's showcmd, which-key's title): as looked up, so `␣c` in a Cyrillic layout
-    /// matches the list below it; a leader as pressed (Space or Ctrl+Space).
-    pub fn shown(&self) -> Vec<Key> {
-        self.keys.iter().zip(&self.typed).map(|(k, t)| if *k == LEADER { *t } else { *k }).collect()
+    /// matches the list below it; a leader as pressed (Space or Ctrl+Space), or as `keys` has it when it was pressed by
+    /// position (`ы` for a leader `s`).
+    pub fn shown(&self, keys: &Keymap) -> Vec<Key> {
+        let leader = |t: &Key| Some(*t) == keys.leader || Some(*t) == keys.insert_leader;
+        self.keys.iter().zip(&self.typed).map(|(k, t)| if *k != LEADER { *k } else if leader(t) { *t } else { LEADER }).collect()
     }
 
     /// Drop the sequence once the mode is not the one it was started in (a dialog opened).
@@ -1849,6 +1851,23 @@ mod tests {
 
     fn k(s: &str) -> Key {
         Key::parse(s).unwrap()
+    }
+
+    #[test]
+    fn a_letter_leader_typed_by_position_is_shown_as_the_leader() {
+        // `leader = "s"`, pressed as `ы` (Russian): shown as `s`, as looked up; Space and Ctrl+Space as pressed.
+        let map = Keymap::load("leader = \"s\"\n").0;
+        let mut pending = Pending::default();
+        pending.push_typed(LEADER, k("ы"), Mode::Normal);
+        pending.push_typed(k("c"), k("с"), Mode::Normal);
+        assert_eq!(map.show(&pending.shown(&map)), "sc");
+        let map = Keymap::load("").0;
+        let mut pending = Pending::default();
+        pending.push_typed(LEADER, k("ctrl+space"), Mode::Insert);
+        assert_eq!(map.show(&pending.shown(&map)), "^␣");
+        let mut pending = Pending::default();
+        pending.push_typed(LEADER, k("space"), Mode::Normal);
+        assert_eq!(map.show(&pending.shown(&map)), "␣");
     }
 
     #[test]

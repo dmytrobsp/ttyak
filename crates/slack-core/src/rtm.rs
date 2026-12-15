@@ -40,8 +40,10 @@ pub enum RtmCommand {
     ManualAway(bool),
 }
 
-/// How often the loop tells Slack the user is active (its `tickle` frame): Slack marks a user away after 10 minutes
-/// without one, and pings do not count. The web client does not do it while the user is away by choice.
+/// How often the loop tells Slack the user is active (its `tickle` frame): Slack marks a user away after a while
+/// without activity (its docs say 10 minutes; seen live: longer than 26 minutes on a test user, auto-away within
+/// 145 on a real account), and only a connect or a tickle counts, never a ping. The web client does not tickle while
+/// the user is away by choice.
 pub const TICKLE_EVERY: Duration = Duration::from_secs(60);
 
 /// The most users one `user_change` subscription names (the web client's limit).

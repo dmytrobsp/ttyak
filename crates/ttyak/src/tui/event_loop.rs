@@ -4301,10 +4301,12 @@ impl App {
             Resolved::None if !self.pending.keys().is_empty() => {
                 let mut seq = self.pending.typed().to_vec();
                 seq.push(typed);
-                // The key had a translation: the sequence as looked up too (`␣ с ч (c x)`).
-                let looked_up = candidates.get(1).map(|us| {
+                // A key was looked up by position (the last, or one before it): the sequence as looked up too
+                // (`␣сч (cx)`, `␣с1 (c1)`).
+                let earlier = self.pending.keys().iter().zip(self.pending.typed()).any(|(k, t)| *k != super::keymap::LEADER && k != t);
+                let looked_up = (earlier || candidates.len() > 1).then(|| {
                     let mut seq: Vec<Key> = self.pending.keys().iter().copied().filter(|k| *k != super::keymap::LEADER).collect();
-                    seq.push(*us);
+                    seq.push(*candidates.last().unwrap_or(&typed));
                     format!(" ({})", self.keys.show(&seq))
                 });
                 self.pending.clear();
@@ -7914,7 +7916,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
         note,
         update: app.update_available.as_ref().filter(|_| app.update_pill).map(|l| l.version.to_string()),
     };
-    let showcmd = app.keys.show(&app.pending.shown());
+    let showcmd = app.keys.show(&app.pending.shown(&app.keys));
     let line = super::status::line(pill, &info, &showcmd, &hints, status.width);
     // The update pill ends the line when it is shown.
     app.update_pill_area = match line.spans.last().filter(|s| info.update.is_some() && s.content.contains('⬆')) {
@@ -13849,7 +13851,7 @@ mod tests {
         type_key(&mut app, ' ');
         type_key(&mut app, 'с');
         assert_eq!(app.pending.keys(), [super::super::keymap::LEADER, super::Key::parse("c").unwrap()], "the US key is held");
-        assert_eq!(app.keys.show(&app.pending.shown()), app.keys.show(&[super::Key::parse("space").unwrap(), super::Key::parse("c").unwrap()]), "showcmd: as looked up");
+        assert_eq!(app.keys.show(&app.pending.shown(&app.keys)), app.keys.show(&[super::Key::parse("space").unwrap(), super::Key::parse("c").unwrap()]), "showcmd: as looked up");
         let title = super::super::which_key::title(&app.keys, &app.active_contexts(), &app.pending);
         assert!(title.starts_with(&app.keys.show(&[super::Key::parse("space").unwrap(), super::Key::parse("c").unwrap()])), "{title}");
         type_key(&mut app, 'ж');
@@ -13860,6 +13862,11 @@ mod tests {
         type_key(&mut app, 'c');
         type_key(&mut app, '1');
         assert_eq!(app.status, "␣c1 is not bound here");
+        // A key before the last one translated: both forms too.
+        type_key(&mut app, ' ');
+        type_key(&mut app, 'с');
+        type_key(&mut app, '1');
+        assert_eq!(app.status, "␣с1 (c1) is not bound here");
     }
 
     #[tokio::test]
@@ -13902,11 +13909,10 @@ mod tests {
         }
         assert_eq!(app.composer.text(), "@€ąґ");
         assert_eq!((app.focus, app.status.as_str()), (Focus::Composer, ""));
-        // On Windows a Ctrl+Alt ґ with its key's scan code (u) is no shortcut in NORMAL (AltGr text); elsewhere Ctrl+Alt
-        // with a Cyrillic letter is a real Ctrl+Alt key.
+        // A Ctrl+Alt letter that still comes with Ctrl and Alt is a real Ctrl+Alt key (AltGr text never does).
         app.focus = Focus::Messages;
-        let altgr = KeyEvent::new(KeyCode::Char('ґ'), KeyModifiers::CONTROL | KeyModifiers::ALT).with_base_layout_code(Some(KeyCode::Char('u')), false);
-        assert_eq!(app.candidates(&altgr).len(), if cfg!(windows) { 1 } else { 2 });
+        let ctrl_alt = KeyEvent::new(KeyCode::Char('й'), KeyModifiers::CONTROL | KeyModifiers::ALT).with_base_layout_code(Some(KeyCode::Char('q')), false);
+        assert_eq!(app.candidates(&ctrl_alt).len(), 2);
     }
 
     #[tokio::test]
