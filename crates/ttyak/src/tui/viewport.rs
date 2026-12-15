@@ -122,17 +122,21 @@ pub struct Viewport<K> {
     focus: Option<K>,
     /// Causes since the last resolve, in order.
     intents: Vec<Intent<K>>,
-    /// The shown position, relative to the target: only [`Viewport::resolve`] starts one and [`Viewport::frame`] ends it.
+    /// The shown position, relative to the target: only [`Viewport::resolve`] starts one and [`Viewport::frame`]
+    /// ends it.
     glide: Option<Glide>,
     /// The target's top line at the last resolve or frame: where the view stays while its anchor is not laid out.
     last_top: usize,
+    /// The item and line at the target's top at the last resolve or frame (None: above every item), for
+    /// [`Intent::Toggle`]: the item toggled changed height since, the lines above it did not.
+    pin: (Option<K>, usize),
 }
 
 impl<K: Clone + PartialEq> Viewport<K> {
     /// A view at its newest (`bottom_anchored`) or at its top, with no focus.
     pub fn new(bottom_anchored: bool) -> Self {
         let target = if bottom_anchored { Pos::Following } else { Pos::Start };
-        Viewport { bottom: bottom_anchored, target, focus: None, intents: Vec::new(), glide: None, last_top: 0 }
+        Viewport { bottom: bottom_anchored, target, focus: None, intents: Vec::new(), glide: None, last_top: 0, pin: (None, 0) }
     }
 
     /// A cause to resolve at the next draw.
@@ -169,6 +173,7 @@ impl<K: Clone + PartialEq> Viewport<K> {
     pub fn frame(&mut self, l: &impl Layout<K>, now: Instant) -> usize {
         let top = self.target_line(l);
         self.last_top = top;
+        self.pin = self.pin_at(l, top);
         let left = self.glide.and_then(|g| g.left(now));
         if left.is_none() {
             self.glide = None;
@@ -184,11 +189,29 @@ impl<K: Clone + PartialEq> Viewport<K> {
             return;
         }
         let before = self.target_line(l);
-        // Where the view is drawn now, in this layout.
-        let shown = before as f64 + self.glide.and_then(|g| g.left(now)).unwrap_or(0.0);
+        let left = self.glide.and_then(|g| g.left(now)).unwrap_or(0.0);
+        // Where the view is drawn now, in this layout; `snapped`: an intent moved it at once.
+        let mut shown = before as f64 + left;
+        let mut snapped = false;
         for intent in std::mem::take(&mut self.intents) {
+            let top = self.target_line(l);
             match intent {
+                Intent::Lines(n) => {
+                    self.scroll(l, n);
+                    (shown, snapped) = (self.target_line(l) as f64, true);
+                }
+                Intent::Half(n) => self.scroll(l, n * (l.height() / 2).max(1) as isize),
+                Intent::Step(n) => {
+                    for _ in 0..n.unsigned_abs() {
+                        self.step(l, n.signum());
+                    }
+                }
+                Intent::Reveal(k, edge) => self.reveal(l, k, edge),
                 Intent::Focus(k) => self.focus = Some(k),
+                Intent::Newest => {
+                    self.focus = l.last();
+                    self.target = Pos::Following;
+                }
                 Intent::Edge(Edge::Top) => {
                     self.focus = l.first();
                     self.set_top(l, 0);
@@ -197,15 +220,173 @@ impl<K: Clone + PartialEq> Viewport<K> {
                     self.focus = l.last();
                     self.set_top(l, max_top(l));
                 }
-                _ => {}
+                Intent::JumpNew => {
+                    if let Some(line) = l.new_line() {
+                        self.set_top(l, line);
+                        self.follow(l, line as isize - top as isize);
+                    }
+                }
+                Intent::Toggle(k) => {
+                    // The item's height changed since the last draw: the view keeps its top line (nothing above the
+                    // item changed), drawn where it was; a collapsed item whose top is above the view glides there.
+                    let kept = self.pinned(l).unwrap_or(top);
+                    shown = kept as f64 + left;
+                    self.target = self.anchor(l, kept);
+                    if let Some(s) = l.span(&k).filter(|s| s.start < kept && s.end <= kept + l.height()) {
+                        self.set_top(l, s.start);
+                    }
+                    self.focus = Some(k);
+                }
+                Intent::Relayout { rewrap } => {
+                    if rewrap {
+                        (shown, snapped) = (top as f64, true);
+                    }
+                }
             }
         }
         let after = self.target_line(l);
         self.last_top = after;
-        if after != before {
-            let from_line = shown - after as f64;
+        self.pin = self.pin_at(l, after);
+        if after != before || snapped {
+            let mut from_line = shown - after as f64;
+            // A long jump: from one view short of the target.
+            let page = l.height() as f64;
+            if from_line.abs() > page * LONG_JUMP_PAGES as f64 {
+                from_line = page * from_line.signum();
+            }
             self.glide = (smooth && from_line.abs() >= 0.5).then_some(Glide { from_line, start: now });
         }
+    }
+
+    /// The target `n` lines down (negative: up), then the focus follows if it left the view.
+    fn scroll(&mut self, l: &impl Layout<K>, n: isize) {
+        let top = self.target_line(l);
+        self.set_top(l, top.saturating_add_signed(n));
+        self.follow(l, n);
+    }
+
+    /// A focus with none of its lines on the target view moves to the nearest item there that shows enough (`moved`:
+    /// the way the view went, for a focus that is not laid out). No focus stays none.
+    fn follow(&mut self, l: &impl Layout<K>, moved: isize) {
+        let Some(focus) = self.focus.clone() else { return };
+        let top = self.target_line(l);
+        let span = l.span(&focus);
+        if span.as_ref().is_some_and(|s| visible(s, top, l.height()) > 0) {
+            return;
+        }
+        // The view went past it: the item nearest the edge it left by.
+        let above = span.map_or(moved > 0, |s| s.end <= top);
+        let on_view = self.on_view(l, top);
+        let pick = if above { on_view.first() } else { on_view.last() };
+        if let Some(item) = pick {
+            self.focus = Some(item.clone());
+        }
+    }
+
+    /// The items on the view whose top line is `top` that show enough to take the focus, top to bottom.
+    fn on_view(&self, l: &impl Layout<K>, top: usize) -> Vec<K> {
+        let (h, mut found) = (l.height(), Vec::new());
+        let Some(mut item) = item_at(l, top, self.anchor_item()).or_else(|| l.first()) else { return found };
+        while let Some(s) = l.span(&item) {
+            if s.start >= top + h {
+                break;
+            }
+            if enough(&s, top, h) {
+                found.push(item.clone());
+            }
+            match l.neighbour(&item, 1) {
+                Some(next) => item = next,
+                None => break,
+            }
+        }
+        found
+    }
+
+    /// ↑/↓: a walk through the focused item while it runs past the edge the step goes toward (a quarter view, at least
+    /// a line, stopping [`PEEK`] lines past its edge), the focus staying; else the focus to the next item, the view
+    /// moved the least that shows enough of it from the side it is entered.
+    fn step(&mut self, l: &impl Layout<K>, dir: isize) {
+        let (top, h) = (self.target_line(l), l.height());
+        let span = self.focus.as_ref().and_then(|f| l.span(f));
+        let Some(span) = span else {
+            // Nothing focused (or not laid out): the item at the edge the step comes from, then shown.
+            let on_view = self.on_view(l, top);
+            let pick = if dir < 0 {
+                on_view.last().cloned().or_else(|| l.last())
+            } else {
+                on_view.first().cloned().or_else(|| l.first())
+            };
+            if let Some(item) = pick {
+                self.reveal(l, item, if dir < 0 { Edge::Bottom } else { Edge::Top });
+            }
+            return;
+        };
+        // A walk that would bring the item's edge into view stops exactly PEEK lines past it.
+        let quarter = (h / 4).max(1);
+        if visible(&span, top, h) > 0 {
+            if dir > 0 && span.end > top + h {
+                let walked = top + quarter;
+                self.set_top(l, if walked + h >= span.end { span.end + PEEK - h } else { walked });
+                return;
+            }
+            if dir < 0 && span.start < top {
+                let walked = top.saturating_sub(quarter);
+                self.set_top(l, if walked <= span.start { span.start.saturating_sub(PEEK) } else { walked });
+                return;
+            }
+        }
+        let next = self.focus.as_ref().and_then(|f| l.neighbour(f, dir));
+        if let Some(next) = next {
+            self.reveal(l, next, if dir < 0 { Edge::Bottom } else { Edge::Top });
+        }
+    }
+
+    /// The focus on `item`, the view moved the least that shows enough of it ([`MIN_SHOWN`] lines, or all of a
+    /// shorter one) from its `side`. An item not laid out takes the focus; the view stays.
+    fn reveal(&mut self, l: &impl Layout<K>, item: K, side: Edge) {
+        if let Some(s) = l.span(&item) {
+            let (top, h) = (self.target_line(l), l.height());
+            let need = need(&s, h);
+            let (from, to) = match side {
+                Edge::Top => (s.start, s.start + need),
+                Edge::Bottom => (s.end - need, s.end),
+            };
+            if from < top {
+                self.set_top(l, from);
+            } else if to > top + h {
+                self.set_top(l, to - h);
+            }
+        }
+        self.focus = Some(item);
+    }
+
+    /// The target's anchor item, a place to start looking for items near it.
+    fn anchor_item(&self) -> Option<&K> {
+        match &self.target {
+            Pos::At { item, .. } => Some(item),
+            _ => None,
+        }
+    }
+
+    /// The item and line at top line `top` of `l` (None: the line is above every item).
+    fn pin_at(&self, l: &impl Layout<K>, top: usize) -> (Option<K>, usize) {
+        match item_at(l, top, self.anchor_item()) {
+            Some(item) => {
+                let start = l.span(&item).map_or(top, |s| s.start);
+                (Some(item), top - start)
+            }
+            None => (None, top),
+        }
+    }
+
+    /// The top line of the view at the last resolve or frame, in `l`, by its item and line (it stays where it was when
+    /// something below it changed height); None when that item is gone.
+    fn pinned(&self, l: &impl Layout<K>) -> Option<usize> {
+        let top = match &self.pin {
+            (Some(item), line) => l.span(item)?.start + line,
+            (None, line) => *line,
+        };
+        Some(top.min(max_top(l)))
     }
 
     /// `pos`'s top line in `l`, within the lines a view can start at; None when its item is not laid out.
@@ -224,7 +405,8 @@ impl<K: Clone + PartialEq> Viewport<K> {
         Some(top.min(max_top(l)))
     }
 
-    /// The target at top line `top` (clamped), anchored at the surface's edge; nothing changes when it is already there.
+    /// The target at top line `top` (clamped), anchored at the surface's edge; nothing changes when it is already
+    /// there.
     fn set_top(&mut self, l: &impl Layout<K>, top: usize) {
         let top = top.min(max_top(l));
         if top == self.target_line(l) {
@@ -252,6 +434,23 @@ impl<K: Clone + PartialEq> Viewport<K> {
             None => Pos::Start,
         }
     }
+}
+
+/// How many of the lines `s` show on a view of `height` rows whose top line is `top`.
+fn visible(s: &Range<usize>, top: usize, height: usize) -> usize {
+    s.end.min(top + height).saturating_sub(s.start.max(top))
+}
+
+/// How many of an item's lines `s` must show for it to take the focus: [`MIN_SHOWN`], or all of a shorter one (or the
+/// whole view of a shorter view).
+fn need(s: &Range<usize>, height: usize) -> usize {
+    MIN_SHOWN.min(s.len()).min(height)
+}
+
+/// The item of lines `s` shows enough to take the focus on that view.
+fn enough(s: &Range<usize>, top: usize, height: usize) -> bool {
+    let shown = visible(s, top, height);
+    shown > 0 && shown >= need(s, height)
 }
 
 /// The last top line a view of `l` can have.
@@ -393,5 +592,323 @@ mod tests {
         v.push(Intent::Edge(Edge::Top));
         v.resolve(&l, start + ms(5), false);
         assert_eq!(v.frame(&l, start + ms(5)), 0);
+    }
+
+    /// A viewport over `l` with its target's top line at `top` and the focus given.
+    fn placed(l: &Fake, bottom: bool, top: usize, focus: Option<usize>) -> Viewport<usize> {
+        let mut v = Viewport::new(bottom);
+        v.target = v.anchor(l, top);
+        v.focus = focus;
+        v
+    }
+
+    /// Push `intent` and resolve it: the target's top line and the focus after.
+    fn press(v: &mut Viewport<usize>, l: &Fake, intent: Intent<usize>) -> (usize, Option<usize>) {
+        v.push(intent);
+        v.resolve(l, Instant::now(), false);
+        (v.target_line(l), v.focus().copied())
+    }
+
+    /// Lines of `item` on a view of `l` whose top line is `top`.
+    fn shown(l: &Fake, top: usize, item: usize) -> usize {
+        let s = l.span(&item).unwrap();
+        s.end.min(top + l.height).saturating_sub(s.start.max(top))
+    }
+
+    #[test]
+    fn step_moves_focus_one_item_and_reveals_exactly() {
+        // Three one-line messages below a tall one (starts 0, 31, 33, 35), walked to the tall one's end.
+        let l = Fake::new(&[30, 1, 1, 1], 20);
+        let mut v = placed(&l, true, 12, Some(0));
+        for (want_top, want_focus) in [(12, 1), (14, 2), (16, 3)] {
+            assert_eq!(press(&mut v, &l, Intent::Step(1)), (want_top, Some(want_focus)));
+            if want_focus < 3 {
+                assert_eq!(shown(&l, want_top, want_focus + 1), 0, "one message shown per press, not two");
+            }
+        }
+        assert_eq!(v.target, Pos::Following);
+        for want_focus in [2, 1, 0] {
+            assert_eq!(press(&mut v, &l, Intent::Step(-1)), (16, Some(want_focus)), "each shows enough already");
+        }
+        // The plan's layout: ↑ from the one-liner under a tall message whose end shows takes it without a move.
+        let l = Fake::new(&[1, 1, 1, 30, 1], 20);
+        let mut v = placed(&l, true, 18, Some(4));
+        assert_eq!(press(&mut v, &l, Intent::Step(-1)), (18, Some(3)));
+    }
+
+    #[test]
+    fn up_into_tall_enters_from_its_end() {
+        // Starts 0, 2..32, 33, 35..43; the view at the end.
+        let l = Fake::new(&[1, 30, 1, 8], 10);
+        let mut v = placed(&l, true, 33, Some(3));
+        assert_eq!(press(&mut v, &l, Intent::Step(-1)), (33, Some(2)));
+        let (top, focus) = press(&mut v, &l, Intent::Step(-1));
+        assert_eq!((top, focus), (29, Some(1)), "its last three lines, the least move");
+        assert!((top..top + 10).contains(&31) && !(top..top + 10).contains(&2), "its end shows, never its start");
+    }
+
+    #[test]
+    fn tall_end_already_shown_stays() {
+        // The screen-minus-five message (15 lines on a 20-line view) with six of its lines shown, the one-liner below
+        // it focused (starts 0, 2..17, 18, 20..31).
+        let l = Fake::new(&[1, 15, 1, 11], 20);
+        let mut v = placed(&l, true, 11, Some(2));
+        assert_eq!(shown(&l, 11, 1), 6);
+        assert_eq!(press(&mut v, &l, Intent::Step(-1)), (11, Some(1)), "its end shows: the focus moves, the view stays");
+        assert_eq!(press(&mut v, &l, Intent::Step(-1)), (6, Some(1)), "a quarter page up, the focus stays");
+        assert_eq!(press(&mut v, &l, Intent::Step(-1)), (0, Some(1)), "its top shows now, PEEK lines below the view's");
+        assert_eq!(press(&mut v, &l, Intent::Step(-1)), (0, Some(0)), "the one above shows: the focus moves");
+        // And back down: the focus moves at once (it shows enough), then walks to the end with a peek.
+        assert_eq!(press(&mut v, &l, Intent::Step(1)), (0, Some(1)));
+        assert_eq!(press(&mut v, &l, Intent::Step(1)), (0, Some(2)), "its end shows: the next one takes the focus");
+    }
+
+    #[test]
+    fn walk_stops_peek_past_the_edge() {
+        // Starts 0, 2..32, 33..38, 39..44; a quarter page is 3 lines.
+        let l = Fake::new(&[1, 30, 5, 5], 12);
+        let mut v = placed(&l, true, 0, Some(1));
+        let mut tops = vec![];
+        for _ in 0..20 {
+            let (top, focus) = press(&mut v, &l, Intent::Step(1));
+            if focus != Some(1) {
+                assert_eq!((top, focus), (24, Some(2)), "the next message takes the focus and the view moves");
+                break;
+            }
+            tops.push(top);
+        }
+        assert_eq!(tops, [3, 6, 9, 12, 15, 18, 22]);
+        assert_eq!(v.focus, Some(2));
+        assert_eq!(22 + 12, 32 + PEEK, "the last walk stops PEEK lines past its end");
+        // Up through it again: the walk stops PEEK lines above its start (here the top of everything).
+        let mut v = placed(&l, true, 22, Some(1));
+        let mut tops = vec![];
+        for _ in 0..20 {
+            match press(&mut v, &l, Intent::Step(-1)) {
+                (top, Some(1)) => tops.push(top),
+                _ => break,
+            }
+        }
+        assert_eq!(tops, [19, 16, 13, 10, 7, 4, 0]);
+        assert_eq!(v.focus, Some(0));
+    }
+
+    #[test]
+    fn half_and_lines_keep_focus_while_shown_then_follow() {
+        // Ten five-line items: starts 0, 6, 12, …, 54; half a view is 6 lines.
+        let l = Fake::new(&[5; 10], 12);
+        let mut v = placed(&l, true, 0, Some(1));
+        assert_eq!(press(&mut v, &l, Intent::Half(1)), (6, Some(1)));
+        assert_eq!(press(&mut v, &l, Intent::Lines(3)), (9, Some(1)), "two of its lines still show");
+        assert_eq!(press(&mut v, &l, Intent::Lines(2)), (11, Some(2)), "off the view: the nearest that shows enough");
+        assert_eq!(press(&mut v, &l, Intent::Half(-1)), (5, Some(2)));
+        // A focus below the view follows to the bottom one that shows enough (item 2 shows one line only).
+        let mut v = placed(&l, true, 0, Some(9));
+        assert_eq!(press(&mut v, &l, Intent::Lines(1)), (1, Some(1)));
+        // Nothing focused stays so.
+        let mut v = placed(&l, true, 0, None);
+        assert_eq!(press(&mut v, &l, Intent::Half(2)), (12, None));
+    }
+
+    #[test]
+    fn reveal_from_side() {
+        // Starts 0..5, 6..36, 37..42, 43..48.
+        let l = Fake::new(&[5, 30, 5, 5], 10);
+        let mut v = placed(&l, true, 38, Some(3));
+        assert_eq!(press(&mut v, &l, Intent::Reveal(1, Edge::Top)), (6, Some(1)), "its first lines, from above");
+        let mut v = placed(&l, true, 0, Some(0));
+        assert_eq!(press(&mut v, &l, Intent::Reveal(1, Edge::Bottom)), (26, Some(1)), "its last lines, from below");
+        assert_eq!(press(&mut v, &l, Intent::Reveal(1, Edge::Top)), (6, Some(1)));
+        assert_eq!(press(&mut v, &l, Intent::Reveal(0, Edge::Top)), (0, Some(0)));
+        assert_eq!(press(&mut v, &l, Intent::Reveal(0, Edge::Bottom)), (0, Some(0)), "shown: no move");
+        assert_eq!(press(&mut v, &l, Intent::Focus(2)), (0, Some(2)), "a click moves nothing");
+    }
+
+    #[test]
+    fn newest_is_following() {
+        let l = Fake::new(&[5; 10], 12);
+        let mut v = placed(&l, true, 0, Some(0));
+        assert_eq!(press(&mut v, &l, Intent::Newest), (47, Some(9)));
+        assert_eq!(v.target, Pos::Following);
+        let mut v = placed(&l, false, 0, Some(0));
+        assert_eq!(press(&mut v, &l, Intent::Newest), (47, Some(9)));
+        assert_eq!(v.target, Pos::Following, "a top-anchored view too");
+    }
+
+    #[test]
+    fn edge_top() {
+        let l = Fake::new(&[5; 10], 12);
+        let mut v = Viewport::new(true);
+        assert_eq!(press(&mut v, &l, Intent::Edge(Edge::Top)), (0, Some(0)));
+        assert_eq!(press(&mut v, &l, Intent::Edge(Edge::Bottom)), (47, Some(9)));
+        assert_eq!(v.target, Pos::Following, "the end of a bottom-anchored view follows");
+    }
+
+    #[test]
+    fn jump_new_puts_line_at_top() {
+        let mut l = Fake::new(&[5; 10], 12);
+        l.new_line = Some(20);
+        let mut v = placed(&l, true, 47, Some(9));
+        assert_eq!(press(&mut v, &l, Intent::JumpNew), (20, Some(4)), "the focus follows onto the view");
+        l.new_line = Some(55);
+        let mut v = placed(&l, true, 0, Some(0));
+        assert_eq!(press(&mut v, &l, Intent::JumpNew).0, 47, "as far as the view goes");
+        l.new_line = None;
+        let mut v = placed(&l, true, 0, Some(0));
+        assert_eq!(press(&mut v, &l, Intent::JumpNew), (0, Some(0)), "no line: nothing");
+    }
+
+    #[test]
+    fn top_anchored_list() {
+        // Thirty one-line rows: starts 0, 2, …, 58.
+        let l = Fake::new(&[1; 30], 5);
+        let mut v = Viewport::new(false);
+        assert_eq!(press(&mut v, &l, Intent::Step(1)), (0, Some(0)), "nothing focused: the top row first");
+        for _ in 0..10 {
+            press(&mut v, &l, Intent::Step(1));
+        }
+        assert_eq!((v.target_line(&l), v.focus), (16, Some(10)), "the least move that shows it");
+        assert!(matches!(v.target, Pos::At { edge: Edge::Top, .. }), "{:?}", v.target);
+        assert_eq!(press(&mut v, &l, Intent::Half(-1)), (14, Some(9)), "off the view: the bottom row that shows");
+        assert_eq!(press(&mut v, &l, Intent::Edge(Edge::Bottom)), (54, Some(29)));
+        assert!(matches!(v.target, Pos::At { edge: Edge::Top, .. }), "the end of a list does not follow");
+        assert_eq!(press(&mut v, &l, Intent::Step(-1)), (54, Some(28)));
+        assert_eq!(press(&mut v, &l, Intent::Edge(Edge::Top)), (0, Some(0)));
+    }
+
+    /// Every kind of intent, both ways.
+    fn every_intent() -> Vec<Intent<usize>> {
+        let mut all = vec![];
+        for n in [-1, 1] {
+            all.extend([Intent::Lines(3 * n), Intent::Half(n), Intent::Step(n)]);
+        }
+        for k in [0, 1, 2, 5, 99] {
+            all.extend([Intent::Reveal(k, Edge::Top), Intent::Reveal(k, Edge::Bottom), Intent::Focus(k), Intent::Toggle(k)]);
+        }
+        all.extend([Intent::Newest, Intent::Edge(Edge::Top), Intent::Edge(Edge::Bottom), Intent::JumpNew]);
+        all.extend([Intent::Relayout { rewrap: false }, Intent::Relayout { rewrap: true }]);
+        all
+    }
+
+    #[test]
+    fn degenerate_layouts() {
+        let layouts: [(&[usize], usize); 9] =
+            [(&[], 10), (&[1], 10), (&[5], 1), (&[5], 2), (&[5], 3), (&[1, 1, 1], 1), (&[100], 10), (&[1, 100, 1], 10), (&[3, 1], 0)];
+        for (heights, height) in layouts {
+            for bottom in [true, false] {
+                let mut l = Fake::new(heights, height);
+                l.new_line = Some(1);
+                for intent in every_intent() {
+                    for focus in [None, Some(0), Some(1), Some(7)] {
+                        let mut v = Viewport::new(bottom);
+                        v.focus = focus;
+                        let start = Instant::now();
+                        v.push(Intent::Edge(Edge::Bottom));
+                        v.push(intent.clone());
+                        v.resolve(&l, start, true);
+                        let top = v.frame(&l, start);
+                        assert!(top <= l.total(), "{heights:?} {height} {intent:?}: {top}");
+                        v.frame(&l, start + GLIDE);
+                        assert!(!v.gliding(), "{heights:?} {height} {intent:?}: a glide that never ends");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_jump_snaps_then_glides() {
+        // A hundred five-line items (599 lines), a 10-line view at its top.
+        let l = Fake::new(&[5; 100], 10);
+        let mut v = placed(&l, true, 0, Some(0));
+        let start = Instant::now();
+        v.push(Intent::Edge(Edge::Bottom));
+        v.resolve(&l, start, true);
+        assert_eq!(v.frame(&l, start), 579, "one view short of the target");
+        assert!(v.frame(&l, start + GLIDE / 2) > 579);
+        assert_eq!(v.frame(&l, start + GLIDE), 589);
+        // Back up: the same from the other side.
+        v.push(Intent::Edge(Edge::Top));
+        v.resolve(&l, start + GLIDE, true);
+        assert_eq!(v.frame(&l, start + GLIDE), 10);
+        // Two views or less: a glide all the way.
+        let mut v = placed(&l, true, 100, Some(17));
+        v.push(Intent::Lines(0));
+        v.push(Intent::Half(-4));
+        v.resolve(&l, start, true);
+        assert_eq!(v.frame(&l, start), 100);
+        assert_eq!(v.frame(&l, start + GLIDE), 80);
+    }
+
+    #[test]
+    fn no_frame_moves_the_target() {
+        let l = Fake::new(&[3, 1, 30, 2, 8, 1, 1, 15, 4, 40, 1, 2], 12);
+        for intent in every_intent() {
+            for (top, focus) in [(20, 2), (40, 4), (60, 9), (0, 0), (l.total() - 12, 11)] {
+                let mut v = placed(&l, true, top, Some(focus));
+                let start = Instant::now();
+                v.push(intent.clone());
+                v.resolve(&l, start, true);
+                let (target, focus) = (v.target.clone(), v.focus);
+                let goal = v.target_line(&l);
+                let mut was = v.frame(&l, start).abs_diff(goal);
+                for n in 1..=20 {
+                    let at = v.frame(&l, start + FRAME * n);
+                    assert_eq!((&v.target, v.focus), (&target, focus), "{intent:?} from {top}: frame {n}");
+                    assert!(at.abs_diff(goal) <= was, "{intent:?} from {top}: frame {n} at {at}, was {was} from {goal}");
+                    was = at.abs_diff(goal);
+                }
+                assert_eq!(was, 0, "{intent:?} from {top}: at the target");
+                assert!(!v.gliding());
+            }
+        }
+    }
+
+    #[test]
+    fn same_targets_smooth_or_not() {
+        let l = Fake::new(&[3, 1, 30, 2, 8, 1, 1, 15, 4, 40, 1, 2, 6, 6, 1], 12);
+        let script = [
+            Intent::Step(-1), Intent::Step(-1), Intent::Step(-1), Intent::Lines(-3), Intent::Half(-1), Intent::Step(1),
+            Intent::Step(1), Intent::Reveal(2, Edge::Top), Intent::Step(1), Intent::Step(1), Intent::Step(1),
+            Intent::Lines(3), Intent::Half(1), Intent::Focus(4), Intent::Step(-1), Intent::Step(-1), Intent::Newest,
+            Intent::Step(-1), Intent::Edge(Edge::Top), Intent::Step(1), Intent::Step(1), Intent::Half(1), Intent::Half(1),
+            Intent::Reveal(9, Edge::Bottom), Intent::Step(-1), Intent::Lines(-1), Intent::Relayout { rewrap: true },
+            Intent::Step(1), Intent::Edge(Edge::Bottom), Intent::Step(-1),
+        ];
+        assert_eq!(script.len(), 30);
+        let (mut smooth, mut plain) = (Viewport::new(true), Viewport::new(true));
+        let start = Instant::now();
+        for (n, intent) in script.into_iter().enumerate() {
+            let now = start + FRAME * n as u32 * 3;
+            smooth.push(intent.clone());
+            smooth.resolve(&l, now, true);
+            smooth.frame(&l, now);
+            plain.push(intent.clone());
+            plain.resolve(&l, now, false);
+            plain.frame(&l, now);
+            assert_eq!((&smooth.target, smooth.focus), (&plain.target, plain.focus), "after {n}: {intent:?}");
+        }
+    }
+
+    #[test]
+    fn toggle_keeps_its_top() {
+        // Starts 0, 6..9, 10..15, 16, 22; the view's bottom edge in item 2, item 1's top on its third row.
+        let mut l = Fake::new(&[5, 3, 5, 5, 5], 10);
+        let mut v = placed(&l, true, 4, Some(1));
+        let start = Instant::now();
+        v.frame(&l, start);
+        // Expanded: it grows downward, its top stays.
+        l.items[1].1 = 20;
+        v.push(Intent::Toggle(1));
+        v.resolve(&l, start, true);
+        assert_eq!((v.frame(&l, start), v.gliding(), v.focus), (4, false, Some(1)));
+        // Collapsed with its top above the view: the view glides to its top, from where it was drawn.
+        let mut v = placed(&l, true, 10, Some(1));
+        v.frame(&l, start);
+        l.items[1].1 = 3;
+        v.push(Intent::Toggle(1));
+        v.resolve(&l, start, true);
+        assert_eq!((v.frame(&l, start), v.target_line(&l)), (10, 6));
+        assert_eq!(v.frame(&l, start + GLIDE), 6);
     }
 }
