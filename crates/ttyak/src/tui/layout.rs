@@ -66,13 +66,18 @@ pub fn us_shift(c: char) -> char {
 }
 
 /// The keys a press stands for, in the order they are tried: the key as typed, then (with `enabled`) the US key at
-/// its position, when the typed character is [`translatable`]. Never for AltGr text on Windows (a non-ASCII character
-/// with both Ctrl and Alt), nor for a plain key (no Ctrl/Alt) while `plain_text_blocked` (it is typed as text). The
+/// its position, when the typed character is [`translatable`]. Never for AltGr text on Windows (a letter with both
+/// Ctrl and Alt there), nor for a plain key (no Ctrl/Alt) while `plain_text_blocked` (it is typed as text). The
 /// position: the base-layout key the terminal or the OS gave, else [`table`]; Ctrl and Alt as pressed.
 pub fn candidates(ev: &KeyEvent, enabled: bool, plain_text_blocked: bool) -> Vec<Key> {
+    candidates_on(ev, enabled, plain_text_blocked, cfg!(windows))
+}
+
+/// [`candidates`] on Windows (`windows`) or elsewhere.
+fn candidates_on(ev: &KeyEvent, enabled: bool, plain_text_blocked: bool, windows: bool) -> Vec<Key> {
     let typed = Key::from_event(ev);
     let mut out = vec![typed];
-    if let Some(us) = translation(ev, enabled, plain_text_blocked).filter(|us| *us != typed) {
+    if let Some(us) = translation(ev, enabled, plain_text_blocked, windows).filter(|us| *us != typed) {
         out.push(us);
     }
     out
@@ -88,14 +93,15 @@ pub fn as_us(ev: &KeyEvent, enabled: bool, plain_text_blocked: bool) -> KeyEvent
 }
 
 /// The US key a press stands for besides itself (see [`candidates`]).
-fn translation(ev: &KeyEvent, enabled: bool, plain_text_blocked: bool) -> Option<Key> {
+fn translation(ev: &KeyEvent, enabled: bool, plain_text_blocked: bool, windows: bool) -> Option<Key> {
     let KeyCode::Char(c) = ev.code else { return None };
     if !enabled || !translatable(c) {
         return None;
     }
     let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
-    // Windows reports AltGr as Ctrl+Alt: a letter typed with both is text (Ukrainian enhanced AltGr+г = ґ).
-    if ev.modifiers.contains(ctrl_alt) {
+    // Windows reports AltGr as Ctrl+Alt: a letter typed with both is text (Ukrainian enhanced AltGr+г = ґ; the patched
+    // crossterm already reports such text without them). Elsewhere AltGr types without Ctrl/Alt, so Ctrl+Alt+й is a key.
+    if windows && ev.modifiers.contains(ctrl_alt) {
         return None;
     }
     if plain_text_blocked && !ev.modifiers.intersects(ctrl_alt) {
@@ -227,11 +233,21 @@ mod tests {
     #[test]
     fn altgr_text_on_windows_is_never_translated() {
         let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
-        // Ukrainian (enhanced) AltGr+г = ґ, scan code of `u`.
-        assert_eq!(candidates(&with_base('ґ', altgr, 'u', false), true, false), [key('ґ', altgr)]);
-        assert_eq!(candidates(&press('ґ', altgr), true, false), [key('ґ', altgr)]);
+        // Ukrainian (enhanced) AltGr+г = ґ, scan code of `u` (should the console report it as Ctrl+Alt).
+        assert_eq!(candidates_on(&with_base('ґ', altgr, 'u', false), true, false, true), [key('ґ', altgr)]);
+        assert_eq!(candidates_on(&press('ґ', altgr), true, false, true), [key('ґ', altgr)]);
         // Polish AltGr+a = ą: Latin anyway.
-        assert_eq!(candidates(&with_base('ą', altgr, 'a', false), true, false), [key('ą', altgr)]);
+        assert_eq!(candidates_on(&with_base('ą', altgr, 'a', false), true, false, true), [key('ą', altgr)]);
+    }
+
+    #[test]
+    fn ctrl_alt_with_a_cyrillic_letter_is_a_shortcut_on_linux_and_macos() {
+        // There AltGr comes as the level-3 character without Ctrl/Alt; Ctrl+Alt+й (kitty: base q) is Ctrl+Alt+q.
+        let ctrl_alt = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        assert_eq!(candidates_on(&with_base('й', ctrl_alt, 'q', false), true, false, false), [key('й', ctrl_alt), key('q', ctrl_alt)]);
+        assert_eq!(candidates_on(&press('й', ctrl_alt), true, false, false), [key('й', ctrl_alt), key('q', ctrl_alt)]);
+        // And not on Windows.
+        assert_eq!(candidates_on(&with_base('й', ctrl_alt, 'q', false), true, false, true), [key('й', ctrl_alt)]);
     }
 
     #[test]
