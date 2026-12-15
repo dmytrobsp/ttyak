@@ -4742,17 +4742,19 @@ impl App {
             v.set_text(result.clone());
         }
         self.snippet_texts.insert(id.to_string(), result);
-        let grown = |pane: &super::messages::MessagePane, channel: Option<&String>| -> Option<String> {
-            let k = pane.selected().filter(|k| pane.expanded.contains(*k))?;
-            self.ws.find_message(channel?, k)?.files.iter().any(|f| f.id == id).then(|| k.clone())
+        // Every expanded message that holds the file grew: the view keeps its place (the top of what it shows, or the
+        // focus's row), whichever message is the focus.
+        let grown = |pane: &super::messages::MessagePane, channel: Option<&String>| -> Vec<String> {
+            let Some(channel) = channel else { return vec![] };
+            pane.expanded.iter().filter(|k| self.ws.find_message(channel, k).is_some_and(|m| m.files.iter().any(|f| f.id == id))).cloned().collect()
         };
         let thread_channel = self.thread.as_ref().map(|(c, _)| c);
         let (main, thread) = (grown(&self.messages, self.current.as_ref()), grown(&self.thread_pane, thread_channel));
-        if let Some(k) = main {
-            self.messages.push(Intent::Toggle(k));
+        for k in main {
+            self.messages.push(Intent::Resized(k));
         }
-        if let Some(k) = thread {
-            self.thread_pane.push(Intent::Toggle(k));
+        for k in thread {
+            self.thread_pane.push(Intent::Resized(k));
         }
     }
 
@@ -15069,5 +15071,23 @@ mod tests {
         let file = app.ws.timelines["C1"].messages[9].files[0].clone();
         app.open_thing("C1", &top_ts(10), super::super::open::Thing::Snippet(file));
         assert!(app.snippet.as_ref().is_some_and(|v| v.text.is_some()), "no fetch for the viewer");
+    }
+
+    #[tokio::test]
+    async fn a_late_text_after_moving_off_keeps_the_view_where_it_was() {
+        let (mut app, mut net) = with_channels(&["C1"]);
+        snippet_c1(&mut app, "http://127.0.0.1:9/");
+        let top = |app: &mut super::App| drawn(app).iter().position(|r| r.contains("run.rs"));
+        let before = top(&mut app);
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        // The next message is selected before the text comes.
+        go(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        drawn(&mut app);
+        let before_text = top(&mut app);
+        assert!(before_text.is_some() && before.is_some());
+        let _refused = snippet_text(&mut net).await;
+        let text: String = (1..=60).map(|n| format!("text {n}")).collect::<Vec<_>>().join("\n");
+        super::handle_net(&mut app, super::Net::SnippetText { id: "F1".into(), result: Ok(text) });
+        assert_eq!(top(&mut app), before_text, "the text arriving grows it downward: the view stays");
     }
 }
