@@ -54,6 +54,11 @@ A tag is pushed only with the maintainer's word.
 
 ## 5. Tag
 
+- **Sync the winget fork first** (the maintainer: its **Sync fork** button on github.com/dmytrobsp/winget-pkgs, or
+  `gh repo sync dmytrobsp/winget-pkgs`): komac branches from Microsoft's newest commit, and when the fork is behind
+  commits that touch `.github/workflows`, GitHub refuses it without the `workflow` scope, which `WINGET_TOKEN` does not
+  have ("does not have the correct permissions to execute `CreateRef`"; 0.13.0). A 502 from GitHub mid-submit is
+  passing: re-run the failed job; komac's half-made branch is harmless.
 - `git tag -a vX.Y.Z -m "ttyak X.Y.Z — <one line>" <bump commit>` and `git push origin vX.Y.Z`.
 - Watch the release run (one waiter). macOS notarization: both builds should say `Accepted` in the Notarize step.
 - When the GitHub Release exists, set the notes: `gh release edit vX.Y.Z -R dmytrobsp/ttyak --notes-file <file>`.

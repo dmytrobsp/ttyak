@@ -32,8 +32,8 @@ Last rewritten: 2026-12-15 (0.13.0 released, without macOS).
 ## Outside waits
 
 - **macOS builds** wait for the maintainer to accept Apple's agreement — [#85](https://github.com/dmytrobsp/ttyak/issues/85).
-- **winget**: 0.13.0 was not submitted — the `WINGET_TOKEN` secret needs renewing (the maintainer); Chocolatey's 0.13.0
-  waits for moderation — both in [#40](https://github.com/dmytrobsp/ttyak/issues/40), updated at each release.
+- **Package registries** (winget, Chocolatey): 0.13.0's submissions wait for review — tracked in
+  [#40](https://github.com/dmytrobsp/ttyak/issues/40), updated at each release.
 - **The AUR**: publishing waits for its sign-up to reopen — [#4](https://github.com/dmytrobsp/ttyak/issues/4).
 - **The Apple Developer ID certificate** expires 2027-11-22: renew it before then —
   [#62](https://github.com/dmytrobsp/ttyak/issues/62).
