@@ -4301,10 +4301,12 @@ impl App {
             Resolved::None if !self.pending.keys().is_empty() => {
                 let mut seq = self.pending.typed().to_vec();
                 seq.push(typed);
-                // The key had a translation: the sequence as looked up too (`␣ с ч (c x)`).
-                let looked_up = candidates.get(1).map(|us| {
+                // A key was looked up by position (the last, or one before it): the sequence as looked up too
+                // (`␣сч (cx)`, `␣с1 (c1)`).
+                let earlier = self.pending.keys().iter().zip(self.pending.typed()).any(|(k, t)| *k != super::keymap::LEADER && k != t);
+                let looked_up = (earlier || candidates.len() > 1).then(|| {
                     let mut seq: Vec<Key> = self.pending.keys().iter().copied().filter(|k| *k != super::keymap::LEADER).collect();
-                    seq.push(*us);
+                    seq.push(*candidates.last().unwrap_or(&typed));
                     format!(" ({})", self.keys.show(&seq))
                 });
                 self.pending.clear();
@@ -13860,6 +13862,11 @@ mod tests {
         type_key(&mut app, 'c');
         type_key(&mut app, '1');
         assert_eq!(app.status, "␣c1 is not bound here");
+        // A key before the last one translated: both forms too.
+        type_key(&mut app, ' ');
+        type_key(&mut app, 'с');
+        type_key(&mut app, '1');
+        assert_eq!(app.status, "␣с1 (c1) is not bound here");
     }
 
     #[tokio::test]
