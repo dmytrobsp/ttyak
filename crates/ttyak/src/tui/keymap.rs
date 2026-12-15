@@ -32,6 +32,12 @@ impl Key {
         Key::new(k.code, k.modifiers)
     }
 
+    /// A capital letter with Ctrl or Alt (Ctrl+Shift+Y): Shift is part of the character, but it is written and shown.
+    fn shifted_letter(&self) -> Option<char> {
+        let KeyCode::Char(c) = self.code else { return None };
+        (c.is_uppercase() && self.mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)).then_some(c)
+    }
+
     /// A printable character without Ctrl/Alt: text in a typing context.
     pub fn is_text(&self) -> bool {
         matches!(self.code, KeyCode::Char(_)) && !self.mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
@@ -103,6 +109,9 @@ impl Key {
                 out += name;
             }
         }
+        if let Some(c) = self.shifted_letter() {
+            return format!("{out}shift+{}", c.to_lowercase());
+        }
         out += &match self.code {
             KeyCode::Up => "up".into(),
             KeyCode::Down => "down".into(),
@@ -138,7 +147,7 @@ impl Key {
         if self.mods.contains(KeyModifiers::ALT) {
             out += "Alt+";
         }
-        if self.mods.contains(KeyModifiers::SHIFT) {
+        if self.mods.contains(KeyModifiers::SHIFT) || self.shifted_letter().is_some() {
             out += "Shift+";
         }
         out += &match self.code {
@@ -897,7 +906,9 @@ pub fn short(k: Key) -> String {
     let c = if c == ' ' { '␣' } else { c };
     let ctrl = k.mods.contains(KeyModifiers::CONTROL);
     let alt = if k.mods.contains(KeyModifiers::ALT) { "M-" } else { "" };
-    if ctrl { format!("^{alt}{}", c.to_uppercase()) } else { format!("{alt}{c}") }
+    // Ctrl/Alt with a capital: Shift is shown (^S-Y, M-S-X), as Ctrl+y is ^Y.
+    let shift = if k.shifted_letter().is_some() { "S-" } else { "" };
+    if ctrl { format!("^{alt}{shift}{}", c.to_uppercase()) } else { format!("{alt}{shift}{c}") }
 }
 
 /// Whether a binding of `context` counts in `mode`: in INSERT and dialogs a `[global]`
@@ -1692,6 +1703,24 @@ mod tests {
         // Under flag 1 alone it came as `CSI 97;6u`, Char('a') with Ctrl and Shift, which is Ctrl+a.
         let old = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL | KeyModifiers::SHIFT);
         assert_eq!(Key::from_event(&old), Key::from_event(&plain));
+    }
+
+    #[test]
+    fn ctrl_shift_letter_is_written_and_shown_apart_from_ctrl_letter() {
+        // Ctrl+Shift+y is Char('Y') with Ctrl: shown, written to keys.toml (F6 records it) and read back as itself.
+        let key = Key::parse("ctrl+shift+y").unwrap();
+        assert_eq!(key, Key::new(KeyCode::Char('Y'), KeyModifiers::CONTROL));
+        assert_eq!(key.label(), "Ctrl+Shift+Y");
+        assert_eq!(Key::parse("ctrl+y").unwrap().label(), "Ctrl+Y");
+        assert_eq!(Key::parse(&key.spec()), Ok(key), "{}", key.spec());
+        assert_eq!(key.spec(), "ctrl+shift+y");
+        assert_eq!(short(key), "^S-Y");
+        assert_eq!(short(Key::parse("ctrl+y").unwrap()), "^Y");
+        let alt = Key::parse("alt+shift+x").unwrap();
+        assert_eq!((alt.label().as_str(), alt.spec().as_str(), short(alt).as_str()), ("Alt+Shift+X", "alt+shift+x", "M-S-X"));
+        assert_eq!(Key::parse(&alt.spec()), Ok(alt));
+        // A capital alone (Shift folded in) stays as it was.
+        assert_eq!((Key::parse("G").unwrap().label(), Key::parse("G").unwrap().spec()), ("G".to_string(), "G".to_string()));
     }
 
     #[test]
