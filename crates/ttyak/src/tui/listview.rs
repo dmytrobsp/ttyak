@@ -1,9 +1,9 @@
 //! The lists on the shared [`viewport`](super::viewport): Threads, Activity and Huddles, whose selection is the view's
-//! focus ([`FocusList`]).
+//! focus ([`FocusList`]); the sidebar and the popups' lists, whose view follows their selection ([`Follow`]).
 //!
 //! A draw gives a list's layout ([`ListLayout`]) to its view, which resolves the intents pushed since (once) and then
 //! only says which line to draw at the top. Nothing here moves a view or a selection at draw time but those intents: a
-//! list that changed pushes [`Intent::Relayout`].
+//! list that changed pushes [`Intent::Relayout`]; a selection that changed is shown, once.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -11,7 +11,7 @@ use std::hash::Hash;
 use std::ops::Range;
 use std::time::Instant;
 
-use super::viewport::{Intent, Layout, Viewport};
+use super::viewport::{Edge, Intent, Layout, Viewport};
 
 thread_local! {
     /// The time of the frame being drawn and whether views glide, set by the app before each draw.
@@ -65,7 +65,6 @@ pub struct ListLayout<K: Eq + Hash> {
 impl<K: Clone + Eq + Hash> ListLayout<K> {
     /// Items with their lines (in order, not overlapping), `total` lines in all (with any after the last item: a
     /// "loading more" line), on a view `height` rows tall.
-    #[cfg(test)]
     pub fn new(items: Vec<(K, Range<usize>)>, total: usize, height: usize) -> Self {
         let at = items.iter().enumerate().map(|(n, (k, _))| (k.clone(), n)).collect();
         let total = total.max(items.last().map_or(0, |(_, s)| s.end));
@@ -92,6 +91,14 @@ impl<K: Clone + Eq + Hash> ListLayout<K> {
             s.end = owners.len() + more;
         }
         ListLayout { items, at, total: owners.len() + more, height }
+    }
+}
+
+impl ListLayout<usize> {
+    /// `len` items of `per` lines each, keyed by their index: a popup's rows (`per` 1; a search hit's 2).
+    pub fn rows(len: usize, per: usize, height: usize) -> Self {
+        let per = per.max(1);
+        ListLayout::new((0..len).map(|n| (n, n * per..(n + 1) * per)).collect(), len * per, height)
     }
 }
 
@@ -217,6 +224,56 @@ impl<K: Clone + Eq + Hash> FocusList<K> {
     }
 }
 
+/// A list whose view follows its selection (the sidebar, the popups' lists): the selection is the list's own and moves
+/// by its keys; each change of it is shown once, by the least move, gliding.
+#[derive(Debug)]
+pub struct Follow {
+    view: Viewport<usize>,
+    /// The selection shown at the last draw, and the layout then.
+    shown: Option<usize>,
+    laid: Option<ListLayout<usize>>,
+}
+
+impl Default for Follow {
+    fn default() -> Self {
+        Follow { view: Viewport::new(false), shown: None, laid: None }
+    }
+}
+
+impl Follow {
+    /// The line to draw at the top of `layout` (its items are the list's, by index) with item `selected` selected, at
+    /// the frame's clock: a list or a view that changed keeps the view where it was (a new size snaps it there); a
+    /// selection that changed since the last draw is shown, entered from the side it came from.
+    pub fn top(&mut self, layout: ListLayout<usize>, selected: usize) -> usize {
+        let (now, smooth) = clock();
+        if let Some(laid) = &self.laid {
+            if laid != &layout {
+                self.view.push(Intent::Relayout { rewrap: laid.height != layout.height });
+            }
+        }
+        if self.shown != Some(selected) {
+            let side = if self.shown.is_some_and(|s| selected < s) { Edge::Bottom } else { Edge::Top };
+            self.view.push(Intent::Reveal(selected, side));
+            self.shown = Some(selected);
+        }
+        self.view.resolve(&layout, now, smooth);
+        let top = self.view.frame(&layout, now);
+        self.laid = Some(layout);
+        top
+    }
+
+    /// The line the view goes to.
+    #[cfg(test)]
+    pub fn target_line(&self) -> usize {
+        self.laid.as_ref().map_or(0, |l| self.view.target_line(l))
+    }
+
+    /// A glide runs (the list is drawn while it is open, so a glide ends by its frames).
+    pub fn gliding(&self) -> bool {
+        self.view.gliding()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,6 +290,8 @@ mod tests {
         assert_eq!((l.neighbour(&'a', 1), l.neighbour(&'c', -2), l.neighbour(&'a', -1), l.neighbour(&'c', 1)), (Some('b'), Some('a'), None, None));
         let at: Vec<Option<char>> = (0..10).map(|n| l.item_at(n)).collect();
         assert_eq!(at, [None, Some('a'), Some('a'), Some('a'), Some('b'), Some('b'), Some('c'), Some('c'), Some('c'), Some('c')], "between items: the one above");
+        let rows = ListLayout::rows(3, 2, 5);
+        assert_eq!((rows.total(), rows.span(&2), rows.item_at(3)), (6, Some(4..6), Some(1)));
     }
 
     #[test]
@@ -265,5 +324,34 @@ mod tests {
         let grown = ListLayout::new((0..10usize).map(|n| (n, n * 4 + 2 * usize::from(n > 0)..n * 4 + 3 + 2 * usize::from(n > 0))).collect(), 42, 8);
         assert_eq!(list.top(grown, 20, &mut sel), 6);
         assert!(!list.gliding(), "a content change does not glide");
+    }
+
+    #[test]
+    fn a_followed_selection_is_shown_once() {
+        let t0 = Instant::now();
+        fake_clock(t0, true);
+        let mut f = Follow::default();
+        assert_eq!(f.top(ListLayout::rows(50, 1, 10), 0), 0);
+        // Down to the last row shown: nothing moves; one more: the view goes one row, gliding.
+        assert_eq!(f.top(ListLayout::rows(50, 1, 10), 9), 0);
+        f.top(ListLayout::rows(50, 1, 10), 10);
+        assert!(f.gliding() && f.target_line() == 1);
+        fake_clock(t0 + GLIDE, true);
+        assert_eq!(f.top(ListLayout::rows(50, 1, 10), 10), 1);
+        // Far down (the end): one glide, from one view short.
+        f.top(ListLayout::rows(50, 1, 10), 49);
+        assert_eq!(f.target_line(), 40);
+        let first = f.top(ListLayout::rows(50, 1, 10), 49);
+        assert_eq!(first, 30, "a long jump snaps to one view short first");
+        fake_clock(t0 + GLIDE * 2 + Duration::from_millis(1), true);
+        assert_eq!(f.top(ListLayout::rows(50, 1, 10), 49), 40);
+        // Up within the view: nothing moves; above it: the least move.
+        assert_eq!(f.top(ListLayout::rows(50, 1, 10), 41), 40);
+        fake_clock(t0 + GLIDE * 4, true);
+        f.top(ListLayout::rows(50, 1, 10), 35);
+        assert_eq!(f.target_line(), 35);
+        // A list of another length (a filter): the view stays where it can, the selection shows.
+        fake_clock(t0 + GLIDE * 6, false);
+        assert_eq!(f.top(ListLayout::rows(5, 1, 10), 0), 0);
     }
 }

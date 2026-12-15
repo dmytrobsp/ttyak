@@ -2413,7 +2413,15 @@ impl App {
 
     /// A view glides: the main loop draws frames ([`viewport::FRAME`](super::viewport::FRAME) apart) until none does.
     fn gliding(&self) -> bool {
-        self.threads.view.gliding() || self.activity.view.gliding() || self.huddles.view.gliding()
+        let views = self.threads.view.gliding() || self.activity.view.gliding() || self.huddles.view.gliding() || self.sidebar.view.gliding();
+        let popups = self.switcher.as_ref().is_some_and(|s| s.view.gliding())
+            || self.search.as_ref().is_some_and(|s| s.view.gliding())
+            || self.picker.as_ref().is_some_and(|(p, _, _)| p.view.gliding())
+            || self.save.as_ref().is_some_and(|d| d.view.gliding())
+            || self.mover.as_ref().is_some_and(|m| m.view.gliding())
+            || self.menu.as_ref().is_some_and(|m| m.view.gliding())
+            || self.prefs.as_ref().and_then(|p| p.picker.as_ref()).is_some_and(|t| t.view.gliding());
+        views || popups
     }
 
     /// A frame tick at `now` (drawn next): a glide in a view that is not drawn any more ends once its time is up.
@@ -11264,6 +11272,103 @@ mod tests {
                 }
             }
             assert!(moved > 0, "{}: the view moved", kit.name);
+        }
+    }
+
+    /// The screen row of `area` drawn with the selection's background, if any.
+    fn selected_row(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>, area: ratatui::layout::Rect) -> Option<u16> {
+        let buf = terminal.backend().buffer();
+        let sel = super::super::theme::p().selection;
+        (area.y..area.bottom()).find(|&y| (area.x..area.right()).any(|x| buf[(x, y)].bg == sel))
+    }
+
+    #[tokio::test]
+    async fn popup_list_view_follows_selection() {
+        use super::super::listview::fake_clock;
+        use super::super::viewport::GLIDE;
+        use crossterm::event::{KeyCode, KeyModifiers};
+        // The popups' lists: the selection moves by the keys; the view follows it, the least move, in one glide.
+        let ids: Vec<String> = (10..70).map(|n| format!("C{n}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let opens: Vec<(&str, fn(&mut super::App))> = vec![
+            ("jump to", |app| app.switcher = Some(super::super::switcher::Switcher::default())),
+            ("search", |app| {
+                let hits: Vec<serde_json::Value> = (0..40).map(|n| serde_json::json!({"channel": {"id": "C10"}, "ts": format!("{}.0", 1000 + n), "user": "U2", "text": format!("hit {n}")})).collect();
+                let mut s = super::super::search::Search { query: "hit".into(), ..Default::default() };
+                s.add_page("hit".into(), 1, &serde_json::json!({"messages": {"matches": hits, "total": 40, "paging": {"pages": 1}}}));
+                app.search = Some(s);
+            }),
+            ("reaction picker", |app| app.picker = Some((super::super::picker::EmojiPicker::default(), "C10".into(), "1.0".into()))),
+            ("save", |app| {
+                let files = (0..40).map(|n| slack_core::types::File { id: format!("F{n}"), name: format!("file{n}.txt"), ..Default::default() }).collect();
+                app.save = Some(super::super::save::SaveDialog::new(files, std::path::Path::new("/tmp/x")));
+            }),
+            ("section mover", |app| {
+                app.ws.sections = (0..40).map(|n| super::super::state::Section { id: format!("S{n}"), kind: "standard".into(), name: format!("section {n}"), ..Default::default() }).collect();
+                app.mover = Some(super::super::sections::MovePicker::new(&app.ws, "C10".into()));
+            }),
+            ("menu", |app| {
+                // An opener of a message with forty links: taller than the screen.
+                let things: Vec<super::super::open::Thing> = (0..40).map(|n| super::super::open::Thing::Link { url: format!("https://example.com/{n}"), label: None, app: None }).collect();
+                let labels = (0..40).map(|n| format!("https://example.com/{n}")).collect();
+                let target = super::MessageTarget { channel: "C10".into(), ts: "1.0".into(), shown: super::Shown::Messages };
+                app.menu = Some(super::super::menu::Menu::opener(target, things, labels, (2, 2)));
+            }),
+        ];
+        let plain = |r: Vec<String>| r.into_iter().map(|l| l.trim_end().to_string()).collect::<Vec<_>>();
+        for (name, open) in opens {
+            let (mut app, _net) = with_channels(&ids);
+            open(&mut app);
+            // (A screen short enough for the menu to be cut.)
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12)).unwrap();
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let area = app.dialog_area().unwrap();
+            let inner = ratatui::layout::Rect { x: area.x + 1, y: area.y + 1, width: area.width.saturating_sub(2), height: area.height.saturating_sub(2) };
+            let rows = |terminal: &ratatui::Terminal<ratatui::backend::TestBackend>| plain(drawn_rows(terminal, inner));
+            // Down until the view moves: the selection at its edge then.
+            let mut was = selected_row(&terminal, inner).unwrap_or_else(|| panic!("{name}: a selection"));
+            let mut moved = false;
+            for _ in 0..30 {
+                let before = rows(&terminal);
+                press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+                terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+                let at = selected_row(&terminal, inner).unwrap_or_else(|| panic!("{name}: the selection on screen"));
+                if rows(&terminal) != before {
+                    moved = true;
+                    assert!(at >= was, "{name}: the view follows the selection at its edge ({was} → {at})");
+                    break;
+                }
+                assert!(at > was, "{name}: down the view first");
+                was = at;
+            }
+            assert!(moved, "{name}: the view moved");
+            // Up: the selection moves up the view; the view stays.
+            let before = rows(&terminal);
+            press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let at = selected_row(&terminal, inner).unwrap();
+            assert!(at < was, "{name}: ↑ moves the selection up the view ({was} → {at})\n{}", rows(&terminal).join("\n"));
+            assert_eq!(rows(&terminal), before, "{name}: the view stays");
+            // Down past the edge with smooth scrolling: the view glides there (its first frame where it was).
+            let t0 = std::time::Instant::now();
+            let mut glided = false;
+            for n in 0..30 {
+                let at = t0 + GLIDE * (2 * n);
+                fake_clock(at, true);
+                let before = rows(&terminal);
+                press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+                terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+                let first = rows(&terminal);
+                fake_clock(at + GLIDE, true);
+                terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+                if rows(&terminal) != before {
+                    assert_eq!(first, before, "{name}: a glide's first frame shows where it was");
+                    glided = true;
+                    break;
+                }
+            }
+            assert!(glided, "{name}: glided");
+            fake_clock(t0, false);
         }
     }
 

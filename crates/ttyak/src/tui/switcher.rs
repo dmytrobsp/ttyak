@@ -41,6 +41,8 @@ pub struct Switcher {
     pub shown: usize,
     /// The row the pointer is over (not the selection), at the last `Moved`.
     pub hover: Option<usize>,
+    /// The list's view, following the selection.
+    pub view: super::listview::Follow,
 }
 
 impl Switcher {
@@ -79,7 +81,7 @@ impl Switcher {
         f.render_widget(Paragraph::new(Line::from(vec![Span::styled("› ", Style::default().fg(super::theme::p().dim)), Span::raw(self.query.clone())])), input);
         f.set_cursor_position((input.x + 2 + self.query.chars().count() as u16, input.y));
         let height = list.height as usize;
-        let start = self.selected.saturating_sub(height.saturating_sub(1));
+        let start = self.view.top(super::listview::ListLayout::rows(items.len(), 1, height), self.selected);
         (self.list, self.first, self.shown) = (list, start, items.len().saturating_sub(start).min(height));
         let lines: Vec<Line> = items
             .iter()
