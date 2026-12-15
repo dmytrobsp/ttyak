@@ -55,6 +55,7 @@ pub enum Field {
     Graphics,
     EmojiAsNames,
     CustomEmojiPictures,
+    SmoothScrolling,
     SaveDir,
     Clock24,
     DateFormat,
@@ -171,7 +172,7 @@ const UNKNOWN_SCHEDULE: &str = "unknown to ttyak — change it in Slack";
 pub const CATEGORIES: &[(&str, &[Field])] = &[
     ("Availability", &[Field::Status, Field::Away, Field::Notifications, Field::Schedule]),
     ("Appearance", &[Field::Theme, Field::WorkspaceTheme, Field::Compact, Field::HideInactive]),
-    ("Messages & media", &[Field::InlineImages, Field::Avatars, Field::LargeAvatars, Field::PreviewRefresh, Field::StatusRefresh, Field::ThreadRead, Field::Graphics, Field::EmojiAsNames, Field::CustomEmojiPictures, Field::SaveDir]),
+    ("Messages & media", &[Field::InlineImages, Field::Avatars, Field::LargeAvatars, Field::PreviewRefresh, Field::StatusRefresh, Field::ThreadRead, Field::Graphics, Field::EmojiAsNames, Field::CustomEmojiPictures, Field::SmoothScrolling, Field::SaveDir]),
     ("Language & region", &[Field::Clock24, Field::DateFormat, Field::TimeZone, Field::Language]),
     // What notifies you (on Slack) · how you are told · quiet · on this machine (shown only, and the test).
     ("Notifications", &[Field::ConversationLevel, Field::ChannelDefault, Field::Keywords, Field::Vips, Field::VipOverride, Field::Desktop, Field::Sound, Field::SoundVolume, Field::Bell, Field::TitleMark, Field::Notifications, Field::Schedule, Field::FollowSystemDnd, Field::ShownBy, Field::ClickResult, Field::SystemDnd, Field::TestNotification]),
@@ -242,6 +243,7 @@ impl Field {
             Field::Graphics => "Draw pictures with",
             Field::EmojiAsNames => "Show emoji as :names:",
             Field::CustomEmojiPictures => "Custom emoji as pictures",
+            Field::SmoothScrolling => "Smooth scrolling",
             Field::SaveDir => "Save files to",
             Field::Clock24 => "24-hour clock",
             Field::DateFormat => "Date format",
@@ -344,6 +346,7 @@ impl Field {
             Field::Graphics => s.messages.graphics.clone(),
             Field::EmojiAsNames => yes(s.messages.emoji_as_names),
             Field::CustomEmojiPictures => yes(s.messages.custom_emoji_pictures),
+            Field::SmoothScrolling => yes(s.messages.smooth_scrolling),
             Field::SaveDir if s.messages.save_dir.trim().is_empty() => format!("{} (your downloads folder)", super::save::shown_folder(&super::files::download_dir(""))),
             Field::SaveDir => s.messages.save_dir.clone(),
             Field::Clock24 => yes(s.region.clock_24h),
@@ -519,6 +522,7 @@ impl Field {
             }
             Field::EmojiAsNames => s.messages.emoji_as_names ^= true,
             Field::CustomEmojiPictures => s.messages.custom_emoji_pictures ^= true,
+            Field::SmoothScrolling => s.messages.smooth_scrolling ^= true,
             Field::Clock24 => s.region.clock_24h ^= true,
             Field::DateFormat => {
                 let i = DATE_FORMATS.iter().position(|f| *f == s.region.date_format).map_or(0, |i| (i + 1) % DATE_FORMATS.len());
@@ -922,7 +926,7 @@ pub fn by_position_change(keys: &Keymap) -> super::keys_file::Change {
 /// Category names and fixed labels, for translation templates.
 pub fn translatable() -> Vec<String> {
     let all = [
-        Field::Theme, Field::WorkspaceTheme, Field::Compact, Field::HideInactive, Field::InlineImages, Field::Avatars, Field::LargeAvatars, Field::PreviewRefresh, Field::StatusRefresh, Field::ThreadRead, Field::Graphics, Field::EmojiAsNames, Field::CustomEmojiPictures, Field::SaveDir, Field::Clock24, Field::DateFormat, Field::TimeZone, Field::Language, Field::Desktop, Field::Sound, Field::Bell, Field::TitleMark, Field::FollowSystemDnd, Field::ShownBy, Field::ClickResult, Field::SystemDnd, Field::TestNotification,
+        Field::Theme, Field::WorkspaceTheme, Field::Compact, Field::HideInactive, Field::InlineImages, Field::Avatars, Field::LargeAvatars, Field::PreviewRefresh, Field::StatusRefresh, Field::ThreadRead, Field::Graphics, Field::EmojiAsNames, Field::CustomEmojiPictures, Field::SmoothScrolling, Field::SaveDir, Field::Clock24, Field::DateFormat, Field::TimeZone, Field::Language, Field::Desktop, Field::Sound, Field::Bell, Field::TitleMark, Field::FollowSystemDnd, Field::ShownBy, Field::ClickResult, Field::SystemDnd, Field::TestNotification,
         Field::ConversationLevel, Field::ChannelDefault, Field::Keywords, Field::Vips, Field::VipOverride, Field::Status, Field::Away, Field::Notifications, Field::Schedule, Field::ScheduleHours, Field::Input, Field::Output,
         Field::HuddleVolume, Field::SoundVolume, Field::MicGain, Field::SpeakingThreshold, Field::NoiseSuppression, Field::EchoCancellation, Field::Camera, Field::JoinSound, Field::SomeoneJoined, Field::SomeoneLeft, Field::RingSound, Field::RingTimeout, Field::AutoDecline, Field::AloneSound, Field::AloneSecs,
         Field::UpdateVersion, Field::UpdateCheck, Field::UpdateEvery, Field::UpdateCheckTimeout, Field::UpdateTimeout, Field::UpdateCheckNow, Field::UpdateCommand, Field::UpdateOpen,
@@ -2618,6 +2622,24 @@ mod tests {
                 assert!(row.contains(&want) && !row.contains('…'), "{version} {method:?}: {row}");
             }
         }
+    }
+
+    #[test]
+    fn smooth_scrolling_row_toggles() {
+        let keys = Keymap::default();
+        let mut ws = Workspace::default();
+        let messages = CATEGORIES.iter().find(|c| c.0 == "Messages & media").unwrap().1;
+        assert!(messages.contains(&Field::SmoothScrolling), "with the messages' settings");
+        assert_eq!((Field::SmoothScrolling.fixed_label(), Field::SmoothScrolling.value(&ws, None, &keys).as_str()), ("Smooth scrolling", "on"));
+        Field::SmoothScrolling.change(&mut ws.settings, &Default::default());
+        assert!(!ws.settings.messages.smooth_scrolling);
+        assert_eq!(Field::SmoothScrolling.value(&ws, None, &keys), "off");
+        let text = toml::to_string(&ws.settings).unwrap();
+        assert!(text.contains("smooth_scrolling = false\n"), "kept in settings.toml: {text}");
+        Field::SmoothScrolling.change(&mut ws.settings, &Default::default());
+        assert!(ws.settings.messages.smooth_scrolling, "and back on");
+        assert!(translatable().iter().any(|w| w == "Smooth scrolling"), "through tr");
+        assert!(!super::super::prefs_help::help(Field::SmoothScrolling, &ws, &keys).lines.is_empty(), "with its help");
     }
 
     #[test]

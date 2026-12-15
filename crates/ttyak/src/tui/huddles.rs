@@ -693,6 +693,10 @@ mod tests {
                 Act::Key(by) => h.move_by(by),
                 Act::Rewrap => width = 50,
                 Act::Arrive => _ = ws.huddles.insert("D1".into(), Huddle { room: "R9".into(), participants: vec!["U2".into()], thread: None, start: NOW - 60 }),
+                // (No smooth scrolling in these tests: time passing is a redraw.)
+                Act::Wait(_) => {}
+                Act::Line(n) => h.key(Intent::Lines(n)),
+                Act::Half(n) => h.key(Intent::Half(n)),
             }
             let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 3)).unwrap();
             terminal.draw(|f| h.draw(f, f.area(), &ws, true, &media, None, NOW)).unwrap();
@@ -709,13 +713,16 @@ mod tests {
         h.view.push(Intent::Reveal(tall.clone(), crate::tui::viewport::Edge::Top));
         act(&mut h, Act::Draw);
         crate::tui::threads::wheel_through_tall(&mut h, &mut act);
-        // ↑/↓ onto it; its second line on screen: a re-wrap (a resize), a huddle starting above.
+        // Selected, shown from its start: through it by the keys both ways; its second line on screen: a re-wrap (a
+        // resize), a huddle starting above.
         h.selected = Some(tall.clone());
-        crate::tui::threads::steps_and_changes_on_tall(&mut h, &mut act, " #social · 2 h ago", 1, false);
+        h.view.push(Intent::Reveal(tall.clone(), crate::tui::viewport::Edge::Top));
+        act(&mut h, Act::Draw);
+        crate::tui::threads::steps_and_changes_on_tall(&mut h, &mut act, " #social · 2 h ago", "Bob", false);
     }
 
     #[test]
-    fn a_rewrap_keeps_the_view_and_the_selection() {
+    fn a_rewrap_keeps_the_selection_on_screen() {
         let ws = ws();
         let mut h = Huddles::default();
         let first = h.reload();
@@ -725,16 +732,11 @@ mod tests {
             h.move_by(1);
             drawn(&mut h, &ws, 60, 30);
         }
-        // Scrolled so a row's line is at the top.
-        while h.rows[0].is_none() || h.view.drawn() == 0 {
-            h.key(Intent::Lines(1));
-            drawn(&mut h, &ws, 60, 30);
-        }
-        let (sel, top) = (h.selected.clone(), h.rows[0].clone());
+        let sel = h.selected.clone();
         for (width, height) in [(60, 12), (30, 12)] {
             drawn(&mut h, &ws, width, height);
             assert_eq!(h.selected, sel, "{width}×{height}: the same row");
-            assert_eq!(h.rows[0], top, "{width}×{height}: the same row at the top");
+            assert!(h.rows.contains(&sel), "{width}×{height}: on screen");
         }
     }
 

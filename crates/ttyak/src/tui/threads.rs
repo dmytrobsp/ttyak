@@ -660,7 +660,7 @@ pub(super) struct OnScreen {
     pub selection_shown: bool,
 }
 
-/// What a test does to a list before it draws it again (for [`wheel_through_tall`] and [`keys_and_changes_on_tall`]).
+/// What a test does to a list before it draws it again (for [`wheel_through_tall`] and [`steps_and_changes_on_tall`]).
 #[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Act {
@@ -674,6 +674,12 @@ pub(super) enum Act {
     Rewrap,
     /// Something comes in above the view (or after the newest, in a message pane).
     Arrive,
+    /// Time passes (ms of the test's clock): a glide's frames.
+    Wait(u64),
+    /// Shift+↑/↓, by lines (down: more).
+    Line(isize),
+    /// Ctrl+D/U, PgDn/PgUp, by half views (down: more).
+    Half(isize),
 }
 
 /// The rows of `area` in a drawn buffer, as text.
@@ -741,66 +747,60 @@ pub(super) fn wheel_through_tall<L>(list: &mut L, mut act: impl FnMut(&mut L, Ac
     }
 }
 
-/// With the tall item of `list` selected (`act` as in [`wheel_through_tall`]): ↑ onto it (from the next one) and ↓ onto
-/// it (from the one before) show its first line (`first`, among the top three rows); then, wheeled `to_end` lines on
-/// (its start off screen, its end on), a re-wrap and an arrival leave the view and the selection: the same top row (the
-/// bottom row, `bottom_anchored`: a message pane) and the same screen after the arrival.
+/// With the tall item of `list` selected and shown from its start (`act` as in [`wheel_through_tall`]), by the rules of
+/// the viewport (each step given the time to glide to its end): ↓ walks through it, the focus staying on it, until it
+/// moves on to the next item; ↑ from there goes back onto it, entered from its end (`last` on screen, `first` not); ↑
+/// walks up through it to its start, then moves on to the item before; ↓ from there onto it again, from its start
+/// (`first` on screen). Then, wheeled until its start is off screen and its end on, a re-wrap and an arrival leave the
+/// view and the selection: the same row at the edge the list is anchored to (the bottom row, `bottom_anchored`: a
+/// message pane) and the same screen after the arrival.
 #[cfg(test)]
-pub(super) fn keys_and_changes_on_tall<L>(list: &mut L, mut act: impl FnMut(&mut L, Act) -> OnScreen, first: &str, to_end: isize, bottom_anchored: bool) {
-    let shows_first = |seen: &OnScreen| seen.text.iter().take(3).any(|l| l.contains(first));
-    for (from, step) in [(1, -1), (-1, 1)] {
-        act(list, Act::Key(from));
-        let seen = act(list, Act::Key(step));
-        assert!(seen.tall_selected && shows_first(&seen), "{step}: from its first line\n{}", seen.text.join("\n"));
-    }
-    let before = act(list, Act::Wheel(to_end));
-    assert!(before.tall_selected && before.tall_shown && !shows_first(&before), "its end on screen\n{}", before.text.join("\n"));
-    let after = act(list, Act::Rewrap);
-    let edge = |seen: &OnScreen| if bottom_anchored { seen.text.last() } else { seen.text.first() }.map(|l| l.trim_end().to_string());
-    assert_eq!((after.tall_selected, edge(&after)), (true, edge(&before)), "a re-wrap leaves the view\n{}", after.text.join("\n"));
-    let again = act(list, Act::Arrive);
-    assert_eq!((again.tall_selected, &again.text), (true, &after.text), "an arrival leaves the view");
-}
-
-/// [`keys_and_changes_on_tall`] by the viewport's rules (the lists of milestone 0.14.0 on): with the tall item of
-/// `list` selected, its start on screen (`act` as in [`wheel_through_tall`]): ↓ onto it (from the one before) shows its
-/// first line (`first`); wheeled `to_end` lines on (its start off screen, its end on), ↓ goes to the next one and ↑
-/// comes back onto it from its end (never its first line); then a re-wrap and an arrival leave the view and the
-/// selection: the same top row (the bottom row, `bottom_anchored`) and the same screen after the arrival; then ↑ walks
-/// back through it to its first line.
-#[cfg(test)]
-pub(super) fn steps_and_changes_on_tall<L>(list: &mut L, mut act: impl FnMut(&mut L, Act) -> OnScreen, first: &str, to_end: isize, bottom_anchored: bool) {
-    let shows_first = |seen: &OnScreen| seen.text.iter().any(|l| l.contains(first));
-    act(list, Act::Key(-1));
-    let seen = act(list, Act::Key(1));
-    assert!(seen.tall_selected && shows_first(&seen), "↓ onto it: its first line\n{}", seen.text.join("\n"));
-    let end = act(list, Act::Wheel(to_end));
-    assert!(end.tall_selected && end.tall_shown && !shows_first(&end), "its end on screen\n{}", end.text.join("\n"));
-    let next = act(list, Act::Key(1));
-    assert!(!next.tall_selected, "↓: the next one\n{}", next.text.join("\n"));
-    let before = act(list, Act::Key(-1));
-    assert!(before.tall_selected && before.tall_shown && !shows_first(&before), "↑ onto it: from its end\n{}", before.text.join("\n"));
-    let after = act(list, Act::Rewrap);
-    let edge = |seen: &OnScreen| if bottom_anchored { seen.text.last() } else { seen.text.first() }.map(|l| l.trim_end().to_string());
-    assert_eq!((after.tall_selected, edge(&after)), (true, edge(&before)), "a re-wrap leaves the view\n{}", after.text.join("\n"));
-    let again = act(list, Act::Arrive);
-    assert_eq!((again.tall_selected, &again.text), (true, &after.text), "an arrival leaves the view");
-    // Back up through it, its start above the view: each ↑ walks at most a quarter view (and the peek past its start),
-    // the focus staying on it, until its start shows; the next ↑ goes on to the one above.
-    let (mut was, mut walks) = (again, 0);
-    loop {
-        let seen = act(list, Act::Key(-1));
+pub(super) fn steps_and_changes_on_tall<L>(list: &mut L, mut act: impl FnMut(&mut L, Act) -> OnScreen, first: &str, last: &str, bottom_anchored: bool) {
+    let shows = |seen: &OnScreen, s: &str| seen.text.iter().any(|l| l.contains(s));
+    let wait = (super::viewport::GLIDE + super::viewport::FRAME).as_millis() as u64;
+    let mut step = |list: &mut L, by: isize| {
+        act(list, Act::Key(by));
+        act(list, Act::Wait(wait))
+    };
+    let mut walks = 0;
+    let seen = loop {
+        let seen = step(list, 1);
         if !seen.tall_selected {
-            break;
+            break seen;
         }
-        let (a, b, h) = (was.top.unwrap_or(0), seen.top.unwrap_or(0), seen.text.len());
-        assert!(b < a && a - b <= (h / 4).max(1) + super::viewport::PEEK, "↑ walks through it: {a} → {b}\n{}", seen.text.join("\n"));
         walks += 1;
-        assert!(walks < 100, "a walk that ends");
-        was = seen;
-    }
-    // (Its first line shows then, `PEEK` lines under the top: the core's walk tests hold the exact stop.)
-    assert!(walks > 0 && was.tall_shown, "walked back through it\n{}", was.text.join("\n"));
+        assert!(walks < 100 && seen.selection_shown, "↓ walks through it, on screen\n{}", seen.text.join("\n"));
+    };
+    assert!(walks > 0 && seen.selection_shown, "↓: walked, then the next item\n{}", seen.text.join("\n"));
+    let seen = step(list, -1);
+    assert!(seen.tall_selected && shows(&seen, last) && !shows(&seen, first), "↑ onto it: from its end\n{}", seen.text.join("\n"));
+    let mut walks = 0;
+    let seen = loop {
+        let seen = step(list, -1);
+        if !seen.tall_selected {
+            break seen;
+        }
+        walks += 1;
+        assert!(walks < 100 && seen.selection_shown, "↑ walks up through it, on screen\n{}", seen.text.join("\n"));
+    };
+    assert!(walks > 0 && seen.selection_shown, "↑: walked to its start, then the item before\n{}", seen.text.join("\n"));
+    let seen = step(list, 1);
+    assert!(seen.tall_selected && shows(&seen, first), "↓ onto it: from its start\n{}", seen.text.join("\n"));
+    let mut lines = 0;
+    let before = loop {
+        let seen = act(list, Act::Wheel(1));
+        if !shows(&seen, first) && shows(&seen, last) {
+            break seen;
+        }
+        lines += 1;
+        assert!(lines < 200, "wheeled to its end\n{}", seen.text.join("\n"));
+    };
+    assert!(before.tall_selected, "its end on screen, still selected\n{}", before.text.join("\n"));
+    let after = act(list, Act::Rewrap);
+    let edge = |seen: &OnScreen| if bottom_anchored { seen.text.last() } else { seen.text.first() }.map(|l| l.trim_end().to_string());
+    assert_eq!((after.tall_selected, edge(&after)), (true, edge(&before)), "a re-wrap leaves the view\n{}", after.text.join("\n"));
+    let again = act(list, Act::Arrive);
+    assert_eq!((again.tall_selected, &again.text), (true, &after.text), "an arrival leaves the view");
 }
 
 #[cfg(test)]
@@ -1295,8 +1295,8 @@ mod tests {
     }
 
     #[test]
-    fn a_rewrap_keeps_the_view_and_the_selection() {
-        // Shorter or narrower (a resize): not a scroll; the view keeps the message on its top row, the selection stays.
+    fn a_rewrap_keeps_the_selection_on_screen() {
+        // Shorter or narrower (a resize): not a scroll, the view goes to the selection instead.
         let ws = Workspace::default();
         let media = Media::with(ratatui_image::picker::Picker::halfblocks());
         let mut t = Threads::default();
@@ -1309,16 +1309,11 @@ mod tests {
             t.move_by(1);
             draw(&mut t, 100, 30);
         }
-        // Scrolled so a message's line is on the top row.
-        while t.rows[0].is_none() || t.visible.start == 0 {
-            t.scroll_by(1);
-            draw(&mut t, 100, 30);
-        }
-        let (sel, top) = (t.selected.clone(), t.rows[0].clone());
+        let sel = t.selected.clone();
         for (width, height) in [(100, 16), (50, 16)] {
             draw(&mut t, width, height);
             assert_eq!(t.selected, sel, "{width}×{height}: the same message");
-            assert_eq!(t.rows[0], top, "{width}×{height}: the same message on the top row");
+            assert!(t.rows.contains(&sel), "{width}×{height}: on screen");
         }
     }
 
@@ -1447,6 +1442,10 @@ mod tests {
                 Act::Key(by) => t.move_by(by),
                 Act::Rewrap => height = 10,
                 Act::Arrive => assert!(t.add_reply("C1", &reply(1, 3), true)),
+                // (No smooth scrolling in these tests: time passing is a redraw.)
+                Act::Wait(_) => {}
+                Act::Line(n) => t.key(Intent::Lines(n)),
+                Act::Half(n) => t.key(Intent::Half(n)),
             }
             let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, height)).unwrap();
             terminal.draw(|f| t.draw(f, f.area(), &Here::alone(&ws), true, &media)).unwrap();
@@ -1459,9 +1458,11 @@ mod tests {
         // The first parent, its reply, then the tall parent.
         act(&mut t, Act::Key(2));
         super::wheel_through_tall(&mut t, &mut act);
-        // ↑/↓ onto it; its end on screen (8 lines on, its reply whole): a re-wrap, a reply above.
+        // Selected, shown from its start: through it by the keys both ways; its end on screen: a re-wrap, a reply above.
         t.selected = Some(tall.clone());
-        super::steps_and_changes_on_tall(&mut t, &mut act, "tall 01", 12, false);
+        t.view.push(Intent::Reveal(tall.clone(), Edge::Top));
+        act(&mut t, Act::Draw);
+        super::steps_and_changes_on_tall(&mut t, &mut act, "tall 01", "… more", false);
         // A click on it while only its end shows (its reply selected): the view stays (in a pane too).
         let before = act(&mut t, Act::Key(1));
         let row = t.rows.iter().position(|r| r.as_ref() == Some(&tall)).expect("its end on screen") as u16;

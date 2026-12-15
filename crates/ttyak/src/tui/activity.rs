@@ -2053,8 +2053,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rewrap_keeps_the_view_and_the_selection() {
-        // Shorter or narrower (a resize): not a scroll; the view keeps the item on its top row, the selection stays.
+    fn a_rewrap_keeps_the_selection_on_screen() {
         let ws = ws();
         let media = super::super::media::Media::with(ratatui_image::picker::Picker::halfblocks());
         let it = |key: &str| item(key, Kind::Mention("at_user".into()), "C1", key, None, false, noon(0));
@@ -2068,16 +2067,11 @@ mod tests {
             a.move_by(1);
             draw(&mut a, 100, 30);
         }
-        // Scrolled so an item's line is on the top row.
-        while a.rows[0].is_none() || a.view.drawn() == 0 {
-            a.key(Intent::Lines(1));
-            draw(&mut a, 100, 30);
-        }
-        let (sel, top) = (a.selected, a.rows[0]);
+        let sel = a.selected;
         for (width, height) in [(100, 14), (50, 14)] {
             draw(&mut a, width, height);
             assert_eq!(a.selected, sel, "{width}×{height}: the same item");
-            assert_eq!(a.rows[0], top, "{width}×{height}: the same item on the top row");
+            assert!(a.shown.contains(&sel), "{width}×{height}: on screen");
         }
     }
 
@@ -2247,6 +2241,10 @@ mod tests {
                     let top = a.items.as_ref().unwrap()[0].message_key();
                     a.add_message(top.clone(), Some(Message { ts: top.1.clone(), user: Some("U2".into()), text: "one\ntwo\nthree".into(), ..Default::default() }));
                 }
+                // (No smooth scrolling in these tests: time passing is a redraw.)
+                Act::Wait(_) => {}
+                Act::Line(n) => a.key(Intent::Lines(n)),
+                Act::Half(n) => a.key(Intent::Half(n)),
             }
             let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, height)).unwrap();
             terminal.draw(|f| a.draw(f, f.area(), &Here::alone(&ws), true, &media)).unwrap();
@@ -2259,8 +2257,11 @@ mod tests {
         act(&mut a, Act::Draw);
         act(&mut a, Act::Key(2));
         super::super::threads::wheel_through_tall(&mut a, &mut act);
-        // ↑/↓ onto it; its end on screen (3 lines on, the next one whole): a re-wrap, a message coming in above.
+        // Selected, shown from its start: through it by the keys both ways; its end on screen: a re-wrap, a message
+        // coming in above.
         a.selected = 2;
-        super::super::threads::steps_and_changes_on_tall(&mut a, &mut act, "tall 01", 3, false);
+        a.view.push(Intent::Reveal(a.items.as_ref().unwrap()[2].key.clone(), Edge::Top));
+        act(&mut a, Act::Draw);
+        super::super::threads::steps_and_changes_on_tall(&mut a, &mut act, "tall 01", "tall 03", false);
     }
 }

@@ -207,9 +207,10 @@ pub struct Viewport<K> {
     lens: Vec<(K, usize)>,
     /// The last resolve reached an end of the build with more beyond it.
     more: Option<Edge>,
-    /// The focus and its first line's row from the view's top (negative: above it) at the last resolve or frame, while
-    /// any of it showed; and the item [`keep_row`](Viewport::keep_row) asks to keep there.
-    row: Option<(K, isize)>,
+    /// The focus and the row of the view its first line was on, at the last resolve or frame, when any of it showed:
+    /// a re-wrap that would put it off the view keeps that row instead; and the item
+    /// [`keep_row`](Viewport::keep_row) asks to keep on its row through a content change.
+    focus_row: Option<(K, isize)>,
     keep: Option<K>,
 }
 
@@ -229,7 +230,7 @@ impl<K: Clone + PartialEq> Viewport<K> {
             anchor_near: (None, None),
             lens: Vec::new(),
             more: None,
-            row: None,
+            focus_row: None,
             keep: None,
         }
     }
@@ -312,7 +313,7 @@ impl<K: Clone + PartialEq> Viewport<K> {
         }
         // The focus on the row it had while the content changed around it, before any intent of this batch moves it.
         if let Some(k) = self.keep.take()
-            && let Some((_, row)) = self.row.as_ref().filter(|(was, _)| *was == k)
+            && let Some((_, row)) = self.focus_row.as_ref().filter(|(was, _)| *was == k)
             && let Some(s) = l.span(&k)
         {
             let top = (s.start as isize - row).max(0) as usize;
@@ -360,7 +361,17 @@ impl<K: Clone + PartialEq> Viewport<K> {
                 Intent::JumpNew => {
                     if let Some(line) = l.new_line() {
                         self.set_top(l, line);
-                        self.follow(l, line as isize - top as isize);
+                        // A focus the jump leaves off the view goes to the first item under the line (the first new
+                        // one: where you read on; else the first on the view), not to the item nearest the edge it
+                        // left by.
+                        let top = self.target_line(l);
+                        let shows = |f: &K| l.span(f).is_some_and(|s| visible(&s, top, l.height()) > 0);
+                        let off = self.focus.as_ref().is_some_and(|f| !shows(f));
+                        let on_view = self.on_view(l, top);
+                        let under = on_view.iter().find(|k| l.span(k).is_some_and(|s| s.start >= line));
+                        if off && let Some(first) = under.or(on_view.first()) {
+                            self.focus = Some(first.clone());
+                        }
                     }
                 }
                 Intent::Toggle(k) => {
@@ -372,7 +383,8 @@ impl<K: Clone + PartialEq> Viewport<K> {
                 }
                 Intent::Relayout { rewrap } => {
                     if rewrap {
-                        (shown, snapped) = (top as f64, true);
+                        self.keep_focus_on_view(l);
+                        (shown, snapped) = (self.target_line(l) as f64, true);
                     }
                 }
             }
@@ -404,10 +416,6 @@ impl<K: Clone + PartialEq> Viewport<K> {
     fn note(&mut self, l: &impl Layout<K>, top: usize) {
         self.last_top = top;
         self.pin = self.pin_at(l, top);
-        self.row = self.focus.as_ref().and_then(|f| {
-            let s = l.span(f).filter(|s| visible(s, top, l.height()) > 0)?;
-            Some((f.clone(), s.start as isize - top as isize))
-        });
         let near = |k: &K| (l.span(k).is_some()).then(|| (l.neighbour(k, -1), l.neighbour(k, 1)));
         if let Some(near) = self.focus.as_ref().and_then(near) {
             self.focus_near = near;
@@ -415,11 +423,32 @@ impl<K: Clone + PartialEq> Viewport<K> {
         if let Some(near) = self.anchor_item().and_then(near) {
             self.anchor_near = near;
         }
+        self.focus_row = self.focus.as_ref().and_then(|f| {
+            let s = l.span(f).filter(|s| visible(s, top, l.height()) > 0)?;
+            Some((f.clone(), s.start as isize - top as isize))
+        });
         self.lens.clear();
         for k in [self.focus.as_ref(), self.pin.0.as_ref()].into_iter().flatten() {
             if let Some(s) = l.span(k) {
                 self.lens.push((k.clone(), s.len()));
             }
+        }
+    }
+
+    /// A re-wrap (the view's width or height changed): the target stays anchored, but a focus that showed and would
+    /// now be off the view keeps the row its first line was on, or the lowest row where enough of it shows on a view
+    /// that got shorter (a thread opened beside a conversation scrolled up leaves the selected message on screen). A
+    /// view at the newest stays there.
+    fn keep_focus_on_view(&mut self, l: &impl Layout<K>) {
+        if self.target == Pos::Following {
+            return;
+        }
+        let Some((focus, row)) = self.focus_row.clone().filter(|(k, _)| self.focus.as_ref() == Some(k)) else { return };
+        let Some(s) = l.span(&focus) else { return };
+        if visible(&s, self.target_line(l), l.height()) == 0 {
+            // (No lower than lets it show enough on the view as it is now: a shorter one too.)
+            let row = row.min(l.height().saturating_sub(need(&s, l.height())) as isize);
+            self.set_top(l, (s.start as isize - row).max(0) as usize);
         }
     }
 
@@ -1049,6 +1078,22 @@ mod tests {
     }
 
     #[test]
+    fn jump_new_takes_a_focus_it_leaves_to_the_first_item_under_the_line() {
+        // The line in the gap above item 4 (24..29); the view 12 rows, at the end, the newest focused (the message
+        // pane landed on it): the jump leaves it below, and the focus goes to the first new item, where you read on.
+        let mut l = Fake::new(&[5; 10], 12);
+        l.new_line = Some(23);
+        let mut v = placed(&l, true, 47, Some(9));
+        assert_eq!(press(&mut v, &l, Intent::JumpNew), (23, Some(4)), "the first item under the line");
+        // A focus the jump keeps on the view stays.
+        let mut v = placed(&l, true, 21, Some(5));
+        assert_eq!(press(&mut v, &l, Intent::JumpNew), (23, Some(5)), "still on the view: kept");
+        // None stays none.
+        let mut v = placed(&l, true, 47, None);
+        assert_eq!(press(&mut v, &l, Intent::JumpNew), (23, None));
+    }
+
+    #[test]
     fn top_anchored_list() {
         // Thirty one-line rows: starts 0, 2, …, 58.
         let l = Fake::new(&[1; 30], 5);
@@ -1243,6 +1288,53 @@ mod tests {
         v.resolve(&l, start + ms(48), true);
         assert!(!v.gliding());
         assert_eq!(v.frame(&l, start + ms(48)), v.target_line(&l));
+    }
+
+    #[test]
+    fn rewrap_keeps_a_focus_that_showed_on_the_view() {
+        // Thirty two-line items (item k at 3k), a view of 10 scrolled up to line 30; then every item four lines tall
+        // (narrower: item k at 5k), as a thread opening beside does.
+        let taller = |l: &mut Fake| l.items.iter_mut().for_each(|(_, h)| *h = 4);
+        let start = Instant::now();
+        // The focus on the view's top row: the bottom edge alone would put it off the view; it keeps its row.
+        let mut l = Fake::new(&[2; 30], 10);
+        let mut v = placed(&l, true, 30, Some(10));
+        v.frame(&l, start);
+        taller(&mut l);
+        assert_eq!(press(&mut v, &l, Intent::Relayout { rewrap: true }), (50, Some(10)), "its top row kept");
+        // One the bottom edge keeps on the view: the bottom edge, as for any re-wrap.
+        let mut l = Fake::new(&[2; 30], 10);
+        let mut v = placed(&l, true, 30, Some(12));
+        v.frame(&l, start);
+        taller(&mut l);
+        assert_eq!(press(&mut v, &l, Intent::Relayout { rewrap: true }), (56, Some(12)), "still on: the edge kept");
+        // A focus that was off the view stays off; a view at the newest stays there.
+        let mut l = Fake::new(&[2; 30], 10);
+        let mut v = placed(&l, true, 30, Some(2));
+        v.frame(&l, start);
+        taller(&mut l);
+        assert_eq!(press(&mut v, &l, Intent::Relayout { rewrap: true }), (56, Some(2)), "off before: not brought");
+        let mut l = Fake::new(&[2; 30], 10);
+        let mut v = placed(&l, true, 79, Some(27));
+        v.frame(&l, start);
+        taller(&mut l);
+        v.push(Intent::Relayout { rewrap: true });
+        v.resolve(&l, start, true);
+        assert_eq!((&v.target, v.focus), (&Pos::Following, Some(27)), "following: still following");
+        // Shorter as well (a resize): its row is past the new view's height, so it comes as low as it can and still
+        // shows enough (item k at 7k once six lines tall; a view of 3: item 12 at its top).
+        let mut l = Fake::new(&[2; 30], 13);
+        let mut v = placed(&l, true, 30, Some(12));
+        v.frame(&l, start);
+        l.items.iter_mut().for_each(|(_, h)| *h = 6);
+        l.height = 3;
+        assert_eq!(press(&mut v, &l, Intent::Relayout { rewrap: true }), (84, Some(12)), "on the shorter view");
+        // A content change (not a re-wrap) keeps the edge.
+        let mut l = Fake::new(&[2; 30], 10);
+        let mut v = placed(&l, true, 30, Some(10));
+        v.frame(&l, start);
+        taller(&mut l);
+        assert_eq!(press(&mut v, &l, Intent::Relayout { rewrap: false }), (56, Some(10)));
     }
 
     #[test]
