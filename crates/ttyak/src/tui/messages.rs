@@ -321,7 +321,7 @@ const LOADING_OLDER: &str = "Loading older messages…";
 const BEGINNING: &str = "— beginning of conversation —";
 
 /// The pane's words shown through `tr`.
-pub const WORDS: &[&str] = &[LOADING_OLDER, BEGINNING, MORE_NEW_ABOVE, COLLAPSED_ONE, COLLAPSED, COLLAPSED_ONE_UNBOUND, COLLAPSED_UNBOUND, SNIPPET_LOADING, SNIPPET_FAILED];
+pub const WORDS: &[&str] = &[LOADING_OLDER, BEGINNING, MORE_NEW_ABOVE, COLLAPSED_ONE, COLLAPSED, COLLAPSED_ONE_UNBOUND, COLLAPSED_UNBOUND, SNIPPET_LOADING, SNIPPET_FAILED, COLLAPSE_HINT, COLLAPSE_HINT_VIEW];
 
 /// Under the first lines of a long message: how many are left, and the key that shows them (`{key}`, `{n}`).
 const COLLAPSED_ONE: &str = "+1 more line · {key} to expand";
@@ -343,7 +343,50 @@ pub fn set_expand_key(key: String) {
     looks_changed();
 }
 
-/// The note under a cut message: `hidden` lines left, dim, clipped to `width`.
+/// How the notes that say more is left ("+N more lines") look: italic in the accent colour, which stays readable on
+/// the selection in every built-in theme.
+fn note_style() -> Style {
+    Style::default().fg(super::theme::p().accent).add_modifier(Modifier::ITALIC)
+}
+
+/// The expand key (tests: this thread's own, when set).
+fn expand_key() -> String {
+    #[cfg(test)]
+    if let Some(key) = EXPAND_KEY_HERE.with(|k| k.borrow().clone()) {
+        return key;
+    }
+    EXPAND_KEY.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[cfg(test)]
+thread_local! {
+    static EXPAND_KEY_HERE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Tests: the expand key as this thread's tests see it.
+#[cfg(test)]
+pub fn expand_key_for_test(key: &str) {
+    EXPAND_KEY_HERE.with(|k| *k.borrow_mut() = Some(key.to_string()));
+}
+
+/// The last row of an expanded message: how to cut it again (and, for a snippet, the viewer's key); none when no key is
+/// bound to expanding.
+fn collapse_hint(key: &str, open_key: Option<&str>, width: usize) -> Option<Line<'static>> {
+    if key.is_empty() {
+        return None;
+    }
+    let row = match open_key.filter(|k| !k.is_empty()) {
+        Some(open) => super::i18n::tr(COLLAPSE_HINT_VIEW).replace("{key}", key).replace("{open}", open),
+        None => super::i18n::tr(COLLAPSE_HINT).replace("{key}", key),
+    };
+    Some(Line::from(super::highlight::clip_spans(vec![Span::styled(row, note_style())], width)))
+}
+
+/// The last row of an expanded message (and of an expanded snippet, with the viewer's key).
+const COLLAPSE_HINT: &str = "{key} to collapse";
+const COLLAPSE_HINT_VIEW: &str = "{key} to collapse · {open} to view";
+
+/// The note under a cut message: `hidden` lines left, italic in the accent colour, clipped to `width`.
 fn collapse_note(hidden: usize, key: &str, width: usize) -> Line<'static> {
     let word = match (hidden == 1, key.is_empty()) {
         (true, false) => COLLAPSED_ONE,
@@ -352,7 +395,7 @@ fn collapse_note(hidden: usize, key: &str, width: usize) -> Line<'static> {
         (false, true) => COLLAPSED_UNBOUND,
     };
     let note = super::i18n::tr(word).replace("{n}", &hidden.to_string()).replace("{key}", key);
-    Line::from(super::highlight::clip_spans(vec![Span::styled(note, Style::default().fg(super::theme::p().dim))], width))
+    Line::from(super::highlight::clip_spans(vec![Span::styled(note, note_style())], width))
 }
 
 impl MessagePane {
@@ -490,6 +533,16 @@ impl MessagePane {
                 self.waiting = None;
                 self.view.set_focus(None);
             }
+        }
+    }
+
+    /// The pane takes the focus with no selection yet: the newest message is selected when the view follows it and no
+    /// move waits to be resolved (a jump to the "— new —" line, a message to reveal gives the focus itself, once it
+    /// lands); else nothing, and the first key picks on the view. Never moves the view.
+    pub fn select_newest_if_following(&mut self, newest: Option<String>) {
+        let waits = !self.pending.is_empty() || self.waiting.is_some();
+        if let Some(ts) = newest.filter(|_| self.selected().is_none() && !waits && self.view.target() == &Pos::Following) {
+            self.pick(ts);
         }
     }
 
@@ -991,22 +1044,24 @@ pub fn match_under_cut(here: &Here, m: &Message, pane_width: u16, query: &str) -
 /// The most lines of an expanded snippet shown in place (the viewer shows the rest).
 const SNIPPET_EXPANDED: usize = 500;
 
-/// "+N more lines · ␣o to view" under a snippet's lines, dim, clipped.
+/// "+N more lines · ␣o to view" under a snippet's lines, italic in the accent colour, clipped.
 fn more_lines_note(more: u64, open_key: &str, width: usize) -> Line<'static> {
     let view = if open_key.is_empty() { String::new() } else { format!(" · {open_key} to view") };
-    let note = Span::styled(format!("+{more} more line{}{view}", if more == 1 { "" } else { "s" }), Style::default().fg(super::theme::p().dim));
+    let note = Span::styled(format!("+{more} more line{}{view}", if more == 1 { "" } else { "s" }), note_style());
     Line::from(super::highlight::clip_spans(vec![note], width.saturating_sub(2)))
 }
 
 /// An expanded snippet: its text up to [`SNIPPET_EXPANDED`] lines in a code box (clipped, not wrapped), as the
 /// preview, then what is left of it for the viewer; a row for the time the text comes, or for why it did not.
-fn snippet_expanded(file: &File, text: Option<&Result<String, String>>, width: usize, open_key: &str) -> Vec<Line<'static>> {
+fn snippet_expanded(file: &File, text: Option<&Result<String, String>>, width: usize, open_key: &str, hint: bool) -> Vec<Line<'static>> {
     let dim = Style::default().fg(super::theme::p().dim);
     // The row for the wait (or the failure) fills the rows the preview had: the message does not shrink under a view that
     // follows the newest, so what you read stays on its rows until the text comes.
+    let hint_row = || collapse_hint(&expand_key(), Some(open_key), width.saturating_sub(2)).filter(|_| hint);
     let held = |row: Line<'static>| {
         let mut rows = vec![row];
         rows.resize(snippet_preview(file, width, open_key).len().max(1), Line::raw(""));
+        rows.extend(hint_row());
         text::shaded(rows, width)
     };
     let text = match text {
@@ -1028,6 +1083,7 @@ fn snippet_expanded(file: &File, text: Option<&Result<String, String>>, width: u
     if total > SNIPPET_EXPANDED {
         out.push(more_lines_note((total - SNIPPET_EXPANDED) as u64, open_key, width));
     }
+    out.extend(hint_row());
     text::shaded(out, width)
 }
 
@@ -1503,8 +1559,13 @@ pub fn message_body(here: &Here, m: &Message, width: usize, summary: bool, thumb
     if kept > 0 && out.len() - text_from > kept + 1 && !here.fold.expanded.is_some_and(|open| open.contains(&m.ts)) {
         let hidden = out.len() - text_from - kept;
         out.truncate(text_from + kept);
-        out.push(collapse_note(hidden, &EXPAND_KEY.read().unwrap_or_else(|e| e.into_inner()), width));
+        out.push(collapse_note(hidden, &expand_key(), width));
+    } else if kept > 0 && out.len() - text_from > kept + 1 && !m.files.iter().any(File::is_snippet) {
+        // Expanded (and long enough to be cut): the way back is said on its last row (a snippet's, when it has one).
+        out.extend(collapse_hint(&expand_key(), None, width));
     }
+    // One row says how to collapse the message: on its last snippet when it has any.
+    let last_snippet = m.files.iter().rev().find(|f| f.is_snippet()).map(|f| f.id.as_str());
     for file in &m.files {
         let icon = if file.is_image() {
             "🖼\u{fe0f} "
@@ -1524,7 +1585,7 @@ pub fn message_body(here: &Here, m: &Message, width: usize, summary: bool, thumb
         if file.is_snippet() {
             let open_key = OPEN_KEY.read().unwrap_or_else(|e| e.into_inner());
             if here.fold.expanded.is_some_and(|open| open.contains(&m.ts)) {
-                out.extend(snippet_expanded(file, here.fold.snippets.and_then(|texts| texts.get(&file.id)), width, &open_key));
+                out.extend(snippet_expanded(file, here.fold.snippets.and_then(|texts| texts.get(&file.id)), width, &open_key, last_snippet == Some(file.id.as_str())));
             } else {
                 out.extend(snippet_preview(file, width, &open_key));
             }
@@ -3905,5 +3966,139 @@ mod tests {
         let rows = d.draw();
         assert_eq!(row_of(&rows, "line 01"), Some(top), "the top stays on its row");
         assert!(row_of(&rows, "line 13").is_some() && row_of(&rows, "more lines").is_none(), "expanded: the hidden lines show, the note is gone");
+    }
+
+    /// Draw a pane over a message with 30 lines of text and a snippet of 40 (the first message selected, or the second):
+    /// the cells of the row that holds `note`, from its first character: (foreground, background, italic).
+    fn note_cells(note: &str, selected: bool) -> Vec<(ratatui::style::Color, ratatui::style::Color, bool)> {
+        let mut ws = Workspace::default();
+        ws.users.insert("U1".into(), slack_core::types::User { id: "U1".into(), name: "ann".into(), ..Default::default() });
+        let mut t = Timeline { loaded: true, ..Default::default() };
+        t.upsert(msg("1700000000.000000", "U1", &numbered_lines("line", 30)));
+        let file = File { id: "FNOTE".into(), name: "a.txt".into(), mode: "snippet".into(), filetype: "text".into(), preview: Some("one\ntwo".into()), lines: Some(40), ..Default::default() };
+        t.upsert(Message { files: vec![file], ..msg("1700000600.000000", "U1", "see") });
+        let media = Media::with(ratatui_image::picker::Picker::halfblocks());
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(50, 40)).unwrap();
+        let mut pane = picked(if selected { "1700000000.000000" } else { "1700000600.000000" });
+        terminal.draw(|f| pane.draw(f, f.area(), &Here::alone(&ws), "t", Some(&t), true, &media)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        for y in 0..buf.area.height {
+            let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+            if let Some(at) = row.find(note) {
+                let x0 = row[..at].chars().count() as u16;
+                return (x0..x0 + note.chars().count() as u16).map(|x| (buf[(x, y)].fg, buf[(x, y)].bg, buf[(x, y)].modifier.contains(Modifier::ITALIC))).collect();
+            }
+        }
+        panic!("{note:?} not drawn");
+    }
+
+    #[test]
+    fn the_notes_are_italic_in_the_accent_colour_on_every_theme_selected_or_not() {
+        for pal in crate::tui::theme::ALL {
+            crate::tui::theme::with_palette(pal, || {
+                for selected in [true, false] {
+                    for (note, what) in [("+18 more lines", "the collapse note"), ("+38 more lines", "the snippet's note")] {
+                        let cells = note_cells(note, selected);
+                        assert!(!cells.is_empty());
+                        for (fg, bg, italic) in cells {
+                            assert_eq!(fg, pal.accent, "{} {what} (selected {selected}): the accent", pal.name);
+                            assert_ne!(fg, bg, "{} {what} (selected {selected}): readable on its row", pal.name);
+                            assert!(italic, "{} {what} (selected {selected}): italic", pal.name);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    fn hinted(limit: usize, open: Option<&std::collections::HashSet<String>>, m: &Message) -> Vec<String> {
+        let ws = Workspace::default();
+        body(&folding(&ws, limit, open), m)
+    }
+
+    #[test]
+    fn an_expanded_long_message_says_how_to_collapse_it() {
+        expand_key_for_test("z");
+        let open: std::collections::HashSet<String> = ["1.0".to_string()].into();
+        let mut m = long(30);
+        m.files = vec![File { id: "F1".into(), name: "a.zip".into(), mimetype: "application/zip".into(), ..Default::default() }];
+        let rows = hinted(12, Some(&open), &m);
+        assert_eq!(rows[29], "line 30");
+        assert_eq!(rows[30], "z to collapse", "one more line at the end of the text, above the file");
+        assert!(rows[31].contains("a.zip"));
+        // Collapsed: the note, no hint. Short (expanded or not): none.
+        let rows = hinted(12, None, &m);
+        assert!(rows.iter().all(|r| !r.contains("to collapse")), "{rows:?}");
+        assert!(hinted(12, Some(&open), &long(8)).iter().all(|r| !r.contains("to collapse")), "never cut: nothing to collapse");
+        assert!(hinted(12, Some(&open), &long(13)).iter().all(|r| !r.contains("to collapse")), "one more line is not cut");
+        assert!(hinted(0, Some(&open), &long(30)).iter().all(|r| !r.contains("to collapse")), "nothing is cut when the setting is never");
+        // A rebound key shows its own name; none bound, no promise.
+        expand_key_for_test("ctrl+e");
+        assert_eq!(hinted(12, Some(&open), &long(30))[30], "ctrl+e to collapse");
+        expand_key_for_test("");
+        assert!(hinted(12, Some(&open), &long(30)).iter().all(|r| !r.contains("to collapse")));
+    }
+
+    #[test]
+    fn an_expanded_snippet_says_how_to_collapse_it() {
+        expand_key_for_test("z");
+        let ws = Workspace::default();
+        let file = File { id: "FHINT".into(), name: "r.txt".into(), mode: "snippet".into(), filetype: "text".into(), preview: Some("one".into()), lines: Some(40), ..Default::default() };
+        let m = Message { files: vec![file], ..msg("1.0", "U1", "see") };
+        let open: std::collections::HashSet<String> = ["1.0".to_string()].into();
+        let texts = crate::tui::applink::SnippetTexts::from([("FHINT".to_string(), Ok(numbered_lines("text", 20)))]);
+        let fold = crate::tui::applink::Fold { limit: 12, expanded: Some(&open), snippets: Some(&texts) };
+        let rows = body(&Here { fold, ..Here::alone(&ws) }, &m);
+        assert_eq!(rows.last().map(|r| r.trim()), Some("z to collapse"), "{rows:?}");
+        // With the viewer key bound too, it follows.
+        assert_eq!(plain(&[collapse_hint("z", Some("␣o"), 60).unwrap()]), ["z to collapse · ␣o to view"]);
+        // Collapsed: the preview and its note only.
+        let none = std::collections::HashSet::new();
+        let rows = body(&Here { fold: crate::tui::applink::Fold { expanded: Some(&none), ..fold }, ..Here::alone(&ws) }, &m);
+        assert!(rows.iter().all(|r| !r.contains("to collapse")));
+    }
+
+    #[test]
+    fn z_both_ways_keeps_the_top_with_the_hint() {
+        expand_key_for_test("z");
+        let (mut d, long) = long_third(30, 40);
+        d.select(&long);
+        d.push(Intent::Lines(-6));
+        let rows = d.wait(500);
+        let top = row_of(&rows, "line 01").expect("drawn");
+        d.pane.toggle(long.clone());
+        let rows = d.draw();
+        assert_eq!(row_of(&rows, "line 01"), Some(top));
+        assert!(row_of(&rows, "z to collapse").is_some(), "the hint is drawn: {rows:?}");
+        d.pane.toggle(long.clone());
+        let rows = d.draw();
+        assert_eq!(row_of(&rows, "line 01"), Some(top));
+        assert!(row_of(&rows, "to collapse").is_none());
+    }
+
+    #[test]
+    fn one_collapse_row_per_message_and_on_the_wait_and_error_rows() {
+        expand_key_for_test("z");
+        let ws = Workspace::default();
+        let file = File { id: "FONE".into(), name: "r.txt".into(), mode: "snippet".into(), filetype: "text".into(), preview: Some("one\ntwo".into()), lines: Some(40), ..Default::default() };
+        let m = Message { files: vec![file], ..msg("1.0", "U1", &numbered_lines("line", 30)) };
+        let open: std::collections::HashSet<String> = ["1.0".to_string()].into();
+        let mut texts = crate::tui::applink::SnippetTexts::new();
+        let count = |texts: &crate::tui::applink::SnippetTexts| {
+            let fold = crate::tui::applink::Fold { limit: 12, expanded: Some(&open), snippets: Some(texts) };
+            let rows = body(&Here { fold, ..Here::alone(&ws) }, &m);
+            (rows.iter().filter(|r| r.contains("to collapse")).count(), rows)
+        };
+        // Long text and a snippet: one row, at the very end of the message.
+        texts.insert("FONE".into(), Ok(numbered_lines("text", 20)));
+        let (n, rows) = count(&texts);
+        assert_eq!((n, rows.last().map(|r| r.trim().to_string())), (1, Some("z to collapse".into())), "{rows:?}");
+        // While the text comes, and when it could not: the message is expanded, so the row is there.
+        texts.clear();
+        let (n, rows) = count(&texts);
+        assert_eq!((n, rows.last().map(|r| r.trim().to_string())), (1, Some("z to collapse".into())), "loading: {rows:?}");
+        texts.insert("FONE".into(), Err("no".into()));
+        let (n, rows) = count(&texts);
+        assert_eq!((n, rows.last().map(|r| r.trim().to_string())), (1, Some("z to collapse".into())), "error: {rows:?}");
     }
 }
