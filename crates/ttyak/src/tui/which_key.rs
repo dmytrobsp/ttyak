@@ -30,7 +30,7 @@ pub fn title(keys: &Keymap, contexts: &[Context], pending: &Pending) -> String {
         .into_owned(),
         (None, _) => String::new(),
     };
-    format!("{}  {name}", keys.show(&pending.shown())).trim_end().to_string()
+    format!("{}  {name}", keys.show(&pending.shown(keys))).trim_end().to_string()
 }
 
 /// Whether Backspace goes back a key here: not when the pending sequence binds it itself

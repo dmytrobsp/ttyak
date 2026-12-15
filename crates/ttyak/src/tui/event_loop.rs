@@ -7914,7 +7914,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
         note,
         update: app.update_available.as_ref().filter(|_| app.update_pill).map(|l| l.version.to_string()),
     };
-    let showcmd = app.keys.show(&app.pending.shown());
+    let showcmd = app.keys.show(&app.pending.shown(&app.keys));
     let line = super::status::line(pill, &info, &showcmd, &hints, status.width);
     // The update pill ends the line when it is shown.
     app.update_pill_area = match line.spans.last().filter(|s| info.update.is_some() && s.content.contains('⬆')) {
@@ -13849,7 +13849,7 @@ mod tests {
         type_key(&mut app, ' ');
         type_key(&mut app, 'с');
         assert_eq!(app.pending.keys(), [super::super::keymap::LEADER, super::Key::parse("c").unwrap()], "the US key is held");
-        assert_eq!(app.keys.show(&app.pending.shown()), app.keys.show(&[super::Key::parse("space").unwrap(), super::Key::parse("c").unwrap()]), "showcmd: as looked up");
+        assert_eq!(app.keys.show(&app.pending.shown(&app.keys)), app.keys.show(&[super::Key::parse("space").unwrap(), super::Key::parse("c").unwrap()]), "showcmd: as looked up");
         let title = super::super::which_key::title(&app.keys, &app.active_contexts(), &app.pending);
         assert!(title.starts_with(&app.keys.show(&[super::Key::parse("space").unwrap(), super::Key::parse("c").unwrap()])), "{title}");
         type_key(&mut app, 'ж');
