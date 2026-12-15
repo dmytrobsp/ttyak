@@ -3872,4 +3872,16 @@ mod tests {
         assert!(row_of(&rows, "line 01").is_some(), "the message's top is in view: {rows:?}");
         assert!(d.pane.rows.contains(&Some(long.clone())), "and the selection is on screen");
     }
+
+    #[test]
+    fn cut_inside_quote() {
+        let ws = Workspace::default();
+        let quote: String = (1..=20).map(|n| format!("> quoted {n}")).collect::<Vec<_>>().join("\n");
+        let m = msg("1.0", "U1", &quote);
+        let rows = body(&folding(&ws, 12, None), &m);
+        assert_eq!(rows.len(), 13, "{rows:?}");
+        assert!(rows[..12].iter().all(|r| r.contains("quoted")), "twelve quoted rows, each with its bar: {rows:?}");
+        assert_eq!(rows[11].trim_start_matches(|c: char| !c.is_alphanumeric()).trim(), "quoted 12");
+        assert_eq!(rows[12], "+8 more lines", "the note stands outside the quote");
+    }
 }
