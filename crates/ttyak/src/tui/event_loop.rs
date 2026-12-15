@@ -15190,4 +15190,69 @@ mod tests {
         press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
         assert_eq!(app.picker.as_ref().unwrap().0.selected, half as usize, "the picker: half the list's height");
     }
+
+    #[tokio::test]
+    async fn z_on_a_following_snippet_keeps_its_top() {
+        use slack_core::types::{File, Message};
+        let (mut app, _net) = with_channels(&["C1"]);
+        let mut messages: Vec<Message> = (1..=80).map(|k| Message { ts: top_ts(k), user: Some("U2".into()), text: format!("message number {k:03}"), ..Default::default() }).collect();
+        messages[79].files = vec![File { id: "FN".into(), name: "newest.rs".into(), title: "newest.rs".into(), mode: "snippet".into(), filetype: "text".into(), preview: Some("p1\np2\np3\np4\np5".into()), lines: Some(80), url_private_download: Some("http://127.0.0.1:9/f".into()), ..Default::default() }];
+        app.ws.timelines.insert("C1".into(), super::super::state::Timeline { messages, loaded: true, ..Default::default() });
+        app.focus = super::Focus::Messages;
+        app.messages.pick(top_ts(80));
+        let top = |app: &mut super::App| drawn(app).iter().position(|r| r.contains("newest.rs"));
+        let before = top(&mut app);
+        assert!(before.is_some());
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert!(shown(&mut app, "loading…"));
+        assert_eq!(top(&mut app), before, "the loading row: the message's top stays on its row");
+        let text: String = (1..=80).map(|n| format!("text {n}")).collect::<Vec<_>>().join("\n");
+        super::handle_net(&mut app, super::Net::SnippetText { id: "FN".into(), result: Ok(text) });
+        assert_eq!(top(&mut app), before, "and when the text arrives");
+        assert!(shown(&mut app, "text 3"));
+    }
+
+    /// A snippet (`FN`, a 5-line preview of 80) as the newest message of `messages`.
+    fn newest_snippet(mut messages: Vec<slack_core::types::Message>) -> Vec<slack_core::types::Message> {
+        let last = messages.len() - 1;
+        messages[last].files = vec![slack_core::types::File { id: "FN".into(), name: "newest.rs".into(), title: "newest.rs".into(), mode: "snippet".into(), filetype: "text".into(), preview: Some("p1\np2\np3\np4\np5".into()), lines: Some(80), url_private_download: Some("http://127.0.0.1:9/f".into()), ..Default::default() }];
+        messages
+    }
+
+    #[tokio::test]
+    async fn the_error_row_of_a_following_snippet_keeps_its_top() {
+        let (mut app, mut net) = with_channels(&["C1"]);
+        let messages = newest_snippet((1..=80).map(|k| slack_core::types::Message { ts: top_ts(k), user: Some("U2".into()), text: format!("message number {k:03}"), ..Default::default() }).collect());
+        app.ws.timelines.insert("C1".into(), super::super::state::Timeline { messages, loaded: true, ..Default::default() });
+        app.focus = super::Focus::Messages;
+        app.messages.pick(top_ts(80));
+        let top = |app: &mut super::App| drawn(app).iter().position(|r| r.contains("newest.rs"));
+        let before = top(&mut app);
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        let refused = snippet_text(&mut net).await;
+        super::handle_net(&mut app, refused);
+        assert!(shown(&mut app, "could not load newest.rs"));
+        assert_eq!(top(&mut app), before, "the error row: the top stays on its row");
+    }
+
+    #[tokio::test]
+    async fn z_on_a_following_snippet_in_the_thread_keeps_its_top() {
+        use slack_core::types::Message;
+        let (mut app, _net) = with_channels(&["C1"]);
+        long_c1(&mut app, 5, 0);
+        let parent = app.ws.timelines["C1"].messages[0].clone();
+        let mut thread = vec![parent];
+        thread.extend((1..=60).map(|r| Message { ts: reply_ts(r), user: Some("U2".into()), text: format!("reply number {r:03}"), thread_ts: Some(top_ts(1)), ..Default::default() }));
+        let thread = newest_snippet(thread);
+        app.ws.threads.insert(super::super::state::thread_key("C1", &top_ts(1)), super::super::state::Timeline { messages: thread, loaded: true, ..Default::default() });
+        app.open_thread(&top_ts(1));
+        app.focus = super::Focus::Thread;
+        app.thread_pane.pick(reply_ts(60));
+        let top = |app: &mut super::App| drawn(app).iter().position(|r| r.contains("newest.rs"));
+        let before = top(&mut app);
+        assert!(before.is_some(), "the thread's newest reply is drawn");
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert!(shown(&mut app, "loading…"));
+        assert_eq!(top(&mut app), before, "the thread pane: the loading row keeps the top");
+    }
 }
