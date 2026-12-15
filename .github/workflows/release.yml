@@ -34,8 +34,8 @@ jobs:
           # 22.04: an older glibc, so the binary runs on more distributions (arm64 too: GitHub's arm runner).
           - { name: x86_64-linux, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, exe: ttyak, apt: pkg-config cmake libasound2-dev }
           - { name: aarch64-linux, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, exe: ttyak, apt: pkg-config cmake libasound2-dev }
-          - { name: aarch64-macos, os: macos-14, target: aarch64-apple-darwin, exe: ttyak }
-          - { name: x86_64-macos, os: macos-14, target: x86_64-apple-darwin, exe: ttyak }
+          - { name: aarch64-macos, os: macos-15, target: aarch64-apple-darwin, exe: ttyak }
+          - { name: x86_64-macos, os: macos-15, target: x86_64-apple-darwin, exe: ttyak }
           # 22.04's MinGW (gcc 10) lacks what Opus and the static C runtime need; CI builds on 24.04 too. Only the
           # x86_64 MinGW toolchain (the `mingw-w64` metapackage adds i686's, ~290 MB in all), the list CI's
           # windows-cross installs, so this build finds the .debs CI caches on master.
