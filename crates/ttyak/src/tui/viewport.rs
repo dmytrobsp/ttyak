@@ -413,8 +413,9 @@ impl<K: Clone + PartialEq> Viewport<K> {
     }
 
     /// A re-wrap (the view's width or height changed): the target stays anchored, but a focus that showed and would
-    /// now be off the view keeps the row its first line was on (a thread opened beside a conversation scrolled up
-    /// leaves the selected message on screen). A view at the newest stays there.
+    /// now be off the view keeps the row its first line was on, or the lowest row where enough of it shows on a view
+    /// that got shorter (a thread opened beside a conversation scrolled up leaves the selected message on screen). A
+    /// view at the newest stays there.
     fn keep_focus_on_view(&mut self, l: &impl Layout<K>) {
         if self.target == Pos::Following {
             return;
@@ -422,6 +423,8 @@ impl<K: Clone + PartialEq> Viewport<K> {
         let Some((focus, row)) = self.focus_row.clone().filter(|(k, _)| self.focus.as_ref() == Some(k)) else { return };
         let Some(s) = l.span(&focus) else { return };
         if visible(&s, self.target_line(l), l.height()) == 0 {
+            // (No lower than lets it show enough on the view as it is now: a shorter one too.)
+            let row = row.min(l.height().saturating_sub(need(&s, l.height())) as isize);
             self.set_top(l, (s.start as isize - row).max(0) as usize);
         }
     }
@@ -1291,6 +1294,14 @@ mod tests {
         v.push(Intent::Relayout { rewrap: true });
         v.resolve(&l, start, true);
         assert_eq!((&v.target, v.focus), (&Pos::Following, Some(27)), "following: still following");
+        // Shorter as well (a resize): its row is past the new view's height, so it comes as low as it can and still
+        // shows enough (item k at 7k once six lines tall; a view of 3: item 12 at its top).
+        let mut l = Fake::new(&[2; 30], 13);
+        let mut v = placed(&l, true, 30, Some(12));
+        v.frame(&l, start);
+        l.items.iter_mut().for_each(|(_, h)| *h = 6);
+        l.height = 3;
+        assert_eq!(press(&mut v, &l, Intent::Relayout { rewrap: true }), (84, Some(12)), "on the shorter view");
         // A content change (not a re-wrap) keeps the edge.
         let mut l = Fake::new(&[2; 30], 10);
         let mut v = placed(&l, true, 30, Some(10));

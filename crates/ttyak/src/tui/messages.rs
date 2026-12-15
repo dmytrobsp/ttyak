@@ -2919,30 +2919,33 @@ mod tests {
     fn a_rewrap_brings_the_selection_back_into_a_pane_scrolled_up() {
         // Scrolled up 30 lines, then narrower (a thread opened beside): whichever message on screen was selected, it
         // stays on screen (it keeps its row, when the bottom edge alone would push it off).
+        // Narrower, and narrower and shorter at once (a resize; a thread opened while the composer is tall).
         let (ws, t) = wrapping();
-        let draw = |pane: &mut MessagePane, w: u16| draw_at(pane, &ws, &t, w, 22, true);
+        let draw = |pane: &mut MessagePane, w: u16, h: u16| draw_at(pane, &ws, &t, w, h, true);
         let mut pane = MessagePane::default();
-        draw(&mut pane, 100);
+        draw(&mut pane, 100, 22);
         pane.push(Intent::Lines(-30));
-        draw(&mut pane, 100);
+        draw(&mut pane, 100, 22);
         let mut shown: Vec<String> = pane.rows.iter().flatten().cloned().collect();
         shown.dedup();
         assert_eq!(shown.len(), 20);
-        for ts in shown {
-            let mut pane = MessagePane::default();
-            draw(&mut pane, 100);
-            pane.push(Intent::Lines(-30));
-            draw(&mut pane, 100);
-            pane.pick(ts.clone());
-            draw(&mut pane, 100);
-            let bottom = pane.rows.last().cloned();
-            draw(&mut pane, 50);
-            assert_eq!(pane.selected(), Some(&ts), "{ts}: the same message selected");
-            assert!(pane.rows.contains(&Some(ts.clone())), "{ts}: and on screen");
-            assert!((pane.view.target() != &Pos::Following), "{ts}: not following");
-            // (One the bottom edge keeps on screen: the bottom row as it was.)
-            if pane.rows.iter().position(|r| r.as_ref() == Some(&ts)).is_some_and(|r| r > 12) {
-                assert_eq!(pane.rows.last().cloned(), bottom, "{ts}: the bottom row kept");
+        for (w, h) in [(50, 22), (40, 12)] {
+            for ts in &shown {
+                let mut pane = MessagePane::default();
+                draw(&mut pane, 100, 22);
+                pane.push(Intent::Lines(-30));
+                draw(&mut pane, 100, 22);
+                pane.pick(ts.clone());
+                draw(&mut pane, 100, 22);
+                let bottom = pane.rows.last().cloned();
+                draw(&mut pane, w, h);
+                assert_eq!(pane.selected(), Some(ts), "{w}×{h} {ts}: the same message selected");
+                assert!(pane.rows.contains(&Some(ts.clone())), "{w}×{h} {ts}: and on screen");
+                assert!((pane.view.target() != &Pos::Following), "{w}×{h} {ts}: not following");
+                // (One the bottom edge keeps on screen: the bottom row as it was.)
+                if h == 22 && pane.rows.iter().position(|r| r.as_ref() == Some(ts)).is_some_and(|r| r > 12) {
+                    assert_eq!(pane.rows.last().cloned(), bottom, "{w}×{h} {ts}: the bottom row kept");
+                }
             }
         }
     }
