@@ -30,7 +30,7 @@ is `Space c x`; typed text stays as typed ([Keyboard layouts](Rebinding-keys#key
 
 | Key | |
 |---|---|
-| ↑ ↓ / `k` `j`, Home End / `g` `G`, PgUp PgDn, Ctrl+U / Ctrl+D | move, first / last, a page, half a page — in the conversation, the sidebar, the Threads, Activity and Huddles views, the key list (F1) and a snippet (there: lines, start / end, a page, half a page) |
+| ↑ ↓ / `k` `j`, Home End / `g` `G`, PgUp PgDn, Ctrl+U / Ctrl+D | move, first / last, a page, half a page — in the sidebar, the Threads, Activity and Huddles views, the key list (F1) and a snippet (there: lines, start / end, a page, half a page); in the conversation and the thread as [below](#in-the-conversation-and-the-thread) |
 | Tab / Shift+Tab | move between sidebar, messages, composer, thread, reply box |
 | Alt+↑ / Alt+↓ | previous / next conversation |
 | Alt+Shift+↑ / Alt+Shift+↓ | previous / next unread conversation (muted ones are skipped) |
@@ -79,16 +79,32 @@ Threads, Activity (on its tab) or Huddles view you came from, at the message you
 
 - Click to select; the wheel scrolls (also the help and the preferences). In lists like Ctrl+K, search and the
   Activity and Huddles views the wheel moves the selection; it scrolls the Threads feed.
-- A selection that a scroll — the wheel, PgUp / PgDn — leaves off screen goes onto the nearest message still there:
-  the top one after scrolling down, the bottom one after scrolling up, so ↑ / ↓ go on from what you see. With nothing
-  selected, a scroll up selects in the pane with the focus.
+- A selection that a scroll — the wheel, Shift+↑ / Shift+↓, Ctrl+U / Ctrl+D, PgUp / PgDn — leaves off screen goes
+  onto the nearest message still there: the top one after scrolling down, the bottom one after scrolling up, so ↑ / ↓
+  go on from what you see. With nothing selected, a scroll selects nothing; ↑ then starts at the bottom message on
+  screen, ↓ at the top one.
 - New messages are not a scroll: a selection they push off the top of a conversation at its newest stays on the
   message you picked (the keys still act on it), the conversation still at its newest. A resize, or a thread opened
-  beside, keeps a conversation at its newest, and brings the selection back into view in one scrolled up and in the
-  views.
+  beside, keeps a conversation at its newest, and one scrolled up on the message at its bottom row; the views bring
+  their selection back into view.
 - Hover shading covers the whole message row, edge to edge. Right-click opens a context menu (messages, sidebar
   entries).
 - A click on a tile of the workspace rail switches workspace; a click on a sidebar section's header folds it.
+
+## In the conversation and the thread
+
+| Key | |
+|---|---|
+| ↑ ↓ / `k` `j` | the previous / next message. A message takes the selection once three of its lines show (or all of a shorter one), and the view moves just enough for that. A message taller than the view is read through: while it runs past the edge you go toward, a press moves a quarter of the view inside it and the selection stays, stopping two lines past its end (going up: its start) so you see where it ends; going up into one starts at its end |
+| Shift+↑ / Shift+↓ | one line up / down, at once |
+| Ctrl+U / Ctrl+D · PgUp / PgDn | half a view up / down; the selection stays while it is on screen, and goes onto the nearest message there when it leaves (PgUp / PgDn also from the composer) |
+| Home End / `g` `G` | the first message loaded / the newest (which then follows new ones) |
+
+Every move but the wheel's and Shift+↑ / Shift+↓ glides there in a sixth of a second (160 ms), fast at first and
+settling into place, whatever the distance; a press during a glide goes on from where the view is. A move of more than
+two views (Home from far down, a search hit, back) jumps to one view short of it and glides the rest. F6 → Messages &
+media → Smooth scrolling off lands every move at once (for a slow connection, over SSH): the moves are the same either
+way. Reaching the top of what is loaded — ↑ on the oldest message, the wheel, Ctrl+U, Home — loads older messages.
 
 ## On a message
 

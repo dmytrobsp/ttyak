@@ -49,6 +49,7 @@ react = { label = "quick", icon = "⚡" }
 react = ["<leader> r", "R"]   # several keys or sequences for one action
 pin = []                      # unbound
 copy = "y"                    # back on a key of its own
+line_up = "ctrl+y"            # one line up (Shift+↑ by default; line_down: Shift+↓)
 ```
 
 ttyak reads `keys.toml` when it starts and when it switches workspace; F6 → Keys writes it for you.

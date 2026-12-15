@@ -1259,6 +1259,9 @@ impl App {
             // Half a view; the selection stays while it is on screen.
             Some(Action::HalfPageUp) => pane.push(Intent::Half(-1)),
             Some(Action::HalfPageDown) => pane.push(Intent::Half(1)),
+            // One line, at once (as the wheel: no glide).
+            Some(Action::LineUp) => pane.push(Intent::Lines(-1)),
+            Some(Action::LineDown) => pane.push(Intent::Lines(1)),
             // Esc closes a thread; the messages pane has nothing to go back to.
             Some(Action::Back) if in_thread => self.close_thread(),
             Some(Action::Back) => self.stop_seek(),
@@ -12843,6 +12846,43 @@ mod tests {
         go(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
         drawn(&mut app);
         assert_eq!(app.thread_pane.selected(), shown.get(1), "j from there");
+    }
+
+    #[tokio::test]
+    async fn ctrl_d_keeps_focus_on_screen() {
+        use super::Focus;
+        let (mut app, _net) = with_channels(&["C2", "C1"]);
+        long_c1(&mut app, 200, 0);
+        app.jump_to("C1");
+        settle(&mut app, true);
+        app.focus = Focus::Messages;
+        drawn(&mut app);
+        // Up the conversation, then onto a message in the lower half of the view.
+        for _ in 0..3 {
+            go(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+            drawn(&mut app);
+        }
+        let shown = on_screen(&app.messages);
+        let at = shown.len() - 4;
+        app.messages.pick(shown[at].clone());
+        drawn(&mut app);
+        // Ctrl+D: the view half a page on; the selection, still on screen, where it was (not half the messages on).
+        go(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        drawn(&mut app);
+        assert_ne!(on_screen(&app.messages), shown, "the view moved");
+        assert_eq!(app.messages.selected(), Some(&shown[at]), "the selection stays");
+        assert!(on_screen(&app.messages).contains(&shown[at]));
+        // Shift+↓ / Shift+↑: one line, the selection as it was.
+        let before = on_screen(&app.messages);
+        go(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        drawn(&mut app);
+        go(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        drawn(&mut app);
+        let after = on_screen(&app.messages);
+        assert_eq!((after[..after.len() - 2].to_vec(), app.messages.selected()), (before[2..].to_vec(), Some(&shown[at])), "two lines on (a message a line)");
+        go(&mut app, KeyCode::Up, KeyModifiers::SHIFT);
+        drawn(&mut app);
+        assert_eq!(on_screen(&app.messages)[1..], after[..after.len() - 1], "one line back");
     }
 
     #[tokio::test]

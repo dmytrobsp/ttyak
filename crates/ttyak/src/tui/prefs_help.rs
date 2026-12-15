@@ -245,6 +245,9 @@ fn build(field: Field, _ws: &Workspace, keys: &Keymap, tr: &dyn Fn(&'static str)
         Field::CustomEmojiPictures => {
             b.text("Draws your workspace's own picture emoji as pictures in messages and reactions, where the terminal draws pictures; otherwise they show as :name:.");
         }
+        Field::SmoothScrolling => {
+            b.text("The message panes glide to where a key takes them (the arrows, Ctrl+D/U, PgUp/PgDn, Home/End, a search hit), in a sixth of a second, instead of jumping there. The wheel and Shift+↑/↓ always move at once. Off, every move lands at once: for a slow connection (over SSH).");
+        }
         Field::SaveDir => {
             b.text("The folder a file is offered to be saved to first (~ is your home). Empty: your downloads folder. TTYAK_DOWNLOAD_DIR, when set, wins over this.").blank();
             b.change("type a folder, Enter again keeps it");

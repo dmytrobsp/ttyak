@@ -39,6 +39,11 @@ than the newest page, ttyak loads older pages until the first of them is in (up 
 opening a thread, switching conversation or Esc meanwhile stops the loading, and the note shows. While you read
 further up, the bottom border counts the newer messages below ("↓ 3 newer").
 
+The view keeps to what you were reading: history loaded above, new messages below, a reaction or a picture added, a
+resize or a thread opened beside never move it (at the newest, it follows new ones). Moving by the keys glides there
+([Keys](Keys#in-the-conversation-and-the-thread); F6 → Messages & media → Smooth scrolling); a glide under way goes on
+to the same message and line whatever comes in meanwhile.
+
 The open conversation and thread (and the Threads feed, by its timer) are marked read only while the terminal window
 has focus. What comes while it does not stays unread until you are back. This needs a terminal that reports focus
 changes; in one that does not, what is on screen counts as read.
