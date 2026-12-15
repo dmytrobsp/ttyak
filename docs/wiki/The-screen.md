@@ -52,7 +52,9 @@ On the left, a pill says which mode you are in: NORMAL, INSERT, or the open dial
 REACT, IMAGE, VIDEO, …; THREADS, ACTIVITY or HUDDLES in those views). The modes are explained on [Keys](Keys).
 
 Then the unread and mention counts, your status, and a dot for your presence as in Slack: green `● active`, dim
-`○ away`. While the connection is down "connecting…" follows it (a dim `…` when the line is at its narrowest). A note,
+`○ away`. ttyak keeps you active while it runs, in every workspace of the profile, as Slack's own clients do (no
+setting, and it does not watch your keyboard); `/away` or an away set in another client stays away until `/active`.
+While the connection is down "connecting…" follows it (a dim `…` when the line is at its narrowest). A note,
 or a ringing huddle, takes their place for a while.
 
 On the right: the keys of a sequence under way (`␣h`, or `^␣h` for Ctrl+Space), and the hints of where you are,
@@ -63,8 +65,9 @@ ending in `? help` (`↑/↓ move · Enter thread · i type · ␣ actions · ? 
 
 With two or more workspaces in the profile, a rail on the far left has a tile for each: its logo where it has one and
 the terminal draws pictures, else its initials and number in a colour of its own. The shown one is marked by an accent
-bar, the others with unread messages by a thinner, dimmer one, and below such a tile `@3` says three unread DMs or
-mentions there. A workspace whose session has ended is dim, with `⊘`. A click on a tile switches to it, like
+bar, the others with unread messages by a thinner, dimmer one, and in the corner of such a tile (over its logo, if it
+has one) a badge of two cells says how many unread DMs or mentions are there (` 3`, or `9+` for more than nine). A
+workspace whose session has ended is dim, with `⊘` in that corner. A click on a tile switches to it, like
 Alt+1 … 9. How workspaces get into a profile is on
 [Profiles and sessions](Profiles-and-sessions#several-workspaces-in-one-profile).
 

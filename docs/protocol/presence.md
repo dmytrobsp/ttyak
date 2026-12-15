@@ -103,24 +103,51 @@ Labels: OBSERVED (seen in code or docs), INFERRED.
 ## Recommendation for ttyak
 
 1. **Send `{"type":"tickle","reason":"polling","id":n}`** on every live connection (one per signed-in workspace),
-   on a fixed timer, with no keyboard detection. Interval: **every 60 s** is a 10× margin under the 10-minute
-   timeout and much rarer than the desktop app's 20 s; anything up to ~5 min would do. Optionally skip a tick when a
+   on a fixed timer, with no keyboard detection. Interval: **every 60 s** is a 10× margin under the documented
+   10-minute timeout (observed longer: see "What Slack answers to a tickle") and much rarer than the desktop app's
+   20 s; anything up to ~5 min would do. Optionally skip a tick when a
    `typing`/`user_typing` frame went out in the last 19 s, as the client does (cosmetic).
 2. **Once right after Slack's `hello`** (each connect and reconnect), then on the timer — a reconnect after a long
    network drop may have let the user go away.
-3. **Not while manually away**: skip when the self user's manual presence is `away` (from `manual_presence_change`,
-   and at start from the self member's `manual_presence` field — the client reads it off the member object; INFERRED
-   that ttyak's boot/`users.info` answer carries it, else `users.getPresence` → `manual_presence`). ttyak today folds manual and automatic presence into one bool
-   (`ws.presence`); a separate `manual_away` flag is needed, so that an *auto*-away (`presence_change away` for
-   self) does not stop the tickles — that is exactly the state they must get out of. `/away` must stay away; `/active`
-   (`users.setPresence auto`) clears the flag and the next tick (send one at once) makes the dot green.
+3. **Not while manually away**: skip when the self user's manual presence is `away` (from `manual_presence_change`, and
+   at start from the self member's `manual_presence` field — the client reads it off the member object; INFERRED that
+   ttyak's boot/`users.info` answer carries it, else `users.getPresence` → `manual_away`). ttyak today folds manual and
+   automatic presence into one bool (`ws.presence`); a separate `manual_away` flag is needed, so that an *auto*-away
+   (`presence_change away` for self) does not stop the tickles — that is exactly the state they must get out of.
+   `/away` must stay away; `/active` (`users.setPresence auto`) clears the flag and the next tick (send one at once)
+   makes the dot green.
 4. **DND**: no effect. The client's gate ignores DND; presence and DND are separate.
 5. **No `users.setActive`, no periodic `users.setPresence auto`** (that would clear a manual away the user set
    elsewhere).
 6. Fire-and-forget: don't wait for a reply; ignore a `reply_to` frame for a tickle id if one comes.
 7. No setting: staying active while ttyak runs is how ttyak works (the maintainer, 2026-12-14).
 
-## Live check (to run with the test accounts, not done)
+## What Slack answers to a tickle (LIVE, 2026-12-15)
+
+- LIVE: on Slack's gateway, after `hello`, one `{"type":"tickle","reason":"polling","id":n}` was sent with
+  `ttyak ctl listen 25 --send …`. **Slack answered nothing**: no `reply_to` frame, no `ok`, no error, no event of
+  any kind in the 25 s that followed, and the connection stayed up (no `goodbye`, no close). So a tickle is
+  fire-and-forget as the web client's code says, and ttyak's code ignores replies (there are none to parse).
+- LIVE: `users.getPresence` for the own user carries these keys: `ok` (bool), `presence` (string, `active` or
+  `away`), `online` (bool), `auto_away` (bool), `manual_away` (bool), `connection_count` (number). `manual_away` is
+  what ttyak reads after each hello for the manual-away flag. (A ctl connection that has ended is not counted: the check
+  ran after `listen` quit, `connection_count` 0, `online` false.)
+
+- LIVE (2026-12-15): `users.getPresence` also has `last_activity` (epoch seconds). With ttyak tickling every 60 s it
+  advanced by about a minute at each tickle (and at a connection's start); pings do not move it. A manual `away`
+  (`manual_away` true) stopped the tickles and `last_activity` stayed put; `/active` (`users.setPresence auto`) made
+  the user active again within seconds (the `presence_change active` came 45 s after `/away`, because `/active` was
+  sent then, and at once after it). Idle for 26 minutes with pings only, a test user stayed active; on a real
+  account, 145 minutes after the last connect, the user was `auto_away` with `last_activity` at that connect: only a
+  connect or a tickle counts.
+  A tickle on the `rtm.connect` fallback was sent every 60 s and kept the connection; the effect on `last_activity`
+  there was not read.
+
+- LIVE (2026-12-15, watched by a call that does not tickle): `last_activity` stays at the connect time while only a
+  watcher connection is open; with ttyak tickling it advances by exactly 60 s at each tickle. After `/away` and a
+  restart of ttyak, its new connection sent no tickle and the user stayed `manual_away`.
+
+## Live check (the plan; run 2026-12-14/15, the results are above)
 
 - A on ttyak (fake home, test profile, settings with sounds off), B on `ttyak ctl` watching presence: B's
   connection subscribes to A (`presence_sub` with A's id) and logs every `presence_change` for A with a timestamp,

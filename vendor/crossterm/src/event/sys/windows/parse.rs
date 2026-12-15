@@ -1,8 +1,8 @@
 use crossterm_winapi::{ControlKeyState, EventFlags, KeyEventRecord, ScreenBuffer};
 use winapi::um::{
     wincon::{
-        CAPSLOCK_ON, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED,
-        SHIFT_PRESSED,
+        CAPSLOCK_ON, ENHANCED_KEY, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, // ttyak: ENHANCED_KEY
+        RIGHT_CTRL_PRESSED, SHIFT_PRESSED,
     },
     winuser::{
         GetForegroundWindow, GetKeyboardLayout, GetWindowThreadProcessId, ToUnicodeEx, VK_BACK,
@@ -15,6 +15,7 @@ use winapi::um::{
 use crate::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use crate::event::sys::pc101::windows_key_event; // ttyak:
 
 #[derive(Default)]
 pub struct MouseButtonsPressed {
@@ -144,7 +145,7 @@ fn get_char_for_key(key_event: &KeyEventRecord) -> Option<char> {
     let virtual_key_code = key_event.virtual_key_code as u32;
     let virtual_scan_code = key_event.virtual_scan_code as u32;
     let key_state = [0u8; 256];
-    let mut utf16_buf = [0u16, 16];
+    let mut utf16_buf = [0u16; 16]; // ttyak: was `[0u16, 16]`, a 2-element array (upstream #1092)
     let dont_change_kernel_keyboard_state = 0x4;
 
     // Best-effort attempt at determining the currently active keyboard layout.
@@ -239,6 +240,7 @@ fn parse_key_event_record(key_event: &KeyEventRecord) -> Option<WindowsKeyEvent>
         return None;
     }
 
+    let mut typed_char = false; // ttyak: the code is the record's own printable character (see below)
     let parse_result = match virtual_key_code {
         VK_SHIFT | VK_CONTROL | VK_MENU => None,
         VK_BACK => Some(KeyCode::Backspace),
@@ -276,6 +278,8 @@ fn parse_key_event_record(key_event: &KeyEventRecord) -> Option<WindowsKeyEvent>
                     // u16 values that are invalid when directly interpreted as unicode scalar
                     // values.
                     let ch = std::char::from_u32(unicode_scalar_value as u32).unwrap();
+                    // ttyak: with Ctrl and Alt this is AltGr text (upstream #820), see `windows_key_event`.
+                    typed_char = true; // ttyak:
                     Some(KeyCode::Char(ch))
                 }
             }
@@ -288,7 +292,13 @@ fn parse_key_event_record(key_event: &KeyEventRecord) -> Option<WindowsKeyEvent>
         } else {
             KeyEventKind::Release
         };
-        let key_event = KeyEvent::new_with_kind(key_code, modifiers, kind);
+        // ttyak: the base-layout key from the scan code, the physical position whatever the layout (as Windows
+        // Terminal computes the kitty protocol's base key); `code` stays the active layout's character. Extended keys
+        // (`ENHANCED_KEY`: the arrows, the keypad's Enter and `/` …) share scan codes with the alphanumeric block and
+        // get none; AltGr text has neither Ctrl nor Alt, and no base key.
+        let state = &key_event.control_key_state; // ttyak:
+        let (enhanced, shift) = (state.has_state(ENHANCED_KEY), state.has_state(SHIFT_PRESSED)); // ttyak:
+        let key_event = windows_key_event(key_code, modifiers, kind, key_event.virtual_scan_code, enhanced, shift, typed_char); // ttyak:
         return Some(WindowsKeyEvent::KeyEvent(key_event));
     }
 
@@ -375,4 +385,61 @@ fn parse_mouse_event_record(
         row: ypos,
         modifiers,
     }))
+}
+
+// ttyak: the Windows glue of the base-layout key and AltGr text, with synthetic console records. Builds only for
+// Windows (`cargo test --no-run --target x86_64-pc-windows-gnu` from the copy, TTYAK-PATCH.md) and runs there.
+#[cfg(test)]
+mod tests {
+    use crossterm_winapi::InputRecord;
+    use winapi::um::wincon::{
+        ENHANCED_KEY, INPUT_RECORD, KEY_EVENT, LEFT_CTRL_PRESSED, RIGHT_ALT_PRESSED, SHIFT_PRESSED,
+    };
+    use winapi::um::winuser::{VK_DIVIDE, VK_LEFT};
+
+    use super::{parse_key_event_record, WindowsKeyEvent};
+    use crate::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn record(vk: i32, scan: u16, ch: u16, state: u32) -> crossterm_winapi::KeyEventRecord {
+        let mut raw: INPUT_RECORD = unsafe { std::mem::zeroed() };
+        raw.EventType = KEY_EVENT;
+        let key = unsafe { raw.Event.KeyEvent_mut() };
+        key.bKeyDown = 1;
+        key.wRepeatCount = 1;
+        key.wVirtualKeyCode = vk as u16;
+        key.wVirtualScanCode = scan;
+        unsafe { *key.uChar.UnicodeChar_mut() = ch };
+        key.dwControlKeyState = state;
+        match InputRecord::from(raw) {
+            InputRecord::KeyEvent(k) => k,
+            _ => unreachable!(),
+        }
+    }
+
+    fn event(r: &crossterm_winapi::KeyEventRecord) -> KeyEvent {
+        match parse_key_event_record(r) {
+            Some(WindowsKeyEvent::KeyEvent(k)) => k,
+            _ => panic!("no key event"),
+        }
+    }
+
+    #[test]
+    fn altgr_text_and_the_base_key_from_console_records() {
+        // German AltGr+q: `@`, left Ctrl + right Alt, the scan code of q: text, no base key.
+        let k = event(&record(0x51, 0x10, '@' as u16, LEFT_CTRL_PRESSED | RIGHT_ALT_PRESSED));
+        assert_eq!(k, KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE));
+        assert_eq!(k.base_layout_code, None);
+        // Russian Ctrl+й: the control code 0x11 (its character looked up in the active layout): Ctrl kept, base q.
+        let k = event(&record(0x51, 0x10, 0x11, LEFT_CTRL_PRESSED));
+        assert_eq!((k.modifiers, k.base_layout_code), (KeyModifiers::CONTROL, Some(KeyCode::Char('q'))));
+        // Russian Shift+п: `П`, base g, Shift held.
+        let k = event(&record(0x47, 0x22, 'П' as u16, SHIFT_PRESSED));
+        assert_eq!((k.code, k.base_layout_code, k.base_layout_shift), (KeyCode::Char('П'), Some(KeyCode::Char('g')), true));
+        // The keypad's `/`: an extended key with the scan code of `/`: no base key.
+        let k = event(&record(VK_DIVIDE, 0x35, '/' as u16, ENHANCED_KEY));
+        assert_eq!((k.code, k.base_layout_code), (KeyCode::Char('/'), None));
+        // An arrow (extended): no base key.
+        let k = event(&record(VK_LEFT, 0x4B, 0, ENHANCED_KEY));
+        assert_eq!((k.code, k.base_layout_code), (KeyCode::Left, None));
+    }
 }

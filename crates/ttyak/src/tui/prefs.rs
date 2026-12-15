@@ -39,6 +39,8 @@ pub enum Field {
     Leader,
     /// The leader while typing and in dialogs.
     InsertLeader,
+    /// Shortcuts by key position in Russian and Ukrainian layouts (keys.toml's `shortcuts_by_position`).
+    ByPosition,
     /// A section of the key tree (index into `keymap::keys_tree`); a group's can be renamed.
     GroupHeader(usize),
     /// An action's keys (index into `keymap::ACTIONS`).
@@ -180,7 +182,7 @@ pub const CATEGORIES: &[(&str, &[Field])] = &[
 ];
 
 /// The Keys category's settings above the bindings.
-pub const KEYS_SETTINGS: &[Field] = &[Field::WhichKeyShow, Field::WhichKeyCorner, Field::WhichKeyDelay, Field::WhichKeyHeight, Field::WhichKeyIcons, Field::Leader, Field::InsertLeader];
+pub const KEYS_SETTINGS: &[Field] = &[Field::WhichKeyShow, Field::WhichKeyCorner, Field::WhichKeyDelay, Field::WhichKeyHeight, Field::WhichKeyIcons, Field::Leader, Field::InsertLeader, Field::ByPosition];
 
 /// which-key's corners, in the order Enter goes through them.
 const CORNERS: &[&str] = &["bottom-right", "bottom-left", "top-left", "top-right"];
@@ -226,6 +228,7 @@ impl Field {
             Field::WhichKeyDelay => "which-key opens after",
             Field::WhichKeyHeight => "which-key max height",
             Field::WhichKeyIcons => "Icons (which-key, help, here)",
+            Field::ByPosition => "Shortcuts by key position (Russian, Ukrainian)",
             Field::Theme => "Colour theme",
             Field::WorkspaceTheme => "Theme for this workspace",
             Field::HideInactive => "Hide conversations quiet for",
@@ -314,6 +317,7 @@ impl Field {
             Field::WhichKeyDelay => format!("{:.1} s", s.which_key.delay_secs),
             Field::WhichKeyHeight => format!("{}% of the screen", s.which_key.max_height_percent),
             Field::WhichKeyIcons => yes(s.which_key.icons),
+            Field::ByPosition => yes(keys.by_position),
             Field::Theme => s.appearance.theme.clone(),
             Field::HideInactive => match s.appearance.hide_inactive_days {
                 0 => "never".into(),
@@ -571,7 +575,7 @@ impl Field {
                 super::sound::play(sounds[i], Settings::device(huddle::devices::OUTPUT_ENV, &s.audio.output), s.notifications.sound_volume);
             }
             // Slack-side: see `Prefs::change`.
-            Field::ConversationLevel | Field::ChannelDefault | Field::Keywords | Field::Vips | Field::VipOverride | Field::Status | Field::Away | Field::Notifications | Field::Schedule | Field::ScheduleHours | Field::ScheduleDay(_) | Field::Leader | Field::InsertLeader | Field::GroupHeader(_) | Field::Binding(_) => {}
+            Field::ConversationLevel | Field::ChannelDefault | Field::Keywords | Field::Vips | Field::VipOverride | Field::Status | Field::Away | Field::Notifications | Field::Schedule | Field::ScheduleHours | Field::ScheduleDay(_) | Field::Leader | Field::InsertLeader | Field::ByPosition | Field::GroupHeader(_) | Field::Binding(_) => {}
             Field::Input => s.audio.input = next(&s.audio.input, &devices.0),
             Field::Output => s.audio.output = next(&s.audio.output, &devices.1),
             Field::NoiseSuppression => s.audio.noise_suppression ^= true,
@@ -908,6 +912,11 @@ fn recording_label(keys: &Keymap, seq: &[Key]) -> String {
         [first, rest @ ..] if !rest.is_empty() && leaders.contains(&Some(*first)) => keys.label_named(&[&[super::keymap::LEADER], rest].concat()),
         _ => keys.label(seq),
     }
+}
+
+/// What Enter on "Shortcuts by key position" writes to keys.toml: the other value.
+pub fn by_position_change(keys: &Keymap) -> super::keys_file::Change {
+    super::keys_file::Change::ByPosition(Some(!keys.by_position))
 }
 
 /// Category names and fixed labels, for translation templates.
@@ -1450,7 +1459,7 @@ impl Prefs {
 
     /// Whether the selected field is kept on Slack or in keys.toml (nothing to save in settings.toml).
     pub fn on_slack(&self, keys: &Keymap) -> bool {
-        matches!(self.selected_field(keys), Some(Field::Leader | Field::InsertLeader | Field::GroupHeader(_) | Field::Binding(_) | Field::ConversationLevel | Field::ChannelDefault | Field::Keywords | Field::Vips | Field::VipOverride | Field::Status | Field::Away | Field::Notifications | Field::Schedule | Field::ScheduleHours | Field::ScheduleDay(_)))
+        matches!(self.selected_field(keys), Some(Field::Leader | Field::InsertLeader | Field::ByPosition | Field::GroupHeader(_) | Field::Binding(_) | Field::ConversationLevel | Field::ChannelDefault | Field::Keywords | Field::Vips | Field::VipOverride | Field::Status | Field::Away | Field::Notifications | Field::Schedule | Field::ScheduleHours | Field::ScheduleDay(_)))
     }
 
     pub fn draw(&mut self, f: &mut Frame, area: Rect, ws: &Workspace, current: Option<&str>, keys: &Keymap) {
@@ -2263,7 +2272,7 @@ mod tests {
         let keys = Keymap::load("").0;
         let p = keys_prefs();
         assert_eq!(p.category_name(), "Keys");
-        let mut want = vec![Field::WhichKeyShow, Field::WhichKeyCorner, Field::WhichKeyDelay, Field::WhichKeyHeight, Field::WhichKeyIcons, Field::Leader, Field::InsertLeader];
+        let mut want = vec![Field::WhichKeyShow, Field::WhichKeyCorner, Field::WhichKeyDelay, Field::WhichKeyHeight, Field::WhichKeyIcons, Field::Leader, Field::InsertLeader, Field::ByPosition];
         for (n, section) in super::super::keymap::keys_tree(&keys).iter().enumerate() {
             want.push(Field::GroupHeader(n));
             want.extend(section.rows.iter().map(|r| Field::Binding(r.info)));
@@ -2370,7 +2379,7 @@ mod tests {
         p.edit_icon(&own);
         p.editing = Some(String::new());
         assert_eq!(p.group_edit(&own), Some(Change::Group { prefix: "<leader> h".into(), name: Some("calls".into()), icon: None }), "an empty icon is the default again; the name stays");
-        p.selected = 7;
+        p.selected = KEYS_SETTINGS.len();
         assert!(matches!(p.selected_field(&keys), Some(Field::GroupHeader(0))));
         assert_eq!((p.group_edit(&keys), p.editing.as_ref()), (None, None), "Direct keys is not a group: nothing to rename");
         p.edit_icon(&keys);
@@ -2714,5 +2723,25 @@ mod tests {
         let mut other = Prefs { category: 1, selected: 3, ..Default::default() };
         other.sync_update(None);
         assert_eq!(other.selected, 3);
+    }
+
+    #[test]
+    fn the_switch_toggles_in_the_keys_list() {
+        let keys = Keymap::load("").0;
+        let fields = keys_prefs().fields(&keys);
+        assert_eq!(fields.iter().position(|f| *f == Field::ByPosition), fields.iter().position(|f| *f == Field::InsertLeader).map(|n| n + 1), "after the leaders");
+        assert_eq!(Field::ByPosition.value(&Workspace::default(), None, &keys), "on");
+        // Enter writes the other value; written and read back, it toggles each time.
+        let mut text = String::new();
+        for want in [false, true, false] {
+            let keys = Keymap::load(&text).0;
+            text = super::super::keys_file::apply(&text, &by_position_change(&keys)).unwrap();
+            assert_eq!(Keymap::load(&text).0.by_position, want, "{text}");
+        }
+        assert_eq!(Field::ByPosition.value(&Workspace::default(), None, &Keymap::load(&text).0), "off");
+        let mut p = keys_prefs();
+        p.filter = "position".into();
+        assert_eq!(p.fields(&keys).first(), Some(&Field::ByPosition), "found by its label");
+        assert!(p.on_slack(&keys), "kept in keys.toml, not settings.toml");
     }
 }

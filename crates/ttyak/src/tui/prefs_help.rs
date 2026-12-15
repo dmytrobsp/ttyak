@@ -444,6 +444,12 @@ fn build(field: Field, _ws: &Workspace, keys: &Keymap, tr: &dyn Fn(&'static str)
             b.text("The <leader> while typing a message and in dialogs, where plain keys type text.").blank();
             leader_keys(&mut b);
         }
+        Field::ByPosition => {
+            b.text("In Russian and Ukrainian layouts, shortcuts follow the key's position as in EN: й is q, П is G, Ctrl+в is Ctrl+d, Space с x is Space c x. Typed text is not affected, and a key bound to a Cyrillic letter itself in keys.toml still wins. Off: keys match by the character only. Kept in keys.toml (shortcuts_by_position).").blank();
+            let (open, reset) = (b.key_of(Action::Open), b.key_of(Action::Reset));
+            b.key(open, "turn it on or off");
+            b.key(reset, "back to the default (on)");
+        }
         Field::GroupHeader(n) => {
             let section = super::keymap::keys_tree(keys).into_iter().nth(n);
             if section.as_ref().is_some_and(|s| s.prefix.is_some()) {

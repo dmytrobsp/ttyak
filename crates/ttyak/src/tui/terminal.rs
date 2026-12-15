@@ -134,10 +134,10 @@ impl TerminalGuard {
         enable_raw_mode()?;
         let mut out = io::stdout();
         execute!(out, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste, EnableFocusChange)?;
-        // Lets Shift+Enter be told apart from Enter where the terminal supports it.
+        // Lets Shift+Enter be told apart from Enter where the terminal supports it (see keyboard_flags).
         let keyboard_enhanced = supports_keyboard_enhancement().unwrap_or(false);
         if keyboard_enhanced {
-            execute!(out, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
+            execute!(out, PushKeyboardEnhancementFlags(keyboard_flags()))?;
         }
         let title = SharedTitle::default();
         install_panic_hook(keyboard_enhanced, title.clone());
@@ -145,6 +145,13 @@ impl TerminalGuard {
         let terminal = Terminal::new(WideSafe(CrosstermBackend::new(out)))?;
         Ok((TerminalGuard { keyboard_enhanced, title }, terminal))
     }
+}
+
+/// The kitty keyboard protocol's flags ttyak asks for: keys told apart (Shift+Enter, Ctrl+I from Tab), and the
+/// alternate keys, so a Ctrl/Alt key in a Cyrillic layout comes with the US key at its position (shortcuts by
+/// position, `layout.rs`) and Ctrl+Shift+letter with its shifted letter (its own key).
+fn keyboard_flags() -> KeyboardEnhancementFlags {
+    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
 }
 
 fn restore(keyboard_enhanced: bool, title: &SharedTitle) {
@@ -176,6 +183,13 @@ impl Drop for TerminalGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_terminal_is_asked_for_the_base_layout_key() {
+        // Flag 4 adds the US key at the same position to Ctrl/Alt keys (`CSI 1081::113;5u` for Ctrl+й), and the
+        // shifted key to Ctrl+Shift+letter (`CSI 97:65;6u`, its own key).
+        assert_eq!(keyboard_flags(), KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS);
+    }
 
     #[test]
     fn covered_columns_are_dropped() {
