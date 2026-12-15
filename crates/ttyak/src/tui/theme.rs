@@ -144,8 +144,8 @@ pub fn dim_on_selection(p: &Palette) -> Color {
     [p.strong, Color::Gray, Color::White].into_iter().find(|&c| c != Color::Reset && c != p.selection).unwrap_or(Color::White)
 }
 
-/// A list row (or message line) drawn on the selection: its background, and its dim (or selection-coloured) text in the colour that stays
-/// readable there ([`dim_on_selection`]). Every list draws its selected row through this.
+/// A list row (or message line) drawn on the selection: its background, and its dim (or selection-coloured)
+/// text in the colour that stays readable there ([`dim_on_selection`]). Every list draws its selected row through this.
 pub fn on_selection_in<'a>(mut line: ratatui::text::Line<'a>, pal: &Palette) -> ratatui::text::Line<'a> {
     let (dim, selection, readable) = (Some(pal.dim), Some(pal.selection), dim_on_selection(pal));
     // Text in the selection's own colour (dim in `terminal`, and its quote bar) would vanish.

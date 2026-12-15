@@ -557,6 +557,22 @@ mod tests {
     }
 
     #[test]
+    fn dim_text_is_readable_on_the_selected_huddle() {
+        let ws = ws();
+        let mut h = Huddles::default();
+        let first = h.reload();
+        h.add_page(first, false, vec![past("R2", "C1", NOW - 3600, 60, &["U2"], &[], None), past("R3", "C1", NOW - 7200, 60, &["U2"], &[], None)], None);
+        h.selected = Some(Row::Past(0));
+        let pal = crate::tui::theme::TERMINAL;
+        crate::tui::theme::with_palette(pal, || {
+            let media = Media::with(ratatui_image::picker::Picker::halfblocks());
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 12)).unwrap();
+            terminal.draw(|f| h.draw(f, f.area(), &ws, true, &media, None, NOW)).unwrap();
+            crate::tui::theme::assert_readable_on_selection(terminal.backend().buffer(), &pal);
+        });
+    }
+
+    #[test]
     fn a_tiny_area_draws_without_panicking() {
         let ws = ws();
         let mut h = Huddles::default();
