@@ -30,9 +30,9 @@ is `Space c x`; typed text stays as typed ([Keyboard layouts](Rebinding-keys#key
 
 | Key | |
 |---|---|
-| ↑ ↓ / `k` `j`, Home End / `g` `G`, PgUp PgDn, Ctrl+U / Ctrl+D | move, first / last, a page, half a page — in the sidebar; in the conversation and the thread as [below](#in-the-conversation-and-the-thread) |
+| ↑ ↓ / `k` `j`, Home End / `g` `G`, Ctrl+U / Ctrl+D | move, first / last, half a page — in the sidebar (PgUp PgDn from there scroll the conversation half a view, as from the composer); in the conversation and the thread as [below](#in-the-conversation-and-the-thread) |
 | the same in the Threads, Activity and Huddles views | ↑ ↓ the next item (one taller than the view: read on through it a quarter page at a time) · PgUp PgDn and Ctrl+U / Ctrl+D half a page, the selection staying while it shows · Shift+↑ / Shift+↓ a line · Home End the first / the last |
-| the same in the key list (F1), a snippet and Details' About | ↑ ↓ and Shift+↑ / Shift+↓ a line · PgUp PgDn and Ctrl+U / Ctrl+D half a page · Home End the start / the end |
+| the same in the key list (F1), a snippet and Details (its lists and About) | ↑ ↓ and Shift+↑ / Shift+↓ a line · PgUp PgDn and Ctrl+U / Ctrl+D half a page · Home End the start / the end |
 | Tab / Shift+Tab | move between sidebar, messages, composer, thread, reply box |
 | Alt+↑ / Alt+↓ | previous / next conversation |
 | Alt+Shift+↑ / Alt+Shift+↓ | previous / next unread conversation (muted ones are skipped) |
@@ -258,9 +258,9 @@ act on the dialog's own list, never on the conversation behind it.
 
 | Dialog | Keys |
 |---|---|
-| Jump to (Ctrl+K), search (Ctrl+F) | ↑ / ↓ move (Tab: next) · PgUp / PgDn a page (jump to), half a page (search) · Enter goes there (search: searches, then goes to the result) |
+| Jump to (Ctrl+K), search (Ctrl+F) | ↑ / ↓ move (Tab: next) · PgUp / PgDn a page (jump to: its own, listed here as an exception), half a page (search) · Enter goes there (search: searches, then goes to the result) |
 | reaction picker (`␣r`) | ↑ / ↓ · PgUp / PgDn ten · Enter reacts with it |
-| conversation details (`␣d`) | ← / → (`h` `l`, Shift+Tab / Tab) tabs · ↑ / ↓ (`k` `j`) rows (About: lines) · PgUp / PgDn half a page · Enter: a member's profile, a pin's message |
+| conversation details (`␣d`) | ← / → (`h` `l`, Shift+Tab / Tab) tabs · ↑ / ↓ (`k` `j`) rows (About: lines) · PgUp / PgDn and Ctrl+U / Ctrl+D half a page · Shift+↑ / Shift+↓ a line · Home / End · Enter: a member's profile, a pin's message |
 | move to section (`␣m`) | ↑ / ↓ · PgUp / PgDn half a page · Home / End · Enter moves there (New section…: name it) |
 | snippet view | ↑ / ↓ and Shift+↑ / Shift+↓ lines · PgUp / PgDn (and Space) and Ctrl+U / Ctrl+D half a page · Home / End · `y` copies the whole snippet |
 | image viewer, video player | [Images and video](Images-and-video#the-viewer) |

@@ -6378,6 +6378,12 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 Some(Action::Down) => d.move_by(1),
                 Some(Action::PageUp) => d.half(-1),
                 Some(Action::PageDown) => d.half(1),
+                Some(Action::HalfPageUp) => d.half(-1),
+                Some(Action::HalfPageDown) => d.half(1),
+                Some(Action::LineUp) => d.scroll(-1),
+                Some(Action::LineDown) => d.scroll(1),
+                Some(Action::Top) => d.edge(super::viewport::Edge::Top),
+                Some(Action::Bottom) => d.edge(super::viewport::Edge::Bottom),
                 Some(Action::Open) => app.details_enter(),
                 _ => {}
             }
@@ -15089,5 +15095,55 @@ mod tests {
         let text: String = (1..=60).map(|n| format!("text {n}")).collect::<Vec<_>>().join("\n");
         super::handle_net(&mut app, super::Net::SnippetText { id: "F1".into(), result: Ok(text) });
         assert_eq!(top(&mut app), before_text, "the text arriving grows it downward: the view stays");
+    }
+
+    #[tokio::test]
+    async fn details_takes_the_view_keys() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let (mut app, _net) = test_app();
+        let topic = (1..=120).map(|n| format!("topic word {n}")).collect::<Vec<_>>().join(" ");
+        app.ws.conversations.insert("C1".into(), slack_core::types::Conversation { id: "C1".into(), name: "general".into(), is_channel: true, topic: slack_core::types::TextValue { value: topic, ..Default::default() }, ..Default::default() });
+        let mut d = super::super::details::Details::new("C1".into());
+        d.members = Some((0..60).map(|n| format!("U{n}")).collect());
+        d.tab = super::super::details::Tab::Members;
+        app.details = Some(d);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 16)).unwrap();
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let selected = |app: &super::App| app.details.as_ref().unwrap().selected;
+        press(&mut app, KeyCode::End, KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(selected(&app), 59, "End: the last member");
+        press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(selected(&app), 0, "Home: the first");
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let first_row = |app: &super::App| app.details.as_ref().unwrap().first;
+        assert!(first_row(&app) > 0, "Ctrl+D: half a page on ({})", first_row(&app));
+        let at = first_row(&app);
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert!(first_row(&app) < at, "Ctrl+U: back");
+        let before = app.details.as_ref().unwrap().first;
+        press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(app.details.as_ref().unwrap().first, before + 2, "Shift+Down: a line");
+        // About: lines.
+        press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let list = app.details.as_ref().unwrap().list;
+        let start = drawn_rows(&terminal, list);
+        press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let one = drawn_rows(&terminal, list);
+        assert_eq!(one[..one.len() - 1], start[1..], "About, Shift+Down: a line");
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_ne!(drawn_rows(&terminal, list), one, "About, Ctrl+D: half pages");
+        press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(drawn_rows(&terminal, list), start, "About, Home: the top");
     }
 }

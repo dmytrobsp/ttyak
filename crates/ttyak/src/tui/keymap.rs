@@ -635,6 +635,12 @@ actions! {
         Down "down" "next row" "down" "🔽" ["down", "j"]
         PageUp "page_up" "half a page up" "page up" "⏫" ["pageup"]
         PageDown "page_down" "half a page down" "page down" "⏬" ["pagedown"]
+        HalfPageUp "half_page_up" "half a page up" "half page up" "⏫" ["ctrl+u"]
+        HalfPageDown "half_page_down" "half a page down" "half page down" "⏬" ["ctrl+d"]
+        LineUp "line_up" "one line up" "line up" "🔼" ["shift+up"]
+        LineDown "line_down" "one line down" "line down" "🔽" ["shift+down"]
+        Top "top" "first row" "top" "🔝" ["home"]
+        Bottom "bottom" "last row" "bottom" "🔚" ["end"]
         Open "open" "member: profile · pin: go to the message" "open" "📂" ["enter"]
     }
     Profile {

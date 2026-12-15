@@ -98,6 +98,15 @@ impl Details {
         }
     }
 
+    /// Home/End: the first / last row of a list, the top / bottom of About.
+    pub fn edge(&mut self, edge: super::viewport::Edge) {
+        if self.tab == Tab::About {
+            self.about.push(Intent::Edge(edge));
+        } else {
+            self.key(Intent::Edge(edge));
+        }
+    }
+
     fn key(&mut self, intent: Intent<usize>) {
         let mut sel = Some(self.selected);
         self.view.key(intent, &mut sel);
