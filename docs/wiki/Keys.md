@@ -258,8 +258,8 @@ act on the dialog's own list, never on the conversation behind it.
 
 | Dialog | Keys |
 |---|---|
-| Jump to (Ctrl+K), search (Ctrl+F) | ↑ / ↓ move (Tab: next) · PgUp / PgDn a page (jump to: its own, listed here as an exception), half a page (search) · Enter goes there (search: searches, then goes to the result) |
-| reaction picker (`␣r`) | ↑ / ↓ · PgUp / PgDn ten · Enter reacts with it |
+| Jump to (Ctrl+K), search (Ctrl+F) | ↑ / ↓ move (Tab: next) · PgUp / PgDn half a page · Enter goes there (search: searches, then goes to the result) |
+| reaction picker (`␣r`) | ↑ / ↓ · PgUp / PgDn half a page · Enter reacts with it |
 | conversation details (`␣d`) | ← / → (`h` `l`, Shift+Tab / Tab) tabs · ↑ / ↓ (`k` `j`) rows (About: lines) · PgUp / PgDn and Ctrl+U / Ctrl+D half a page · Shift+↑ / Shift+↓ a line · Home / End · Enter: a member's profile, a pin's message |
 | move to section (`␣m`) | ↑ / ↓ · PgUp / PgDn half a page · Home / End · Enter moves there (New section…: name it) |
 | snippet view | ↑ / ↓ and Shift+↑ / Shift+↓ lines · PgUp / PgDn (and Space) and Ctrl+U / Ctrl+D half a page · Home / End · `y` copies the whole snippet |

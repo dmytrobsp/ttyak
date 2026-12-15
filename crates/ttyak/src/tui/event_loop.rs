@@ -6241,8 +6241,8 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 Some(Action::Close) => app.switcher = None,
                 Some(Action::Up) => sw.move_by(-1, len),
                 Some(Action::Down) => sw.move_by(1, len),
-                Some(Action::PageUp) => sw.move_by(-(sw.height.max(1) as isize), len),
-                Some(Action::PageDown) => sw.move_by(sw.height.max(1) as isize, len),
+                Some(Action::PageUp) => sw.move_by(-half_of(sw.height as u16), len),
+                Some(Action::PageDown) => sw.move_by(half_of(sw.height as u16), len),
                 Some(Action::Open) => app.switch(),
                 Some(Action::Erase) => {
                     sw.query.pop();
@@ -6466,8 +6466,8 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 Some(Action::Close) => app.picker = None,
                 Some(Action::Up) => picker.move_by(-1, len),
                 Some(Action::Down) => picker.move_by(1, len),
-                Some(Action::PageUp) => picker.move_by(-10, len),
-                Some(Action::PageDown) => picker.move_by(10, len),
+                Some(Action::PageUp) => picker.move_by(-picker.half_page(), len),
+                Some(Action::PageDown) => picker.move_by(picker.half_page(), len),
                 Some(Action::Erase) => {
                     picker.query.pop();
                     picker.selected = 0;
@@ -15164,5 +15164,30 @@ mod tests {
         drawn(&mut app);
         settle(&mut app, true);
         assert!(app.match_wanted.is_none(), "the thread is loaded and does not hold it");
+    }
+
+    #[tokio::test]
+    async fn the_switcher_and_the_picker_page_by_half_a_list() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let (mut app, _net) = with_channels(&["C1"]);
+        for n in 0..60 {
+            app.ws.conversations.insert(format!("C{n:02}x"), slack_core::types::Conversation { id: format!("C{n:02}x"), name: format!("room{n:02}"), is_channel: true, is_member: true, ..Default::default() });
+        }
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        app.switcher = Some(super::super::switcher::Switcher::default());
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let height = app.switcher.as_ref().unwrap().height;
+        assert!(height > 3, "a list to page ({height})");
+        press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        assert_eq!(app.switcher.as_ref().unwrap().selected, (height / 2).max(1), "the switcher: half the list's height");
+        press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+        assert_eq!(app.switcher.as_ref().unwrap().selected, 0);
+        app.switcher = None;
+        app.picker = Some((super::super::picker::EmojiPicker::default(), "C1".into(), "1.0".into()));
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let half = app.picker.as_ref().unwrap().0.half_page();
+        assert!(half > 0 && half != 10, "half of the visible rows, not ten ({half})");
+        press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        assert_eq!(app.picker.as_ref().unwrap().0.selected, half as usize, "the picker: half the list's height");
     }
 }

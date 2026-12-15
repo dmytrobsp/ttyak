@@ -140,6 +140,11 @@ impl EmojiPicker {
         out.into_iter().take(200).map(|(_, c)| c).collect()
     }
 
+    /// Half the rows of the list at the last draw (at least one): what PgUp / PgDn move.
+    pub fn half_page(&self) -> isize {
+        (self.list.height as isize / 2).max(1)
+    }
+
     pub fn move_by(&mut self, delta: isize, len: usize) {
         if len == 0 {
             self.selected = 0;

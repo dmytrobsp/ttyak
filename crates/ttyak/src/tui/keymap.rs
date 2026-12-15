@@ -603,8 +603,8 @@ actions! {
     Switcher {
         Up "up" "previous entry" "up" "🔼" ["up"]
         Down "down" "next entry" "down" "🔽" ["down", "tab"]
-        PageUp "page_up" "a page up" "page up" "⏫" ["pageup"]
-        PageDown "page_down" "a page down" "page down" "⏬" ["pagedown"]
+        PageUp "page_up" "half a page up" "page up" "⏫" ["pageup"]
+        PageDown "page_down" "half a page down" "page down" "⏬" ["pagedown"]
         Open "open" "go there" "go" "🚀" ["enter"]
         Close "close" "close" "close" "❎" ["esc"]
         Erase "erase" "delete a character" "erase" "🧽" ["backspace"]
@@ -621,8 +621,8 @@ actions! {
     Picker {
         Up "up" "previous emoji" "up" "🔼" ["up"]
         Down "down" "next emoji" "down" "🔽" ["down"]
-        PageUp "page_up" "ten up" "page up" "⏫" ["pageup"]
-        PageDown "page_down" "ten down" "page down" "⏬" ["pagedown"]
+        PageUp "page_up" "half a page up" "page up" "⏫" ["pageup"]
+        PageDown "page_down" "half a page down" "page down" "⏬" ["pagedown"]
         Open "choose" "react with it" "react" "😀" ["enter"]
         Close "close" "close" "close" "❎" ["esc"]
         Erase "erase" "delete a character" "erase" "🧽" ["backspace"]
