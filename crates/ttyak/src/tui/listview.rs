@@ -96,11 +96,13 @@ impl<K: Clone + Eq + Hash> ListLayout<K> {
         ListLayout { items, at, total: owners.len() + more, height, leads: HashMap::new() }
     }
 
-    /// The header on line `line` goes with the item right under it (shown with it when the item comes to the top).
+    /// The header on line `line` goes with the item right under it (shown with it when the item comes to the top); with
+    /// several over one item, the farthest counts.
     pub fn header(&mut self, line: usize) {
         let n = self.items.partition_point(|(_, s)| s.start <= line);
         if let Some((k, s)) = self.items.get(n) {
-            self.leads.insert(k.clone(), s.start - line);
+            let lead = self.leads.entry(k.clone()).or_insert(0);
+            *lead = (*lead).max(s.start - line);
         }
     }
 }
@@ -410,6 +412,11 @@ mod tests {
             l
         };
         assert_eq!((layout().lead(&'a'), layout().lead(&'b'), layout().lead(&'c')), (1, 1, 0));
+        // Two header lines over one item (a section's name over a day's): the farther one counts, whatever the order.
+        let mut two = ListLayout::from_owners(&[None, None, Some('x'), Some('x')], 0, 4);
+        two.header(0);
+        two.header(1);
+        assert_eq!(two.lead(&'x'), 2);
         let mut list: FocusList<char> = FocusList::default();
         let mut sel = Some('d');
         list.push(Intent::Edge(Edge::Bottom));
