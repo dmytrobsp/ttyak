@@ -187,7 +187,8 @@ forward by the first of these that works here:
   checks with `kitty @ ls` that the window runs one of its parents): `kitty @ focus-window` picks ttyak's window and
   tab; WezTerm: `wezterm cli activate-pane`. Then the window manager as well, which switches to the workspace
 - the window manager, for the terminal's window (of the nearest of ttyak's parent processes that has one), by its id:
-  Hyprland (`hyprctl dispatch focuswindow address:…`), sway (`swaymsg [con_id=…] focus`), niri (`niri msg action
+  Hyprland (`hyprctl dispatch focuswindow address:…`, and when that fails, as it does on 0.57 and later, `hyprctl
+  dispatch 'hl.dsp.focus({ window = "address:…" })'`), sway (`swaymsg [con_id=…] focus`), niri (`niri msg action
   focus-window --id …`), KDE Plasma 5 and 6 (a small KWin script loaded over D-Bus with `dbus-send`), X11 (EWMH
   `_NET_ACTIVE_WINDOW`, the window from `WINDOWID` or a parent's `_NET_WM_PID`). When that process has several windows
   (kitty with more than one OS window, footclient, WezTerm, Konsole), the one with ttyak's tab is picked by its title —

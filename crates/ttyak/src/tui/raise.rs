@@ -675,7 +675,7 @@ pub fn raise(r: &Raise) {
                 match (id, desktop) {
                     (None, _) => tracing::debug!(?desktop, "raise: the terminal's window can't be told apart from its others: left"),
                     (Some(id), Desktop::X11) => x11_activate(id, &vars),
-                    (Some(id), _) => drop(output(&focus_command(desktop, id), &vars)),
+                    (Some(id), _) => run_focus(&focus_commands(desktop, id), |argv| output(argv, &vars).is_some()),
                 }
             }
             Step::Kwin { pids, title, plasma6, vars } => kwin(&pids, title.as_deref(), plasma6, &vars),
@@ -790,13 +790,27 @@ fn steps(r: &Raise, vars: &[(String, String)]) -> Vec<Step> {
     }
 }
 
-/// The command focusing window `id` on `desktop` (X11 has none: [`x11_activate`]).
-fn focus_command(desktop: Desktop, id: u64) -> Vec<String> {
+/// The commands focusing window `id` on `desktop`, each tried only when the one before failed (X11 has none:
+/// [`x11_activate`]). Hyprland: the pre-0.57 dispatcher, then 0.57's Lua form (which exits 0 even for a window that
+/// does not exist, so it goes last).
+fn focus_commands(desktop: Desktop, id: u64) -> Vec<Vec<String>> {
     match desktop {
-        Desktop::Hyprland => argv(&["hyprctl", "dispatch", "focuswindow", &format!("address:0x{id:x}")]),
-        Desktop::Sway => argv(&["swaymsg", &format!("[con_id={id}] focus")]),
-        Desktop::Niri => argv(&["niri", "msg", "action", "focus-window", "--id", &id.to_string()]),
+        Desktop::Hyprland => vec![
+            argv(&["hyprctl", "dispatch", "focuswindow", &format!("address:0x{id:x}")]),
+            argv(&["hyprctl", "dispatch", &format!("hl.dsp.focus({{ window = \"address:0x{id:x}\" }})")]),
+        ],
+        Desktop::Sway => vec![argv(&["swaymsg", &format!("[con_id={id}] focus")])],
+        Desktop::Niri => vec![argv(&["niri", "msg", "action", "focus-window", "--id", &id.to_string()])],
         Desktop::Kde { .. } | Desktop::X11 | Desktop::Other => Vec::new(),
+    }
+}
+
+/// Run `commands` in turn through `run` (true: it succeeded) until one succeeds.
+fn run_focus(commands: &[Vec<String>], mut run: impl FnMut(&[String]) -> bool) {
+    for command in commands {
+        if run(command) {
+            return;
+        }
     }
 }
 
@@ -1180,7 +1194,10 @@ mod tests {
         let kitty = Raise::Kitty { window: "5".into(), to: KITTY_TO.into(), then: Box::new(hyprland.clone()) };
         assert_eq!(detect(&kitty_on_hyprland(shell_300())), kitty);
         assert_eq!(steps(&kitty, &[]), vec![run(&["kitty", "@", "--to", KITTY_TO, "focus-window", "--match", "id:5"]), Step::Focus(Desktop::Hyprland, Pick::Id(0x6b), Vec::new())]);
-        assert_eq!(focus_command(Desktop::Hyprland, 0x6b), ["hyprctl", "dispatch", "focuswindow", "address:0x6b"]);
+        assert_eq!(focus_commands(Desktop::Hyprland, 0x6b), [
+            vec!["hyprctl", "dispatch", "focuswindow", "address:0x6b"],
+            vec!["hyprctl", "dispatch", "hl.dsp.focus({ window = \"address:0x6b\" })"],
+        ]);
         assert_eq!(detect(&kitty_on_hyprland(None)), hyprland, "remote control off: the window manager alone");
         let inherited = Some(KittyWindow { pid: 4242, title: "ttyak".into() });
         assert_eq!(detect(&kitty_on_hyprland(inherited)), hyprland, "kitty's variables inherited by another terminal: not kitty's window");
@@ -1205,7 +1222,7 @@ mod tests {
         let sway = |title: Option<&str>, windows: &[(u64, u32, &str)]| Env { title: title.map(String::from), ..at(&[("SWAYSOCK", "/s")], &[300, 100], windows) };
         assert_eq!(detect(&sway(Some("○ ttyak - w"), &[(7, 100, "fish"), (8, 100, "○ ttyak - w")])), Raise::Sway { window: Pick::Id(8) });
         assert_eq!(steps(&Raise::Sway { window: Pick::Id(8) }, &[]), vec![Step::Focus(Desktop::Sway, Pick::Id(8), Vec::new())]);
-        assert_eq!(focus_command(Desktop::Sway, 8), ["swaymsg", "[con_id=8] focus"]);
+        assert_eq!(focus_commands(Desktop::Sway, 8), [["swaymsg", "[con_id=8] focus"]]);
         assert_eq!(detect(&sway(Some("○ ttyak - w"), &[(7, 100, "fish"), (8, 100, "vim")])), Raise::None, "ambiguous: the window manager is left out");
         assert_eq!(detect(&sway(None, &[(7, 100, "fish"), (8, 100, "vim")])), Raise::None, "no title known: left out");
         assert_eq!(detect(&sway(Some("x"), &[(7, 100, "x"), (8, 100, "x")])), Raise::None, "two of that title: left out");
@@ -1260,12 +1277,33 @@ mod tests {
     }
 
     #[test]
+    fn hyprland_tries_the_lua_form_only_after_the_old_one_fails() {
+        let commands = focus_commands(Desktop::Hyprland, 0x6b);
+        for (old_works, expected) in [(true, 1), (false, 2)] {
+            let mut ran = Vec::new();
+            run_focus(&commands, |argv| {
+                ran.push(argv.to_vec());
+                old_works
+            });
+            assert_eq!(ran, commands[..expected], "old form works: {old_works}");
+        }
+        let mut ran = 0;
+        run_focus(&commands, |_| {
+            ran += 1;
+            ran == 2
+        });
+        assert_eq!(ran, 2, "the Lua form's success ends it");
+        let sway = focus_commands(Desktop::Sway, 8);
+        assert_eq!(sway.len(), 1, "no fallback elsewhere");
+    }
+
+    #[test]
     fn sway_and_niri_by_the_terminals_window() {
         let sway = at(&[("SWAYSOCK", "/run/user/1000/sway-ipc.sock"), ("WAYLAND_DISPLAY", "wayland-1")], &[300, 200], &[(7, 200, "foot")]);
         assert_eq!(detect(&sway), Raise::Sway { window: Pick::Id(7) });
         let niri = at(&[("NIRI_SOCKET", "/run/user/1000/niri.sock"), ("WAYLAND_DISPLAY", "wayland-1")], &[300, 200], &[(9, 111, "a"), (12, 200, "b")]);
         assert_eq!(detect(&niri), Raise::Niri { window: Pick::Id(12) });
-        assert_eq!(focus_command(Desktop::Niri, 12), ["niri", "msg", "action", "focus-window", "--id", "12"]);
+        assert_eq!(focus_commands(Desktop::Niri, 12), [["niri", "msg", "action", "focus-window", "--id", "12"]]);
         assert_eq!(describe(&Raise::Sway { window: Pick::Id(7) }), "via sway");
     }
 
