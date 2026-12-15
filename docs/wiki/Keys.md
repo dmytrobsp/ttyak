@@ -109,7 +109,7 @@ Threads, Activity (on its tab) or Huddles view you came from, at the message you
 | Shift+↑ / Shift+↓ | one line up / down, at once |
 | Ctrl+U / Ctrl+D · PgUp / PgDn | half a view up / down; the selection stays while it is on screen, and goes onto the nearest message there when it leaves (PgUp / PgDn also from the composer) |
 | Home End / `g` `G` | the first message loaded / the newest (which then follows new ones) |
-| `z` | expand / collapse the selected message: a long one shows its first 12 lines and "+N more lines · z to expand" ([The screen](The-screen#long-messages-and-snippets)); expanded, it shows whole, its snippets too, and the view keeps its top where it is |
+| `z` | expand / collapse the selected message: a long one shows its first 12 lines and "+N more lines · z to expand" ([The screen](The-screen#long-messages-and-snippets)); expanded, it shows whole, its snippets too, with a "z to collapse" row at its end (`z` again cuts it), and the view keeps its top where it is |
 
 Every move but the wheel's and Shift+↑ / Shift+↓ glides there in a sixth of a second (160 ms), fast at first and
 settling into place, whatever the distance; a press during a glide goes on from where the view is. A move of more than
