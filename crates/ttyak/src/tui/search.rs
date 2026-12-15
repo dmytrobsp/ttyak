@@ -181,8 +181,11 @@ impl Search {
             let mut used = 0;
             let body: String = body.chars().take_while(|c| { used += unicode_width::UnicodeWidthChar::width(*c).unwrap_or(0); used <= width.saturating_sub(5) }).collect();
             let style = if n == self.selected { Style::default().bg(super::theme::p().selection) } else if self.hover == Some(n) { super::theme::hover_style() } else { Style::default() };
-            lines.push(Line::from(vec![Span::styled(format!(" {who}"), Style::default().fg(text::user_color(hit.user.as_deref().unwrap_or("")))), Span::styled(format!(" · {place} · {when}{thread}"), Style::default().fg(super::theme::p().dim))]).style(style));
-            lines.push(Line::styled(format!("   {body}"), if dim { style.fg(super::theme::p().dim) } else { style }));
+            let pair = [
+                Line::from(vec![Span::styled(format!(" {who}"), Style::default().fg(text::user_color(hit.user.as_deref().unwrap_or("")))), Span::styled(format!(" · {place} · {when}{thread}"), Style::default().fg(super::theme::p().dim))]).style(style),
+                Line::styled(format!("   {body}"), if dim { style.fg(super::theme::p().dim) } else { style }),
+            ];
+            lines.extend(pair.map(|l| if n == self.selected { super::theme::on_selection(l) } else { l }));
         }
         if lines.is_empty() && !self.searched.is_empty() && !self.busy {
             lines.push(Line::styled(" no messages found", Style::default().fg(super::theme::p().dim)));

@@ -83,7 +83,7 @@ impl MovePicker {
                     spans.push(Span::styled("  ✓", Style::default().fg(super::theme::p().good)));
                 }
                 let line = Line::from(spans);
-                if n == self.selected { line.style(Style::default().bg(super::theme::p().selection)) } else if self.hover == Some(n) { line.style(super::theme::hover_style()) } else { line }
+                if n == self.selected { super::theme::on_selection(line) } else if self.hover == Some(n) { line.style(super::theme::hover_style()) } else { line }
             })
             .collect();
         if let Some(text) = &self.naming {

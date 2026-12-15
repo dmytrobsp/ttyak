@@ -209,7 +209,7 @@ impl EmojiPicker {
                     spans.push(Span::styled(hint, Style::default().fg(pal.dim)));
                 }
                 let line = Line::from(spans);
-                if n == self.selected { line.style(Style::default().bg(super::theme::p().selection).add_modifier(Modifier::BOLD)) } else if self.hover == Some(n) { line.style(super::theme::hover_style()) } else { line }
+                if n == self.selected { super::theme::on_selection(line).patch_style(Style::default().add_modifier(Modifier::BOLD)) } else if self.hover == Some(n) { line.style(super::theme::hover_style()) } else { line }
             })
             .collect();
         let lines = if lines.is_empty() { vec![Line::styled(" no matching emoji", Style::default().fg(super::theme::p().dim))] } else { lines };

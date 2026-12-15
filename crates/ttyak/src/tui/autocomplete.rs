@@ -253,7 +253,7 @@ pub fn draw(f: &mut Frame, anchor: Rect, c: &Completion) {
         .take(MAX_ITEMS)
         .map(|(n, s)| {
             let line = Line::from(vec![Span::raw(format!(" {}", s.label)), Span::styled(format!("  {}", s.detail), Style::default().fg(super::theme::p().dim))]);
-            if n == c.selected { line.style(Style::default().bg(super::theme::p().selection).add_modifier(Modifier::BOLD)) } else { line }
+            if n == c.selected { super::theme::on_selection(line).patch_style(Style::default().add_modifier(Modifier::BOLD)) } else { line }
         })
         .collect();
     f.render_widget(Paragraph::new(lines).block(block), area);

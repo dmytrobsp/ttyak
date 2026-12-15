@@ -297,10 +297,9 @@ impl Huddles {
         self.at_end = (height > 0 && end == owners.len()) || (last_past.is_some() && self.selected.as_ref() == last_past);
         let selected = self.selected.as_ref().filter(|_| focused);
         if let Some(sel) = selected {
-            let highlight = Style::default().bg(p.selection);
             for (line, owner) in shown.iter_mut().zip(&rows) {
                 if owner.as_ref() == Some(sel) {
-                    *line = std::mem::take(line).patch_style(highlight);
+                    *line = super::theme::on_selection(std::mem::take(line));
                 }
             }
         }
@@ -555,6 +554,22 @@ mod tests {
         terminal.draw(|f| h.draw(f, f.area(), ws, true, &media, None, NOW)).unwrap();
         let buf = terminal.backend().buffer();
         (0..buf.area.height).map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect()
+    }
+
+    #[test]
+    fn dim_text_is_readable_on_the_selected_huddle() {
+        let ws = ws();
+        let mut h = Huddles::default();
+        let first = h.reload();
+        h.add_page(first, false, vec![past("R2", "C1", NOW - 3600, 60, &["U2"], &[], None), past("R3", "C1", NOW - 7200, 60, &["U2"], &[], None)], None);
+        h.selected = Some(Row::Past(0));
+        let pal = crate::tui::theme::TERMINAL;
+        crate::tui::theme::with_palette(pal, || {
+            let media = Media::with(ratatui_image::picker::Picker::halfblocks());
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 12)).unwrap();
+            terminal.draw(|f| h.draw(f, f.area(), &ws, true, &media, None, NOW)).unwrap();
+            crate::tui::theme::assert_readable_on_selection(terminal.backend().buffer(), &pal);
+        });
     }
 
     #[test]

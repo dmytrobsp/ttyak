@@ -118,7 +118,7 @@ impl SaveDialog {
                 let name: String = if name.chars().count() > room { name.chars().take(room.saturating_sub(1)).chain(['…']).collect() } else { name };
                 let pad = " ".repeat(room.saturating_sub(name.chars().count()));
                 let line = Line::from(vec![Span::raw(format!(" [{}] ", if *ticked { "x" } else { " " })), Span::raw(name), Span::raw(pad), Span::styled(format!("  {size}"), Style::default().fg(p.dim))]);
-                if n == self.selected && !self.editing { line.style(Style::default().bg(p.selection).add_modifier(Modifier::BOLD)) } else if self.hover == Some(n) { line.style(super::theme::hover_style()) } else { line }
+                if n == self.selected && !self.editing { super::theme::on_selection(line).patch_style(Style::default().add_modifier(Modifier::BOLD)) } else if self.hover == Some(n) { line.style(super::theme::hover_style()) } else { line }
             })
             .collect();
         lines.push(Line::raw(""));

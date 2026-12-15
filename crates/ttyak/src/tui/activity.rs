@@ -869,10 +869,9 @@ impl Activity {
         self.at_end = (height > 0 && end == built.lines.len()) || shown.last() == Some(&self.selected);
         let selected = Some(&self.selected).filter(|_| focused);
         if let Some(sel) = selected {
-            let highlight = Style::default().bg(p.selection);
             for (line, owner) in lines.iter_mut().zip(&rows) {
                 if owner.as_ref() == Some(sel) {
-                    *line = std::mem::take(line).patch_style(highlight);
+                    *line = super::theme::on_selection(std::mem::take(line));
                 }
             }
         }
@@ -1678,6 +1677,20 @@ mod tests {
         a.loading = false;
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 3)).unwrap().draw(|f| a.draw(f, f.area(), &Here::alone(&ws), true, &media)).unwrap();
         assert_eq!(a.next_page(), None);
+    }
+
+    #[test]
+    fn dim_text_is_readable_on_the_selected_item() {
+        let ws = ws();
+        let media = super::super::media::Media::with(ratatui_image::picker::Picker::halfblocks());
+        let it = |key: &str| item(key, Kind::Mention("at_user".into()), "C1", key, None, false, noon(0));
+        let mut a = Activity { items: Some(vec![it("1"), it("2")]), ..Default::default() };
+        let pal = super::super::theme::TERMINAL;
+        super::super::theme::with_palette(pal, || {
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| a.draw(f, f.area(), &Here::alone(&ws), true, &media)).unwrap();
+            super::super::theme::assert_readable_on_selection(terminal.backend().buffer(), &pal);
+        });
     }
 
     #[test]

@@ -144,7 +144,7 @@ impl Details {
             .enumerate()
             .skip(start)
             .take(height)
-            .map(|(n, l)| if n == self.selected { l.style(Style::default().bg(super::theme::p().selection)) } else if self.hover == Some(n) { l.style(super::theme::hover_style()) } else { l })
+            .map(|(n, l)| if n == self.selected { super::theme::on_selection(l) } else if self.hover == Some(n) { l.style(super::theme::hover_style()) } else { l })
             .collect()
     }
 }
