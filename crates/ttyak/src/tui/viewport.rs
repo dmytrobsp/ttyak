@@ -201,6 +201,9 @@ pub struct Viewport<K> {
     lens: Vec<(K, usize)>,
     /// The last resolve reached an end of the build with more beyond it.
     more: Option<Edge>,
+    /// The focus and the row of the view its first line was on, at the last resolve or frame, when any of it showed:
+    /// a re-wrap that would put it off the view keeps that row instead.
+    focus_row: Option<(K, isize)>,
 }
 
 impl<K: Clone + PartialEq> Viewport<K> {
@@ -219,6 +222,7 @@ impl<K: Clone + PartialEq> Viewport<K> {
             anchor_near: (None, None),
             lens: Vec::new(),
             more: None,
+            focus_row: None,
         }
     }
 
@@ -335,11 +339,14 @@ impl<K: Clone + PartialEq> Viewport<K> {
                     if let Some(line) = l.new_line() {
                         self.set_top(l, line);
                         // A focus the jump leaves off the view goes to the first item under the line (the first new
-                        // one: where you read on), not to the item nearest the edge it left by.
+                        // one: where you read on; else the first on the view), not to the item nearest the edge it
+                        // left by.
                         let top = self.target_line(l);
                         let shows = |f: &K| l.span(f).is_some_and(|s| visible(&s, top, l.height()) > 0);
                         let off = self.focus.as_ref().is_some_and(|f| !shows(f));
-                        if off && let Some(first) = self.on_view(l, top).first() {
+                        let on_view = self.on_view(l, top);
+                        let under = on_view.iter().find(|k| l.span(k).is_some_and(|s| s.start >= line));
+                        if off && let Some(first) = under.or(on_view.first()) {
                             self.focus = Some(first.clone());
                         }
                     }
@@ -353,7 +360,8 @@ impl<K: Clone + PartialEq> Viewport<K> {
                 }
                 Intent::Relayout { rewrap } => {
                     if rewrap {
-                        (shown, snapped) = (top as f64, true);
+                        self.keep_focus_on_view(l);
+                        (shown, snapped) = (self.target_line(l) as f64, true);
                     }
                 }
             }
@@ -392,11 +400,29 @@ impl<K: Clone + PartialEq> Viewport<K> {
         if let Some(near) = self.anchor_item().and_then(near) {
             self.anchor_near = near;
         }
+        self.focus_row = self.focus.as_ref().and_then(|f| {
+            let s = l.span(f).filter(|s| visible(s, top, l.height()) > 0)?;
+            Some((f.clone(), s.start as isize - top as isize))
+        });
         self.lens.clear();
         for k in [self.focus.as_ref(), self.pin.0.as_ref()].into_iter().flatten() {
             if let Some(s) = l.span(k) {
                 self.lens.push((k.clone(), s.len()));
             }
+        }
+    }
+
+    /// A re-wrap (the view's width or height changed): the target stays anchored, but a focus that showed and would
+    /// now be off the view keeps the row its first line was on (a thread opened beside a conversation scrolled up
+    /// leaves the selected message on screen). A view at the newest stays there.
+    fn keep_focus_on_view(&mut self, l: &impl Layout<K>) {
+        if self.target == Pos::Following {
+            return;
+        }
+        let Some((focus, row)) = self.focus_row.clone().filter(|(k, _)| self.focus.as_ref() == Some(k)) else { return };
+        let Some(s) = l.span(&focus) else { return };
+        if visible(&s, self.target_line(l), l.height()) == 0 {
+            self.set_top(l, (s.start as isize - row).max(0) as usize);
         }
     }
 
@@ -1012,7 +1038,7 @@ mod tests {
         let mut l = Fake::new(&[5; 10], 12);
         l.new_line = Some(20);
         let mut v = placed(&l, true, 47, Some(9));
-        assert_eq!(press(&mut v, &l, Intent::JumpNew), (20, Some(3)), "the focus to the first item that shows enough");
+        assert_eq!(press(&mut v, &l, Intent::JumpNew), (20, Some(4)), "the focus follows onto the view");
         l.new_line = Some(55);
         let mut v = placed(&l, true, 0, Some(0));
         assert_eq!(press(&mut v, &l, Intent::JumpNew).0, 47, "as far as the view goes");
@@ -1232,6 +1258,45 @@ mod tests {
         v.resolve(&l, start + ms(48), true);
         assert!(!v.gliding());
         assert_eq!(v.frame(&l, start + ms(48)), v.target_line(&l));
+    }
+
+    #[test]
+    fn rewrap_keeps_a_focus_that_showed_on_the_view() {
+        // Thirty two-line items (item k at 3k), a view of 10 scrolled up to line 30; then every item four lines tall
+        // (narrower: item k at 5k), as a thread opening beside does.
+        let taller = |l: &mut Fake| l.items.iter_mut().for_each(|(_, h)| *h = 4);
+        let start = Instant::now();
+        // The focus on the view's top row: the bottom edge alone would put it off the view; it keeps its row.
+        let mut l = Fake::new(&[2; 30], 10);
+        let mut v = placed(&l, true, 30, Some(10));
+        v.frame(&l, start);
+        taller(&mut l);
+        assert_eq!(press(&mut v, &l, Intent::Relayout { rewrap: true }), (50, Some(10)), "its top row kept");
+        // One the bottom edge keeps on the view: the bottom edge, as for any re-wrap.
+        let mut l = Fake::new(&[2; 30], 10);
+        let mut v = placed(&l, true, 30, Some(12));
+        v.frame(&l, start);
+        taller(&mut l);
+        assert_eq!(press(&mut v, &l, Intent::Relayout { rewrap: true }), (56, Some(12)), "still on: the edge kept");
+        // A focus that was off the view stays off; a view at the newest stays there.
+        let mut l = Fake::new(&[2; 30], 10);
+        let mut v = placed(&l, true, 30, Some(2));
+        v.frame(&l, start);
+        taller(&mut l);
+        assert_eq!(press(&mut v, &l, Intent::Relayout { rewrap: true }), (56, Some(2)), "off before: not brought");
+        let mut l = Fake::new(&[2; 30], 10);
+        let mut v = placed(&l, true, 79, Some(27));
+        v.frame(&l, start);
+        taller(&mut l);
+        v.push(Intent::Relayout { rewrap: true });
+        v.resolve(&l, start, true);
+        assert_eq!((&v.target, v.focus), (&Pos::Following, Some(27)), "following: still following");
+        // A content change (not a re-wrap) keeps the edge.
+        let mut l = Fake::new(&[2; 30], 10);
+        let mut v = placed(&l, true, 30, Some(10));
+        v.frame(&l, start);
+        taller(&mut l);
+        assert_eq!(press(&mut v, &l, Intent::Relayout { rewrap: false }), (56, Some(10)));
     }
 
     #[test]

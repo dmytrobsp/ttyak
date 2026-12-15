@@ -85,8 +85,9 @@ Threads, Activity (on its tab) or Huddles view you came from, at the message you
   screen, ↓ at the top one.
 - New messages are not a scroll: a selection they push off the top of a conversation at its newest stays on the
   message you picked (the keys still act on it), the conversation still at its newest. A resize, or a thread opened
-  beside, keeps a conversation at its newest, and one scrolled up on the message at its bottom row; the views bring
-  their selection back into view.
+  beside, keeps a conversation at its newest, and one scrolled up on the message at its bottom row, unless that would
+  push the selected message off screen: then the selected message keeps its row. The views bring their selection back
+  into view.
 - Hover shading covers the whole message row, edge to edge. Right-click opens a context menu (messages, sidebar
   entries).
 - A click on a tile of the workspace rail switches workspace; a click on a sidebar section's header folds it.

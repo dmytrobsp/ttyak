@@ -39,8 +39,9 @@ than the newest page, ttyak loads older pages until the first of them is in (up 
 opening a thread, switching conversation or Esc meanwhile stops the loading, and the note shows. While you read
 further up, the bottom border counts the newer messages below ("↓ 3 newer").
 
-The view keeps to what you were reading: history loaded above, new messages below, a reaction or a picture added, a
-resize or a thread opened beside never move it (at the newest, it follows new ones). Moving by the keys glides there
+The view keeps to what you were reading: history loaded above, new messages below, a reaction or a picture added
+never move it (at the newest, it follows new ones), and a resize or a thread opened beside keeps the selected message
+on screen. Moving by the keys glides there
 ([Keys](Keys#in-the-conversation-and-the-thread); F6 → Messages & media → Smooth scrolling); a glide under way goes on
 to the same message and line whatever comes in meanwhile.
 

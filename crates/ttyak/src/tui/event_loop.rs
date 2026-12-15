@@ -5562,6 +5562,8 @@ async fn run_workspace(
     let mut glide_tick = tokio::time::interval(super::viewport::FRAME);
     glide_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut frame = false;
+    // A glide ran at the last pass (its first frame comes a frame's time after the key, not at once).
+    let mut glided = false;
     loop {
         if !frame {
             app.expire_status(std::time::Instant::now());
@@ -5585,7 +5587,10 @@ async fn run_workspace(
             draw(f, &mut app);
             super::media::reattach_pictures(f.buffer_mut());
         })?;
-        if !std::mem::take(&mut frame) {
+        // After a draw that follows an event, and after the frame that ends a glide (the pictures and the link authors it
+        // brought into view are asked for now, not at the next wake-up); never on the frames between: what only flew
+        // by is not fetched.
+        if !std::mem::take(&mut frame) || !app.gliding() {
             // The tab title follows what is unread, written only when it changes.
             let badge = super::attention::state(&app.ws, &app.others.lock().unwrap_or_else(|e| e.into_inner()));
             let _ = title.lock().unwrap_or_else(|e| e.into_inner()).sync(&mut std::io::stdout(), app.ws.settings.notifications.title_mark, badge, &app.client.session.team_name);
@@ -5610,6 +5615,10 @@ async fn run_workspace(
                 app.read_machine();
             }
         }
+        if app.gliding() && !glided {
+            glide_tick.reset();
+        }
+        glided = app.gliding();
         let which_key_due = app.which_key_due();
         let recording_due = app.recording_due();
         let raise_due = notifier.raise_due();
@@ -5690,7 +5699,8 @@ async fn run_workspace(
             }
             _ = call_tick.tick(), if app.call.is_some() => {}
             _ = glide_tick.tick(), if app.gliding() => {
-                // Only the frame: the housekeeping before and after waits for the next wake-up.
+                // Only the frame: the housekeeping before it, and the one after an event (below), wait for the next
+                // wake-up; the one after the draw runs once the glide is over (above).
                 app.glide_frame(std::time::Instant::now());
                 frame = true;
                 continue;
