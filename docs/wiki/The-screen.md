@@ -44,6 +44,22 @@ move it (at the newest, it follows new ones), and a resize or a thread opened be
 screen. Moving by the keys glides there ([Keys](Keys#in-the-conversation-and-the-thread); F6 → Messages & media → Smooth
 scrolling); a glide under way goes on to the same message and line whatever comes in meanwhile.
 
+### Long messages and snippets
+
+A message whose text runs past 12 lines (code blocks and the text of attachments count; one hidden line is shown rather
+than cut) shows its first 12 and a dim "+N more lines · z to expand" under them. Its pictures, files, reactions,
+"Sent using" and reply count always show below. `z` on the selected message shows it whole, and `z` again cuts it; the
+view keeps the message's top where it is, so you read on downward, and ↑ / ↓ read through an expanded message that is
+taller than the view as they do any tall one. A collapsed one is a single step. F6 → Messages & media → Collapse long
+messages after sets the length (5 to 40 lines, or never). The Threads feed and Activity cut their own way.
+
+`z` also shows a snippet's text in place of its 5-line preview: the first time it is fetched ("loading…" meanwhile, a
+"could not load" row if it fails), then kept for the session, so cutting and showing it again is instant. In place it
+shows up to 500 lines, then "+N more lines · ␣o to view" for the snippet viewer, which shares the same text. What is
+expanded is kept while you stay: leaving the conversation (another one, or the Threads, Activity or Huddles view), or
+closing the thread, collapses it again. A search hit whose match lies in a message's hidden lines shows that message
+whole.
+
 The open conversation and thread (and the Threads feed, by its timer) are marked read only while the terminal window
 has focus. What comes while it does not stays unread until you are back. This needs a terminal that reports focus
 changes; in one that does not, what is on screen counts as read.
