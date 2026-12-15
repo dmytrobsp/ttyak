@@ -343,6 +343,12 @@ pub fn set_expand_key(key: String) {
     looks_changed();
 }
 
+/// How the notes that say more is left ("+N more lines") look: italic in the accent colour, which stays readable on
+/// the selection in every built-in theme.
+fn note_style() -> Style {
+    Style::default().fg(super::theme::p().accent).add_modifier(Modifier::ITALIC)
+}
+
 /// The note under a cut message: `hidden` lines left, dim, clipped to `width`.
 fn collapse_note(hidden: usize, key: &str, width: usize) -> Line<'static> {
     let word = match (hidden == 1, key.is_empty()) {
@@ -352,7 +358,7 @@ fn collapse_note(hidden: usize, key: &str, width: usize) -> Line<'static> {
         (false, true) => COLLAPSED_UNBOUND,
     };
     let note = super::i18n::tr(word).replace("{n}", &hidden.to_string()).replace("{key}", key);
-    Line::from(super::highlight::clip_spans(vec![Span::styled(note, Style::default().fg(super::theme::p().dim))], width))
+    Line::from(super::highlight::clip_spans(vec![Span::styled(note, note_style())], width))
 }
 
 impl MessagePane {
@@ -994,7 +1000,7 @@ const SNIPPET_EXPANDED: usize = 500;
 /// "+N more lines · ␣o to view" under a snippet's lines, dim, clipped.
 fn more_lines_note(more: u64, open_key: &str, width: usize) -> Line<'static> {
     let view = if open_key.is_empty() { String::new() } else { format!(" · {open_key} to view") };
-    let note = Span::styled(format!("+{more} more line{}{view}", if more == 1 { "" } else { "s" }), Style::default().fg(super::theme::p().dim));
+    let note = Span::styled(format!("+{more} more line{}{view}", if more == 1 { "" } else { "s" }), note_style());
     Line::from(super::highlight::clip_spans(vec![note], width.saturating_sub(2)))
 }
 
@@ -3905,5 +3911,48 @@ mod tests {
         let rows = d.draw();
         assert_eq!(row_of(&rows, "line 01"), Some(top), "the top stays on its row");
         assert!(row_of(&rows, "line 13").is_some() && row_of(&rows, "more lines").is_none(), "expanded: the hidden lines show, the note is gone");
+    }
+
+    /// Draw a pane over a message with 30 lines of text and a snippet of 40 (the first message selected, or the second):
+    /// the cells of the row that holds `note`, from its first character: (foreground, background, italic).
+    fn note_cells(note: &str, selected: bool) -> Vec<(ratatui::style::Color, ratatui::style::Color, bool)> {
+        let mut ws = Workspace::default();
+        ws.users.insert("U1".into(), slack_core::types::User { id: "U1".into(), name: "ann".into(), ..Default::default() });
+        let mut t = Timeline { loaded: true, ..Default::default() };
+        t.upsert(msg("1700000000.000000", "U1", &numbered_lines("line", 30)));
+        let file = File { id: "FNOTE".into(), name: "a.txt".into(), mode: "snippet".into(), filetype: "text".into(), preview: Some("one\ntwo".into()), lines: Some(40), ..Default::default() };
+        t.upsert(Message { files: vec![file], ..msg("1700000600.000000", "U1", "see") });
+        let media = Media::with(ratatui_image::picker::Picker::halfblocks());
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(50, 40)).unwrap();
+        let mut pane = picked(if selected { "1700000000.000000" } else { "1700000600.000000" });
+        terminal.draw(|f| pane.draw(f, f.area(), &Here::alone(&ws), "t", Some(&t), true, &media)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        for y in 0..buf.area.height {
+            let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+            if let Some(at) = row.find(note) {
+                let x0 = row[..at].chars().count() as u16;
+                return (x0..x0 + note.chars().count() as u16).map(|x| (buf[(x, y)].fg, buf[(x, y)].bg, buf[(x, y)].modifier.contains(Modifier::ITALIC))).collect();
+            }
+        }
+        panic!("{note:?} not drawn");
+    }
+
+    #[test]
+    fn the_notes_are_italic_in_the_accent_colour_on_every_theme_selected_or_not() {
+        for pal in crate::tui::theme::ALL {
+            crate::tui::theme::with_palette(pal, || {
+                for selected in [true, false] {
+                    for (note, what) in [("+18 more lines", "the collapse note"), ("+38 more lines", "the snippet's note")] {
+                        let cells = note_cells(note, selected);
+                        assert!(!cells.is_empty());
+                        for (fg, bg, italic) in cells {
+                            assert_eq!(fg, pal.accent, "{} {what} (selected {selected}): the accent", pal.name);
+                            assert_ne!(fg, bg, "{} {what} (selected {selected}): readable on its row", pal.name);
+                            assert!(italic, "{} {what} (selected {selected}): italic", pal.name);
+                        }
+                    }
+                }
+            });
+        }
     }
 }

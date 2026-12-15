@@ -163,7 +163,7 @@ fn block(here: &Here, e: &Entry, width: usize, replies_shown: usize, thumb_size:
     }
     // A long parent is cut (Enter opens the whole thread).
     if let Some(at) = lines_of(&owners, &e.root.ts).filter(|r| r.len() > ROOT_LINES + 1) {
-        replace(&mut lines, &mut owners, &mut slots, at.start + ROOT_LINES..at.end, Line::from(Span::styled(tr(CUT).into_owned(), dim)), Some(e.root.ts.clone()));
+        replace(&mut lines, &mut owners, &mut slots, at.start + ROOT_LINES..at.end, Line::from(Span::styled(tr(CUT).into_owned(), Style::default().fg(super::theme::p().accent).add_modifier(Modifier::ITALIC))), Some(e.root.ts.clone()));
     }
     // The "new" rule above the first unread reply.
     let mut unread_rows = 0..0;
@@ -478,6 +478,11 @@ mod tests {
         assert!(text[*root.last().unwrap()].contains("… more"), "the parent's last row says there is more: {text:#?}");
         assert!(!text.iter().any(|l| l.contains("line 30")));
         assert!(text.iter().any(|l| l.contains("reply 1")), "the reply follows");
+        // The note is italic in the accent colour (as the collapse notes), never dim.
+        let note = &lines[*root.last().unwrap()];
+        let pal = crate::tui::theme::p();
+        let span = note.spans.iter().find(|s| s.content.contains("more")).expect("the note");
+        assert!(span.style.fg == Some(pal.accent) && span.style.add_modifier.contains(ratatui::style::Modifier::ITALIC), "{note:?}");
     }
 
     #[test]
