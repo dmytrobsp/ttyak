@@ -130,13 +130,17 @@ pub struct Viewport<K> {
     /// The item and line at the target's top at the last resolve or frame (None: above every item), for
     /// [`Intent::Toggle`]: the item toggled changed height since, the lines above it did not.
     pin: (Option<K>, usize),
+    /// The items above and below the focus, and the target's anchor, at the last resolve or frame: where each falls
+    /// when its item goes.
+    focus_near: (Option<K>, Option<K>),
+    anchor_near: (Option<K>, Option<K>),
 }
 
 impl<K: Clone + PartialEq> Viewport<K> {
     /// A view at its newest (`bottom_anchored`) or at its top, with no focus.
     pub fn new(bottom_anchored: bool) -> Self {
         let target = if bottom_anchored { Pos::Following } else { Pos::Start };
-        Viewport { bottom: bottom_anchored, target, focus: None, intents: Vec::new(), glide: None, last_top: 0, pin: (None, 0) }
+        Viewport { bottom: bottom_anchored, target, focus: None, intents: Vec::new(), glide: None, last_top: 0, pin: (None, 0), focus_near: (None, None), anchor_near: (None, None) }
     }
 
     /// A cause to resolve at the next draw.
@@ -174,6 +178,7 @@ impl<K: Clone + PartialEq> Viewport<K> {
         let top = self.target_line(l);
         self.last_top = top;
         self.pin = self.pin_at(l, top);
+        self.remember(l);
         let left = self.glide.and_then(|g| g.left(now));
         if left.is_none() {
             self.glide = None;
@@ -187,6 +192,9 @@ impl<K: Clone + PartialEq> Viewport<K> {
     pub fn resolve(&mut self, l: &impl Layout<K>, now: Instant, smooth: bool) {
         if self.intents.is_empty() {
             return;
+        }
+        if self.intents.iter().any(|i| matches!(i, Intent::Relayout { .. })) {
+            self.repair(l);
         }
         let before = self.target_line(l);
         let left = self.glide.and_then(|g| g.left(now)).unwrap_or(0.0);
@@ -247,6 +255,7 @@ impl<K: Clone + PartialEq> Viewport<K> {
         let after = self.target_line(l);
         self.last_top = after;
         self.pin = self.pin_at(l, after);
+        self.remember(l);
         if after != before || snapped {
             let mut from_line = shown - after as f64;
             // A long jump: from one view short of the target.
@@ -255,6 +264,43 @@ impl<K: Clone + PartialEq> Viewport<K> {
                 from_line = page * from_line.signum();
             }
             self.glide = (smooth && from_line.abs() >= 0.5).then_some(Glide { from_line, start: now });
+        }
+    }
+
+    /// What changed took away the focus's item, or the target's anchor: the focus falls to the item that was above it,
+    /// else the one below, else none; the anchor to the end of the item above (at the bottom edge) or the start of the
+    /// one below (at the top edge), else the other, else the view's resting place. Nothing else moves.
+    fn repair(&mut self, l: &impl Layout<K>) {
+        let laid = |k: &Option<K>| k.clone().filter(|k| l.span(k).is_some());
+        if self.focus.as_ref().is_some_and(|f| l.span(f).is_none()) {
+            self.focus = laid(&self.focus_near.0).or_else(|| laid(&self.focus_near.1));
+        }
+        let Pos::At { item, edge, .. } = &self.target else { return };
+        if l.span(item).is_some() {
+            return;
+        }
+        let edge = *edge;
+        let (above, below) = (laid(&self.anchor_near.0), laid(&self.anchor_near.1));
+        let end = |k: K| {
+            let line = l.span(&k).map_or(0, |s| s.len().saturating_sub(1));
+            Pos::At { item: k, line, edge }
+        };
+        let start = |k: K| Pos::At { item: k, line: 0, edge };
+        let fell = match edge {
+            Edge::Bottom => above.map(end).or_else(|| below.map(start)),
+            Edge::Top => below.map(start).or_else(|| above.map(end)),
+        };
+        self.target = fell.unwrap_or(if self.bottom { Pos::Following } else { Pos::Start });
+    }
+
+    /// Note the neighbours of the focus and of the anchor, while they are laid out.
+    fn remember(&mut self, l: &impl Layout<K>) {
+        let near = |k: &K| (l.span(k).is_some()).then(|| (l.neighbour(k, -1), l.neighbour(k, 1)));
+        if let Some(near) = self.focus.as_ref().and_then(near) {
+            self.focus_near = near;
+        }
+        if let Some(near) = self.anchor_item().and_then(near) {
+            self.anchor_near = near;
         }
     }
 
@@ -910,5 +956,110 @@ mod tests {
         v.resolve(&l, start, true);
         assert_eq!((v.frame(&l, start), v.target_line(&l)), (10, 6));
         assert_eq!(v.frame(&l, start + GLIDE), 6);
+    }
+
+    #[test]
+    fn growth_elsewhere_keeps_target() {
+        // Ten five-line items (starts 0, 6, …, 54), gliding up to item 1.
+        let mut l = Fake::new(&[5; 10], 12);
+        let mut v = placed(&l, true, 30, Some(5));
+        let start = Instant::now();
+        v.push(Intent::Reveal(1, Edge::Top));
+        v.resolve(&l, start, true);
+        let target = v.target.clone();
+        let then = v.frame(&l, start + ms(80));
+        // Three items arrive above (18 lines: a history page), two below (new messages).
+        l.items.splice(0..0, [(100, 5), (101, 5), (102, 5)]);
+        l.items.extend([(103, 5), (104, 5)]);
+        v.push(Intent::Relayout { rewrap: false });
+        v.resolve(&l, start + ms(80), true);
+        assert_eq!(v.target, target, "the same item and line");
+        assert_eq!(v.frame(&l, start + ms(80)), then + 18, "drawn on the same line of the same item");
+        v.frame(&l, start + GLIDE - FRAME);
+        assert!(v.gliding(), "the glide goes on");
+        assert_eq!(v.frame(&l, start + GLIDE), 6 + 18);
+        assert!(!v.gliding());
+    }
+
+    #[test]
+    fn rewrap_snaps() {
+        let mut l = Fake::new(&[5; 10], 12);
+        let mut v = placed(&l, true, 30, Some(5));
+        let start = Instant::now();
+        v.push(Intent::Reveal(1, Edge::Top));
+        v.resolve(&l, start, true);
+        v.frame(&l, start + ms(48));
+        // The view got shorter (the composer grew).
+        l.height = 8;
+        v.push(Intent::Relayout { rewrap: true });
+        v.resolve(&l, start + ms(48), true);
+        assert!(!v.gliding());
+        assert_eq!(v.frame(&l, start + ms(48)), v.target_line(&l));
+    }
+
+    #[test]
+    fn focus_removed() {
+        // Five three-line items (starts 0, 4, 8, 12, 16); the view's bottom edge on line 1 of item 2, focused.
+        let mut l = Fake::new(&[3; 5], 6);
+        let mut v = placed(&l, true, 4, Some(2));
+        assert_eq!(v.target, Pos::At { item: 2, line: 1, edge: Edge::Bottom });
+        let start = Instant::now();
+        v.frame(&l, start);
+        let gone = |l: &mut Fake, keys: &[usize]| l.items.retain(|(k, _)| !keys.contains(k));
+        gone(&mut l, &[2]);
+        v.push(Intent::Relayout { rewrap: false });
+        v.resolve(&l, start, true);
+        assert_eq!(v.focus, Some(1), "the one above");
+        assert_eq!(v.target, Pos::At { item: 1, line: 2, edge: Edge::Bottom }, "the end of the one above");
+        assert!(!v.gliding());
+        assert_eq!(v.frame(&l, start), 1);
+        // The one above gone too: the one below.
+        gone(&mut l, &[0, 1]);
+        v.push(Intent::Relayout { rewrap: false });
+        v.resolve(&l, start, true);
+        assert_eq!((v.focus, &v.target), (Some(3), &Pos::At { item: 3, line: 0, edge: Edge::Bottom }));
+        v.frame(&l, start);
+        // Nothing left.
+        gone(&mut l, &[3, 4]);
+        v.push(Intent::Relayout { rewrap: false });
+        v.resolve(&l, start, true);
+        assert_eq!(v.frame(&l, start), 0);
+        assert_eq!((v.focus, &v.target), (None, &Pos::Following));
+        // Mid-glide (eight items, starts 0, 4, …, 28): the focused item and the anchor's item go; one glide, on to
+        // the end.
+        let mut l = Fake::new(&[3; 8], 6);
+        let mut v = placed(&l, true, 25, Some(7));
+        v.push(Intent::Reveal(5, Edge::Top));
+        v.resolve(&l, start, true);
+        assert_eq!((v.target_line(&l), v.target.clone()), (20, Pos::At { item: 6, line: 1, edge: Edge::Bottom }));
+        v.frame(&l, start + ms(80));
+        gone(&mut l, &[5, 6]);
+        v.push(Intent::Relayout { rewrap: false });
+        v.resolve(&l, start + ms(80), true);
+        assert_eq!(v.focus, Some(4), "the one above the focus");
+        assert_eq!(v.target, Pos::At { item: 7, line: 0, edge: Edge::Bottom }, "above the anchor went too: below");
+        let (target, goal) = (v.target.clone(), v.target_line(&l));
+        let mut was = v.frame(&l, start + ms(80)).abs_diff(goal);
+        for n in 6..=10u32 {
+            let at = v.frame(&l, start + FRAME * n);
+            assert!(at.abs_diff(goal) <= was && v.target == target, "frame {n}: {at}, {goal}");
+            was = at.abs_diff(goal);
+        }
+        assert_eq!((v.frame(&l, start + GLIDE), v.gliding()), (goal, false));
+    }
+
+    #[test]
+    fn following_stays_following() {
+        let mut l = Fake::new(&[1; 5], 4);
+        let mut v = Viewport::new(true);
+        let start = Instant::now();
+        assert_eq!(v.frame(&l, start), 5);
+        for n in 0..3 {
+            l.items.push((10 + n, 2));
+            v.push(Intent::Relayout { rewrap: false });
+            v.resolve(&l, start, true);
+            assert_eq!(v.frame(&l, start), l.total() - 4, "the newest shows");
+            assert_eq!(v.target, Pos::Following);
+        }
     }
 }
