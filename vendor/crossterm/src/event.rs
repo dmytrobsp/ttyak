@@ -948,7 +948,7 @@ bitflags! {
 
 /// Represents a key event.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, PartialOrd, Clone, Copy)]
+#[derive(Debug, Clone, Copy)] // ttyak: `PartialOrd` below, without the base-layout fields
 pub struct KeyEvent {
     /// The key itself.
     pub code: KeyCode,
@@ -1095,6 +1095,13 @@ impl PartialEq for KeyEvent {
 }
 
 impl Eq for KeyEvent {}
+
+// ttyak: as derived (field by field, in order), without the base-layout fields, like `PartialEq` and `Hash`.
+impl PartialOrd for KeyEvent {
+    fn partial_cmp(&self, other: &KeyEvent) -> Option<std::cmp::Ordering> {
+        (self.code, self.modifiers, self.kind, self.state).partial_cmp(&(other.code, other.modifiers, other.kind, other.state))
+    }
+}
 
 impl Hash for KeyEvent {
     fn hash<H: Hasher>(&self, hash_state: &mut H) {

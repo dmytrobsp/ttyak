@@ -56,8 +56,8 @@ as one event (Task 9 of 0.12.0).
 - Files: `.cargo-ok`, `.github/` and `.travis.yml` of the registry copy are left out, as for rtc-turn.
   `src/event.rs` and `parse.rs` keep their CRLF line endings, so a diff shows only the patch.
 - Nothing else in this part. The Windows backend never builds the new variants (its console events carry no side
-  buttons, no OSC), so this part leaves it unchanged (the base-layout key below changes it). ttyak's own tests are `the_mouses_side_buttons_go_back_and_forward` and
-  `the_mouses_buttons_10_and_11_do_nothing`.
+  buttons, no OSC), so this part leaves it unchanged (the base-layout key below changes it). ttyak's own tests are
+  `the_mouses_side_buttons_go_back_and_forward` and `the_mouses_buttons_10_and_11_do_nothing`.
 
 ## The base-layout key (0.13.0, #73)
 
@@ -70,7 +70,9 @@ US (PC-101) layout, `CSI 1081::113;5u`, and crossterm 0.29 threw it away. ttyak'
   crossterm-rs/crossterm#1074, open; issue #968, open) and `base_layout_shift: bool` (Shift was held: crossterm clears
   `SHIFT` when it puts the shifted key into `code`, so without it `Ctrl+Shift+й` could not be told from `Ctrl+й` by its
   base key). Both are `None`/`false` from every `KeyEvent::new*` and from `From<KeyCode>`, and both are left out of
-  `PartialEq` and `Hash` (as #1074 does), so every comparison of keys behaves as before. `with_base_layout_code(base,
+  `PartialEq` and `Hash` (as #1074 does), and out of `PartialOrd` too (written out by hand now, as derived but without
+  them), so every comparison of keys behaves as before. They do take part in serde's (de)serialising, under the
+  `serde` feature, which ttyak does not use. `with_base_layout_code(base,
   shift)` sets them (#1074 has the builder with one argument).
 - `parse_csi_u_encoded_key_code` (`src/event/sys/unix/parse.rs`) reads the alternate keys by position,
   `code[:shifted[:base]]`: the shifted field may be empty (`1081::113`, which used to lose the base) and is skipped
@@ -98,11 +100,20 @@ US (PC-101) layout, `CSI 1081::113;5u`, and crossterm 0.29 threw it away. ttyak'
   on a key that types nothing there comes with a control code or none, takes the `get_char_for_key` path and keeps its
   modifiers. (PR #937 instead adds an `ALTGR` modifier and keeps state between records.) Test:
   `altgr_text_is_a_printable_character_with_ctrl_and_alt`.
+- The Windows glue: `parse_key_event_record` finds the key's code as before and hands the rest to
+  `windows_key_event` (`pc101.rs`, built everywhere): the base key from the scan code unless `ENHANCED_KEY`, Shift
+  from `SHIFT_PRESSED`, AltGr text as text when the code is the record's own printable character. Tests:
+  `a_windows_record_becomes_a_key_event` (`pc101.rs`, runs anywhere) and, with synthetic `KEY_EVENT_RECORD`s through
+  `crossterm_winapi::InputRecord`, `altgr_text_and_the_base_key_from_console_records` (`windows/parse.rs`, Windows
+  only: German AltGr+q, Russian Ctrl+й, Shift+п, the keypad's `/`, an arrow).
 
 The crate is not a member of ttyak's workspace, so its own tests (which need dev-dependencies ttyak does
 not have) are not run by `cargo test`; run them from a copy outside the workspace: copy this folder to a scratch
 folder and run `cargo test --lib` there (and `cargo test` for the doc tests too: two of `src/lib.rs`'s examples,
 `event (line 273)` and `(line 314)`, fail to compile since `Event::Osc` was added, as their `match` does not cover it).
+The Windows backend's tests are built there with `cargo test --lib --no-run --target x86_64-pc-windows-gnu`; the
+test binary (`target/x86_64-pc-windows-gnu/debug/deps/crossterm-<hash>.exe`) runs in a Windows clone
+(`docs/agents/live-testing.md`, "Windows in a clone": push it, `exec` it; no account needed).
 
 ## When to drop it
 
@@ -110,5 +121,5 @@ When a crossterm release decodes SGR buttons 8 and 9 (with variants ttyak can ma
 `crates/ttyak/src/tui/event_loop.rs` if they are named differently), has an OSC event, the base-layout key (#1074;
 ttyak's `crates/ttyak/src/tui/layout.rs` reads `base_layout_code`, and needs "Shift was held" too, also on Windows)
 and AltGr text on Windows (#820). Then delete this folder and the `[patch.crates-io]` entry. Also when ttyak moves to
-a `ratatui` / `ratatui-image` that needs a newer crossterm: the patch then no longer applies (cargo warns that it is unused), so check whether that release
-has the fix, and if not, vendor and patch the new version the same way.
+a `ratatui` / `ratatui-image` that needs a newer crossterm: the patch then no longer applies (cargo warns that it is
+unused), so check whether that release has the fix, and if not, vendor and patch the new version the same way.

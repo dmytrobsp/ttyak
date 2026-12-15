@@ -3,7 +3,7 @@
 //! the key at a physical position in the standard PC-101 (US) layout, from its scan code (set 1, as Windows reports it
 //! in `KEY_EVENT_RECORD::wVirtualScanCode`), and what tells AltGr text from a Ctrl+Alt shortcut.
 
-use crate::event::KeyModifiers;
+use crate::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 /// The unshifted US character of the alphanumeric key with this scan code: the digit row (02–0D), the three letter
 /// rows (10–1B, 1E–29, 2B–35) and the ISO key next to the left Shift (56). `None` for every other key (Esc, the
@@ -35,10 +35,75 @@ pub fn altgr_text(modifiers: KeyModifiers, c: char) -> bool {
     modifiers.contains(KeyModifiers::CONTROL | KeyModifiers::ALT) && !c.is_control()
 }
 
+/// The key event of a Windows console key record, its `code` found: the base-layout key from `scan_code` (none for an
+/// extended key, `enhanced`), Shift as held, and AltGr text as text. `typed_char`: `code` is the record's own
+/// printable character (not one looked up for a control code): with Ctrl and Alt that is AltGr text, reported
+/// without them and without a base key (the key's US key is not what AltGr typed).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn windows_key_event(
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    kind: KeyEventKind,
+    scan_code: u16,
+    enhanced: bool,
+    shift: bool,
+    typed_char: bool,
+) -> KeyEvent {
+    let altgr = typed_char && matches!(code, KeyCode::Char(c) if altgr_text(modifiers, c));
+    let (modifiers, base) = if altgr {
+        (modifiers - (KeyModifiers::CONTROL | KeyModifiers::ALT), None)
+    } else if enhanced {
+        (modifiers, None)
+    } else {
+        (modifiers, pc101_us_key(scan_code).map(KeyCode::Char))
+    };
+    KeyEvent::new_with_kind(code, modifiers, kind).with_base_layout_code(base, shift)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{altgr_text, pc101_us_key};
-    use crate::event::KeyModifiers;
+    use super::{altgr_text, pc101_us_key, windows_key_event};
+    use crate::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+    #[test]
+    fn the_base_layout_fields_take_no_part_in_comparisons() {
+        let plain = KeyEvent::new(KeyCode::Char('й'), KeyModifiers::CONTROL);
+        let with_base = plain.with_base_layout_code(Some(KeyCode::Char('q')), true);
+        assert_eq!(plain, with_base);
+        assert_eq!(plain.partial_cmp(&with_base), Some(std::cmp::Ordering::Equal));
+        let other = KeyEvent::new(KeyCode::Char('я'), KeyModifiers::CONTROL);
+        assert_eq!(plain.partial_cmp(&other), Some(std::cmp::Ordering::Less), "ordered by the key as before");
+    }
+
+    #[test]
+    fn a_windows_record_becomes_a_key_event() {
+        let (press, ctrl, alt, shift) = (KeyEventKind::Press, KeyModifiers::CONTROL, KeyModifiers::ALT, KeyModifiers::SHIFT);
+        let base = |k: &KeyEvent| (k.base_layout_code, k.base_layout_shift);
+        // German AltGr+q: `@` with left Ctrl + right Alt, scan code of q: text, no base key.
+        let k = windows_key_event(KeyCode::Char('@'), ctrl | alt, press, 0x10, false, false, true);
+        assert_eq!(k, KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE));
+        assert_eq!(base(&k), (None, false));
+        // Polish AltGr+Shift+a: `Ą`, Shift kept.
+        let k = windows_key_event(KeyCode::Char('Ą'), ctrl | alt | shift, press, 0x1E, false, true, true);
+        assert_eq!((k.code, k.modifiers, k.base_layout_code), (KeyCode::Char('Ą'), shift, None));
+        // Russian Ctrl+й: a control code, its character looked up: Ctrl kept, base `q`.
+        let k = windows_key_event(KeyCode::Char('й'), ctrl, press, 0x10, false, false, false);
+        assert_eq!(k, KeyEvent::new(KeyCode::Char('й'), ctrl));
+        assert_eq!(base(&k), (Some(KeyCode::Char('q')), false));
+        // A Ctrl+Alt shortcut on a key that types nothing there (looked up as well) keeps Ctrl and Alt.
+        let k = windows_key_event(KeyCode::Char('q'), ctrl | alt, press, 0x10, false, false, false);
+        assert_eq!((k.modifiers, k.base_layout_code), (ctrl | alt, Some(KeyCode::Char('q'))));
+        // Plain Russian й and Shift+п: base `q`, base `g` with Shift.
+        let k = windows_key_event(KeyCode::Char('й'), KeyModifiers::NONE, press, 0x10, false, false, true);
+        assert_eq!(base(&k), (Some(KeyCode::Char('q')), false));
+        let k = windows_key_event(KeyCode::Char('П'), shift, press, 0x22, false, true, true);
+        assert_eq!((k.modifiers, base(&k)), (shift, (Some(KeyCode::Char('g')), true)));
+        // The keypad's `/` is an extended key with the scan code of `/`: no base key.
+        let k = windows_key_event(KeyCode::Char('/'), KeyModifiers::NONE, press, 0x35, true, false, true);
+        assert_eq!(base(&k), (None, false));
+        // A release keeps its kind.
+        assert_eq!(windows_key_event(KeyCode::Char('й'), KeyModifiers::NONE, KeyEventKind::Release, 0x10, false, false, true).kind, KeyEventKind::Release);
+    }
 
     #[test]
     fn altgr_text_is_a_printable_character_with_ctrl_and_alt() {
