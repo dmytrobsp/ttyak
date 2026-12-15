@@ -32,7 +32,7 @@ is `Space c x`; typed text stays as typed ([Keyboard layouts](Rebinding-keys#key
 |---|---|
 | ↑ ↓ / `k` `j`, Home End / `g` `G`, Ctrl+U / Ctrl+D | move, first / last, half a page — in the sidebar (PgUp PgDn from there scroll the conversation half a view, as from the composer); in the conversation and the thread as [below](#in-the-conversation-and-the-thread) |
 | the same in the Threads, Activity and Huddles views | ↑ ↓ the next item (one taller than the view: read on through it a quarter page at a time) · PgUp PgDn and Ctrl+U / Ctrl+D half a page, the selection staying while it shows · Shift+↑ / Shift+↓ a line · Home End the first / the last |
-| the same in the key list (F1), a snippet and Details (its lists and About) | ↑ ↓ and Shift+↑ / Shift+↓ a line · PgUp PgDn and Ctrl+U / Ctrl+D half a page · Home End the start / the end |
+| the same in the key list (F1), a snippet and Details (its lists and About) | ↑ ↓ a line (a row in Details' lists) · Shift+↑ / Shift+↓ a line · PgUp PgDn and Ctrl+U / Ctrl+D half a page · Home End the start / the end |
 | Tab / Shift+Tab | move between sidebar, messages, composer, thread, reply box |
 | Alt+↑ / Alt+↓ | previous / next conversation |
 | Alt+Shift+↑ / Alt+Shift+↓ | previous / next unread conversation (muted ones are skipped) |
