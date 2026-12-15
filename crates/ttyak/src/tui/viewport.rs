@@ -90,6 +90,9 @@ pub enum Intent<K> {
 ///   moving onto an item that is not there.
 /// - The build holds the target and the shown position (the target ± two views) and every item a pushed intent
 ///   names ([`Intent::Reveal`], [`Intent::Focus`], [`Intent::Toggle`]): the surface pushed them, so it knows them.
+/// - For [`Intent::Edge`], [`Intent::Newest`] and [`Intent::JumpNew`], the build reaches the end (or the new line)
+///   they go to: those intents go to an end of the build, and a later build beyond it does not move them on. So
+///   `more_above`/`more_below` then mean "not loaded", not merely "not built".
 /// - Lines above the first item (notes on top) count in `total`; positions in them are [`Pos::Start`].
 /// - A draw whose layout changed (items arrived, went, changed height, or the view's size changed) pushes
 ///   [`Intent::Relayout`] before the next resolve; until it is resolved, a target whose item is not laid out holds
@@ -121,8 +124,9 @@ pub trait Layout<K> {
     }
     /// The item that holds line `line`, or the one above it when the line is between items; None above the first.
     /// The viewport asks only when it has no laid-out item near the line (a view at its end or its top costs the
-    /// items on the view; a jump into the middle of a long layout costs the items between). The default walks from the
-    /// nearer end; a layout with many items overrides it with a binary search.
+    /// items on the view). The default walks from the nearer end, so a move into the middle of a long layout far from
+    /// both the anchor and the focus (a long `Lines` or `Half` jump) costs up to half the items: the message pane's
+    /// layout, and every layout over a few thousand items, overrides it with a binary search.
     fn item_at(&self, line: usize) -> Option<K> {
         if line.saturating_mul(2) >= self.total() {
             let mut cur = self.last()?;
@@ -253,6 +257,8 @@ impl<K: Clone + PartialEq> Viewport<K> {
 
     /// The last resolve reached the build's `Top` or `Bottom` (a step with nothing to step onto, or the target at that
     /// end) and the layout has more beyond it: the surface builds or loads more, then pushes [`Intent::Relayout`].
+    /// It stays until the next resolve that takes intents (a resolve with none returns at once), so it reads the same
+    /// on every draw in between: ask once and keep an in-flight flag of your own (as `maybe_load_older` does).
     pub fn wants_more(&self) -> Option<Edge> {
         self.more
     }
@@ -596,13 +602,14 @@ impl<K: Clone + PartialEq> Viewport<K> {
     }
 
     /// The position of a view whose top line is `top`: following at the end of a bottom-anchored view, at the start
-    /// at the top of a top-anchored one; else the item and line on its anchoring edge, or the line itself while that
-    /// edge is above the first item.
+    /// at the top of a top-anchored one (with nothing more above); else the item and line on its anchoring edge, or
+    /// the line itself while that edge is above the first item.
     fn anchor(&self, l: &impl Layout<K>, top: usize) -> Pos<K> {
         if self.bottom && top >= max_top(l) {
             return Pos::Following;
         }
-        if !self.bottom && top == 0 {
+        // At the start of everything only: with more above the build, the view stays on what it shows.
+        if !self.bottom && top == 0 && !l.more_above() {
             return Pos::Start { line: 0 };
         }
         let (edge, at) =
@@ -1485,6 +1492,18 @@ mod tests {
         l.more = (true, true);
         press(&mut v, &l, Intent::Step(1));
         assert_eq!(v.wants_more(), Some(Edge::Bottom));
+        // Review round 2, finding 2: a top-anchored view at the top of a build with more above stays on what it
+        // showed when more is built (it is not at the start of everything).
+        let mut l = Fake::new(&[], 6);
+        l.items = (10..20).map(|k| (k, 2)).collect();
+        l.more = (true, false);
+        let mut v = placed(&l, false, 0, Some(10));
+        assert_eq!(press(&mut v, &l, Intent::Step(-1)), (0, Some(10)));
+        assert_eq!(v.wants_more(), Some(Edge::Top));
+        l.items.splice(0..0, (5..10).map(|k| (k, 2)));
+        v.push(Intent::Relayout { rewrap: false });
+        v.resolve(&l, Instant::now(), false);
+        assert_eq!((v.target_line(&l), v.focus), (15, Some(10)), "item 10 still on the top row");
     }
 
     #[test]
