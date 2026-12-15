@@ -248,6 +248,10 @@ fn build(field: Field, _ws: &Workspace, keys: &Keymap, tr: &dyn Fn(&'static str)
         Field::SmoothScrolling => {
             b.text("The message panes glide to where a key takes them (the arrows, Ctrl+D/U, PgUp/PgDn, Home/End, a search hit), in a sixth of a second, instead of jumping there. The wheel and Shift+↑/↓ always move at once. Off, every move lands at once: for a slow connection (over SSH).");
         }
+        Field::CollapseLines => {
+            b.text("A message whose text is longer shows its first lines and \"+N more lines\" under them; the pictures, files, reactions and replies of the message stay in view. z (when the message is selected) shows it whole, and again cuts it. A snippet expands the same way, up to 500 lines. Never: no message is cut.").blank();
+            b.change("the next length");
+        }
         Field::SaveDir => {
             b.text("The folder a file is offered to be saved to first (~ is your home). Empty: your downloads folder. TTYAK_DOWNLOAD_DIR, when set, wins over this.").blank();
             b.change("type a folder, Enter again keeps it");
