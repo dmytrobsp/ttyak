@@ -92,8 +92,8 @@ bindings (the same keys, or one that starts the other) gives way to yours.
 - **The switch**: `shortcuts_by_position` at the top of `keys.toml`, or F6 → Keys → Shortcuts by key position. On by
   default; off, keys match by the character only (and Ctrl/Alt shortcuts then do nothing in a Cyrillic layout in
   terminals with the kitty keyboard protocol).
-- **Ctrl+Shift+letter** is a key of its own in terminals with the kitty keyboard protocol (`ctrl+shift+k` can be bound
-  apart from `ctrl+k`); elsewhere terminals send Ctrl+Shift+K as Ctrl+K.
+- **Ctrl+Shift+letter** is a key of its own (`ctrl+shift+k` can be bound apart from `ctrl+k`) in terminals with the
+  kitty keyboard protocol and on Windows; other terminals on Linux and macOS send Ctrl+Shift+K as Ctrl+K.
 - Other layouts (Belarusian, Apple's Ukrainian, Greek, …) are
   [#78](https://github.com/dmytrobsp/ttyak/issues/78). Something off:
   [Shortcuts do nothing in a Cyrillic layout](Troubleshooting#shortcuts-do-nothing-in-a-cyrillic-layout).
