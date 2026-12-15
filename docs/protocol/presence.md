@@ -110,7 +110,7 @@ Labels: OBSERVED (seen in code or docs), INFERRED.
    network drop may have let the user go away.
 3. **Not while manually away**: skip when the self user's manual presence is `away` (from `manual_presence_change`,
    and at start from the self member's `manual_presence` field — the client reads it off the member object; INFERRED
-   that ttyak's boot/`users.info` answer carries it, else `users.getPresence` → `manual_presence`). ttyak today folds manual and automatic presence into one bool
+   that ttyak's boot/`users.info` answer carries it, else `users.getPresence` → `manual_away`). ttyak today folds manual and automatic presence into one bool
    (`ws.presence`); a separate `manual_away` flag is needed, so that an *auto*-away (`presence_change away` for
    self) does not stop the tickles — that is exactly the state they must get out of. `/away` must stay away; `/active`
    (`users.setPresence auto`) clears the flag and the next tick (send one at once) makes the dot green.
@@ -128,19 +128,18 @@ Labels: OBSERVED (seen in code or docs), INFERRED.
   fire-and-forget as the web client's code says, and ttyak's code ignores replies (there are none to parse).
 - LIVE: `users.getPresence` for the own user carries these keys: `ok` (bool), `presence` (string, `active` or
   `away`), `online` (bool), `auto_away` (bool), `manual_away` (bool), `connection_count` (number). `manual_away` is
-  what ttyak reads at start for the manual-away flag. (A ctl connection that has ended is not counted: the check
+  what ttyak reads after each hello for the manual-away flag. (A ctl connection that has ended is not counted: the check
   ran after `listen` quit, `connection_count` 0, `online` false.)
 
 - LIVE (2026-12-15): `users.getPresence` also has `last_activity` (epoch seconds). With ttyak tickling every 60 s it
   advanced by about a minute at each tickle (and at a connection's start); pings do not move it. A manual `away`
   (`manual_away` true) stopped the tickles and `last_activity` stayed put; `/active` (`users.setPresence auto`) made
-  the user active again within seconds (`presence_change active` 45 s after `/away` in the check, at once after
-  `/active`). Idle for 26 minutes with pings only, a test user stayed active; on a real account, 145 minutes after
+  the user active again within seconds (the `presence_change active` came 45 s after `/away`, because `/active` was sent then, and at once after it). Idle for 26 minutes with pings only, a test user stayed active; on a real account, 145 minutes after
   the last connect, the user was `auto_away` with `last_activity` at that connect: only a connect or a tickle counts.
   A tickle on the `rtm.connect` fallback was sent every 60 s and kept the connection; the effect on `last_activity`
   there was not read.
 
-## Live check (to run with the test accounts, not done)
+## Live check (the plan; run 2026-12-14/15, the results are above)
 
 - A on ttyak (fake home, test profile, settings with sounds off), B on `ttyak ctl` watching presence: B's
   connection subscribes to A (`presence_sub` with A's id) and logs every `presence_change` for A with a timestamp,

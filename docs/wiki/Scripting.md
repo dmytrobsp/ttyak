@@ -20,7 +20,7 @@ named by their `ts`.
 | `react <channel> <ts> <emoji>`, `pin <channel> <ts> [--remove]` | add a reaction; pin or unpin |
 | `upload <channel> <path>` | upload a file (`--comment`, `--thread TS`, `--snippet LANG` for a text snippet) |
 | `typing <channel> [seconds]` | the typing indicator (in a thread with `--thread`) |
-| `listen [seconds]` | live events as they come (`--types`: only each event's type) |
+| `listen [seconds]` | live events as they come (`--types`: only each event's type; `--send JSON` sends one frame once connected, for research) |
 | `status` | what the running ttyak says, for bars (below) |
 | `check` | what this terminal and system offer, and what is missing (see [Requirements](Requirements)) |
 | `huddles` | the huddles happening now, `--recent` the latest ones you were in or missed, with ids shown as `C1`, `U1`, … |
@@ -32,7 +32,7 @@ named by their `ts`.
 
 And a few research probes that redact secrets: `api <method> [key=value…]` (any Web API method), `get <url> <out>`
 (a slack.com address downloaded with the session), `huddle-join`, `huddle-signal`, `huddle-leave` (a huddle's steps
-one by one) and `huddles --shape` (only the shape of Slack's answers).
+one by one) and `huddles --shape` (only the shape of Slack's answers) and `presence <user> [seconds] [--poll N]` (a person's presence over time, each line timed). A `ctl` connection never keeps you active: only the running ttyak does that.
 
 `status`, `check`, `theme-import` and the templates need no Slack session; the others use the profile's.
 

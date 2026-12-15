@@ -530,7 +530,7 @@ pub async fn run(profile: &str, team: Option<&str>, cmd: Ctl) -> Result<()> {
         }
         Ctl::Typing { channel, seconds, thread, web } => {
             let id = resolve_channel(&client, &channel).await?;
-            let mut rtm = slack_core::rtm::spawn(client.clone());
+            let mut rtm = slack_core::rtm::spawn_quiet(client.clone());
             // Wait for the socket before typing.
             while let Some(ev) = rtm.events.recv().await {
                 if matches!(ev, slack_core::rtm::RtmEvent::Connected(_)) {
@@ -650,7 +650,7 @@ pub async fn run(profile: &str, team: Option<&str>, cmd: Ctl) -> Result<()> {
             println!("{file_id}");
         }
         Ctl::Presence { user, seconds, poll } => {
-            let mut rtm = slack_core::rtm::spawn(client.clone());
+            let mut rtm = slack_core::rtm::spawn_quiet(client.clone());
             let stamp = || chrono::Local::now().format("%H:%M:%S").to_string();
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(seconds);
             let mut every = tokio::time::interval(std::time::Duration::from_secs(poll.max(1)));
@@ -677,7 +677,15 @@ pub async fn run(profile: &str, team: Option<&str>, cmd: Ctl) -> Result<()> {
             }
         }
         Ctl::Listen { seconds, types, follow, send } => {
-            let mut rtm = slack_core::rtm::spawn(client.clone());
+            // (Parsed once, before connecting: a frame is a JSON object.)
+            let send: Option<(String, serde_json::Value)> = match send {
+                Some(f) => match serde_json::from_str::<serde_json::Value>(&f) {
+                    Ok(v) if v.is_object() => Some((f, v)),
+                    _ => bail!("--send takes a JSON object"),
+                },
+                None => None,
+            };
+            let mut rtm = slack_core::rtm::spawn_quiet(client.clone());
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(seconds);
             loop {
                 tokio::select! {
@@ -689,9 +697,9 @@ pub async fn run(profile: &str, team: Option<&str>, cmd: Ctl) -> Result<()> {
                             if !follow.is_empty() {
                                 let _ = rtm.commands.send(slack_core::rtm::RtmCommand::UserChangeSub { users: follow.clone() });
                             }
-                            if let Some(frame) = &send {
-                                let _ = rtm.commands.send(slack_core::rtm::RtmCommand::Raw(serde_json::from_str(frame)?));
-                                println!("# sent {frame}");
+                            if let Some((text, frame)) = &send {
+                                let _ = rtm.commands.send(slack_core::rtm::RtmCommand::Raw(frame.clone()));
+                                println!("# sent {text}");
                             }
                         }
                         Some(other) => println!("# {other:?}"),
