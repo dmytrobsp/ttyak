@@ -2544,7 +2544,18 @@ impl App {
         }
         let pane = if w.in_thread { &self.thread_pane } else { &self.messages };
         let (here, width) = (super::applink::Here { ws: &self.ws, workspaces: &self.addresses, names: &self.workspaces, shown: self.workspace, authors: &self.authors, message: None, fold: Default::default() }, pane.area.width);
-        let Some(m) = self.find_message(&w.channel, &w.ts).filter(|_| width > 0) else { return };
+        let Some(m) = self.find_message(&w.channel, &w.ts) else {
+            // Not loaded, and no reply page (a thread's) is still on its way to it: gone. (A conversation's message is
+            // given up when its seek ends: `continue_seek`.)
+            let loaded = w.in_thread && self.thread.as_ref().and_then(|(c, t)| self.ws.threads.get(&super::state::thread_key(c, t))).is_some_and(|t| t.loaded);
+            if loaded {
+                self.match_wanted = None;
+            }
+            return;
+        };
+        if width == 0 {
+            return;
+        }
         let hidden = super::messages::match_under_cut(&here, m, width, &w.query);
         let Some(w) = self.match_wanted.take() else { return };
         if hidden {
@@ -2617,6 +2628,9 @@ impl App {
         match step {
             Seek::Done => {
                 (self.seeking, self.seek_unread) = (None, None);
+                if !found {
+                    self.end_match(&channel);
+                }
                 self.clear_seek_note();
                 if let Some(hit) = self.seek_hit.take() {
                     self.select_hit(hit);
@@ -2647,6 +2661,7 @@ impl App {
             Seek::Missing(note) => {
                 // A link's message was never selected: the conversation stays as it is.
                 (self.seeking, self.seek_hit) = (None, None);
+                self.end_match(&channel);
                 if self.seek_back.is_some() {
                     // (Its thread's reply is still looked for.)
                     self.land_nearest(&channel, &ts);
@@ -2658,6 +2673,13 @@ impl App {
             }
         }
         Some(step)
+    }
+
+    /// The seek in `channel` ended without the hit's message: its match is not waited for any more.
+    fn end_match(&mut self, channel: &str) {
+        if self.match_wanted.as_ref().is_some_and(|w| !w.in_thread && w.channel == channel) {
+            self.match_wanted = None;
+        }
     }
 
     /// A step back or forward still paging its conversation back to its message: given up (you did something), the
@@ -14263,10 +14285,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_hit_whose_message_never_loads_expands_nothing_later() {
+        use super::super::search::Hit;
+        let (mut app, _net) = with_channels(&["C1", "C2"]);
+        long_c1(&mut app, 20, 0);
+        drawn(&mut app);
+        app.open_hit(Hit { channel: "C2".into(), ts: top_ts(5), query: "needle".into(), ..Default::default() });
+        settle(&mut app, true);
+        // The history comes whole, without the message: the seek ends.
+        history_c2(&mut app);
+        let gone = app.ws.timelines.get_mut("C2").unwrap().messages.remove(4);
+        // (As the history's arrival does.)
+        app.continue_seek();
+        drawn(&mut app);
+        settle(&mut app, true);
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert!(app.match_wanted.is_none(), "the seek is over: the hit is not waited for any more");
+        // It turns up much later (paged back by hand): nothing expands.
+        app.ws.timelines.get_mut("C2").unwrap().upsert(gone);
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert!(app.messages.expanded.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_hit_on_a_thread_reply_whose_replies_come_later_expands_it() {
         use super::super::search::Hit;
         let (mut app, _net) = with_channels(&["C1"]);
         long_c1(&mut app, 20, 0);
+        app.ws.threads.clear();
         drawn(&mut app);
         app.open_hit(Hit { channel: "C1".into(), ts: reply_ts(1), thread_ts: Some(top_ts(1)), query: "needle".into(), ..Default::default() });
         settle(&mut app, true);

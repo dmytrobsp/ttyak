@@ -62,6 +62,7 @@ thread_local! {
 
 /// The theme, the time zone, the open key or the language changed: lines built before are built again.
 pub fn looks_changed() {
+    super::highlight::forget();
     #[cfg(not(test))]
     LOOK_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(test)]
@@ -967,8 +968,10 @@ pub fn match_under_cut(here: &Here, m: &Message, pane_width: u16, query: &str) -
     let (cut, whole) = (rows(super::applink::Fold { limit, ..Default::default() }), rows(Default::default()));
     // The cut rows are the first of the whole ones; then comes the note (which is no text of the message).
     let Some(kept) = cut.iter().zip(&whole).position(|(c, w)| c != w) else { return false };
+    // (The cut has the note and so one row more than the text rows it keeps are fewer than the whole's.)
+    let hidden = whole.len() + 1 - cut.len();
     let has = |rows: &[String]| rows.iter().any(|r| words.iter().any(|w| r.contains(w.as_str())));
-    !has(&cut[..kept]) && has(&whole)
+    !has(&cut[..kept]) && has(&whole[kept..kept + hidden])
 }
 
 /// The most lines of an expanded snippet shown in place (the viewer shows the rest).
@@ -3801,5 +3804,20 @@ mod tests {
         assert!(!match_under_cut(&here, &m, 60, "row"), "a word above the cut");
         assert!(!match_under_cut(&here, &m, 60, "more lines"), "the note's own words are not the message's");
         assert!(!match_under_cut(&here, &m, 60, "from:ann"), "modifiers are no words");
+        let with_file = Message { files: vec![File { id: "FN".into(), name: "needle.zip".into(), ..Default::default() }], ..msg("2.0", "U1", &text.replace("needle", "pin")) };
+        assert!(!match_under_cut(&here, &with_file, 60, "needle"), "a word shown in a file's name is not hidden");
+    }
+
+    #[test]
+    fn a_look_changed_highlights_the_expanded_text_again() {
+        let file = File { id: "FLC".into(), name: "a.rs".into(), mode: "snippet".into(), filetype: "rust".into(), ..Default::default() };
+        let plain = Style::default();
+        crate::tui::highlight::expanded(&file, "let a = 1;", plain);
+        let once = crate::tui::highlight::calls();
+        crate::tui::highlight::expanded(&file, "let a = 1;", plain);
+        assert_eq!(crate::tui::highlight::calls(), once, "kept");
+        looks_changed();
+        crate::tui::highlight::expanded(&file, "let a = 1;", plain);
+        assert_eq!(crate::tui::highlight::calls(), once + 1, "a theme edited under its name shows its new colours");
     }
 }

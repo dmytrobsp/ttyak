@@ -25,32 +25,62 @@ pub fn warm_up() {
     LazyLock::force(&THEMES);
 }
 
+type Lines = Vec<Vec<Span<'static>>>;
+/// Highlighted lines held with the colours' generation and the text's length.
+static PREVIEWS: LazyLock<std::sync::Mutex<std::collections::HashMap<String, (u64, usize, Lines)>>> = LazyLock::new(Default::default);
+static EXPANDED: LazyLock<std::sync::Mutex<std::collections::HashMap<String, (u64, usize, Lines)>>> = LazyLock::new(Default::default);
+
+/// The colours' generation (tests: each test's thread its own, as with the look's).
+#[cfg(not(test))]
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+thread_local! {
+    static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn generation() -> u64 {
+    #[cfg(not(test))]
+    return GENERATION.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    GENERATION.with(|n| n.get())
+}
+
+/// The colours changed (a theme edited under its name): what was highlighted is highlighted again.
+pub fn forget() {
+    #[cfg(not(test))]
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    GENERATION.with(|n| n.set(n.get() + 1));
+}
+
+/// `make`'s lines kept in `cache` under `key`, made again when the colours' generation or the text's length `len` differ.
+fn kept(cache: &std::sync::Mutex<std::collections::HashMap<String, (u64, usize, Lines)>>, key: String, len: usize, make: impl FnOnce() -> Lines) -> Lines {
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let held = cache.entry(key).or_insert_with(|| (u64::MAX, 0, vec![]));
+    if (held.0, held.1) != (generation(), len) {
+        *held = (generation(), len, make());
+    }
+    held.2.clone()
+}
+
 /// Highlighted preview lines of a snippet file, computed once per file.
 pub fn preview(file: &slack_core::types::File, plain: Style) -> Vec<Vec<Span<'static>>> {
-    static CACHE: LazyLock<std::sync::Mutex<std::collections::HashMap<String, Vec<Vec<Span<'static>>>>>> = LazyLock::new(Default::default);
-    let make = || highlight(file.preview.as_deref().unwrap_or_default(), &[&file.title, &file.name], &file.filetype, plain);
+    let text = file.preview.as_deref().unwrap_or_default();
+    let make = || highlight(text, &[&file.title, &file.name], &file.filetype, plain);
     if file.id.is_empty() {
         return make();
     }
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.entry(format!("{}/{}", super::theme::p().name, file.id)).or_insert_with(make).clone()
+    kept(&PREVIEWS, format!("{}/{}", super::theme::p().name, file.id), text.len(), make)
 }
 
 /// [`highlight`] of the text `text` of snippet file `file`, computed once per theme and file (again when the text
 /// is another: a fetch after an error).
 pub fn expanded(file: &slack_core::types::File, text: &str, plain: Style) -> Vec<Vec<Span<'static>>> {
-    type Held = (usize, Vec<Vec<Span<'static>>>);
-    static CACHE: LazyLock<std::sync::Mutex<std::collections::HashMap<String, Held>>> = LazyLock::new(Default::default);
     let make = || highlight(text, &[&file.title, &file.name], &file.filetype, plain);
     if file.id.is_empty() {
         return make();
     }
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let held = cache.entry(format!("{}/{}", super::theme::p().name, file.id)).or_insert_with(|| (usize::MAX, vec![]));
-    if held.0 != text.len() {
-        *held = (text.len(), make());
-    }
-    held.1.clone()
+    kept(&EXPANDED, format!("{}/{}", super::theme::p().name, file.id), text.len(), make)
 }
 
 // How many times this thread highlighted (tests).
