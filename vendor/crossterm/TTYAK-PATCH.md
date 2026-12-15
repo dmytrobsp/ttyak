@@ -55,8 +55,8 @@ as one event (Task 9 of 0.12.0).
   without it every ttyak build would warn. Left the code as published.
 - Files: `.cargo-ok`, `.github/` and `.travis.yml` of the registry copy are left out, as for rtc-turn.
   `src/event.rs` and `parse.rs` keep their CRLF line endings, so a diff shows only the patch.
-- Nothing else. The Windows backend never builds the new variants (its console events carry no side
-  buttons, no OSC), so it compiles unchanged. ttyak's own tests are `the_mouses_side_buttons_go_back_and_forward` and
+- Nothing else in this part. The Windows backend never builds the new variants (its console events carry no side
+  buttons, no OSC), so this part leaves it unchanged (the base-layout key below changes it). ttyak's own tests are `the_mouses_side_buttons_go_back_and_forward` and
   `the_mouses_buttons_10_and_11_do_nothing`.
 
 ## The base-layout key (0.13.0, #73)
@@ -76,6 +76,8 @@ US (PC-101) layout, `CSI 1081::113;5u`, and crossterm 0.29 threw it away. ttyak'
   `code[:shifted[:base]]`: the shifted field may be empty (`1081::113`, which used to lose the base) and is skipped
   whether or not Shift is down. The shifted key still replaces `code` only with Shift down, as before. The base key is
   a functional key (by the same table as the code) or a character.
+- ttyak asks the terminal for flags 1|4 (`crates/ttyak/src/tui/terminal.rs`) and builds its candidate keys from the
+  two fields (`crates/ttyak/src/tui/layout.rs`).
 - Unit tests: `test_parse_csi_u_keeps_the_base_layout_key` (`CSI 1081::113;5u`, `CSI 1081:1049:113;6u`,
   `CSI 1081::113;3u`), `test_parse_csi_u_without_a_base_layout_key` (`CSI 97;5u`, `CSI 1081;5u`, `CSI 97:65;6u`).
 - Windows: `parse_key_event_record` (`src/event/sys/windows/parse.rs`) fills the same two fields from the console
@@ -85,7 +87,8 @@ US (PC-101) layout, `CSI 1081::113;5u`, and crossterm 0.29 threw it away. ttyak'
   Terminal computes its own kitty base key, `getKittyUSBaseKey`). Alt codes and surrogate pairs get none.
 - `pc101_us_key(scan_code) -> Option<char>` (new file `src/event/sys/pc101.rs`, a `pub(crate)` module of Windows key
   helpers compiled on every platform, so their tests run on Linux): the unshifted US key of scan codes 02–0D, 10–1B,
-  1E–29, 2B–35 and 56 (the ISO key, `\`); `None` for the rest. Tests: `scan_codes_give_the_us_key_at_that_position`, `every_row_in_full`.
+  1E–29, 2B–35 and 56 (the ISO key, `\`); `None` for the rest. Tests: `scan_codes_give_the_us_key_at_that_position`,
+  `every_row_in_full`.
 - `get_char_for_key`: `let mut utf16_buf = [0u16, 16];` was a 2-element array; now `[0u16; 16]` (upstream #1092).
 - AltGr on Windows (ttyak #76, upstream issue #820 and its open PR #937): Windows reports AltGr as left Ctrl + right
   Alt, so German AltGr+q came as `@` with Ctrl and Alt, which an application takes for a shortcut and never types.
@@ -104,8 +107,8 @@ folder and run `cargo test --lib` there (and `cargo test` for the doc tests too:
 ## When to drop it
 
 When a crossterm release decodes SGR buttons 8 and 9 (with variants ttyak can match; adjust
-`crates/ttyak/src/tui/event_loop.rs` if they are named differently). Then delete this folder and the
-`[patch.crates-io]` entry — once the release also has the base-layout key (#1074; ttyak's `layout.rs` reads
-`base_layout_code`, and needs "Shift was held" too) and an OSC event, or ttyak no longer needs them. Also when ttyak moves to a `ratatui` / `ratatui-image` that needs a newer
-crossterm: the patch then no longer applies (cargo warns that it is unused), so check whether that release
+`crates/ttyak/src/tui/event_loop.rs` if they are named differently), has an OSC event, the base-layout key (#1074;
+ttyak's `crates/ttyak/src/tui/layout.rs` reads `base_layout_code`, and needs "Shift was held" too, also on Windows)
+and AltGr text on Windows (#820). Then delete this folder and the `[patch.crates-io]` entry. Also when ttyak moves to
+a `ratatui` / `ratatui-image` that needs a newer crossterm: the patch then no longer applies (cargo warns that it is unused), so check whether that release
 has the fix, and if not, vendor and patch the new version the same way.

@@ -174,6 +174,22 @@ ttyak.
 **What to do:** rebind `insert_leader` in F6 → Keys. More: [Keys](Keys#modes-and-the-leader),
 [Rebinding keys](Rebinding-keys#when-a-binding-does-not-work).
 
+## Shortcuts do nothing in a Cyrillic layout
+
+**What you see:** with a Russian or Ukrainian layout active, a shortcut does nothing, a Ctrl key types a letter, or two
+keys seem swapped.
+
+**Why:** shortcuts by key position ([Keyboard layouts](Rebinding-keys#keyboard-layouts)) may be switched off
+(`shortcuts_by_position = false`). With only a Cyrillic layout in the system's list (no Latin one), some terminals
+(foot, Alacritty, GNOME Terminal, xterm) drop Ctrl and send Ctrl+й as a plain `й`. foot reports the key's position only
+when the first layout in the list is Latin (`us,ua`, not `ua,us`); ttyak then falls back to its table, which knows the
+Russian and Ukrainian PC layouts only. Apple's own "Ukrainian" layout on macOS has `и` and `і` swapped compared with
+"Ukrainian – PC": in Terminal.app the US `s` and `b` keys come out swapped. Phonetic layouts put letters elsewhere:
+plain letters follow the ЙЦУКЕН table there.
+
+**What to do:** turn it on in F6 → Keys → Shortcuts by key position; keep a Latin layout in the system's list (first,
+for foot); on macOS choose "Ukrainian – PC". More: [Rebinding keys](Rebinding-keys#keyboard-layouts).
+
 ## keys.toml or settings.toml is ignored
 
 **What you see:** a key you bound does nothing, or a setting you wrote by hand has no effect; the status line names a
