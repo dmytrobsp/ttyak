@@ -523,15 +523,19 @@ impl Threads {
             self.selected = Some((channel.clone(), ts.clone()));
             self.view.push(Intent::Reveal((channel, ts), Edge::Top));
         }
-        if self.selected.as_ref().is_none_or(|s| !self.order.contains(s)) {
+        // (None yet: the first. One gone from the feed falls to its neighbour when the change is resolved.)
+        if self.selected.is_none() {
             self.selected = self.order.first().cloned();
         }
         let feed = &self.feed;
         let height = inner.height as usize;
         let more = usize::from(self.loading);
         let total = feed.lines.len() + more;
-        // Each message's lines (a thread's header, the rows between: none's).
-        let layout = ListLayout::from_owners(&feed.owners, more, height);
+        // Each message's lines (a thread's header, the rows between: none's); a thread's header goes with its parent.
+        let mut layout = ListLayout::from_owners(&feed.owners, more, height);
+        for b in &feed.blocks {
+            layout.header(b.rows.start);
+        }
         // The intents since the last draw, once; then only the line drawn at the top.
         // (No room at all leaves `total` one past the lines: start at most at their end.)
         let start = self.view.top(layout, inner.width as usize, &mut self.selected).min(feed.lines.len());
@@ -762,7 +766,8 @@ pub(super) fn keys_and_changes_on_tall<L>(list: &mut L, mut act: impl FnMut(&mut
 /// `list` selected, its start on screen (`act` as in [`wheel_through_tall`]): ↓ onto it (from the one before) shows its
 /// first line (`first`); wheeled `to_end` lines on (its start off screen, its end on), ↓ goes to the next one and ↑
 /// comes back onto it from its end (never its first line); then a re-wrap and an arrival leave the view and the
-/// selection: the same top row (the bottom row, `bottom_anchored`) and the same screen after the arrival.
+/// selection: the same top row (the bottom row, `bottom_anchored`) and the same screen after the arrival; then ↑ walks
+/// back through it to its first line.
 #[cfg(test)]
 pub(super) fn steps_and_changes_on_tall<L>(list: &mut L, mut act: impl FnMut(&mut L, Act) -> OnScreen, first: &str, to_end: isize, bottom_anchored: bool) {
     let shows_first = |seen: &OnScreen| seen.text.iter().any(|l| l.contains(first));
@@ -780,6 +785,22 @@ pub(super) fn steps_and_changes_on_tall<L>(list: &mut L, mut act: impl FnMut(&mu
     assert_eq!((after.tall_selected, edge(&after)), (true, edge(&before)), "a re-wrap leaves the view\n{}", after.text.join("\n"));
     let again = act(list, Act::Arrive);
     assert_eq!((again.tall_selected, &again.text), (true, &after.text), "an arrival leaves the view");
+    // Back up through it, its start above the view: each ↑ walks at most a quarter view (and the peek past its start),
+    // the focus staying on it, until its start shows; the next ↑ goes on to the one above.
+    let (mut was, mut walks) = (again, 0);
+    loop {
+        let seen = act(list, Act::Key(-1));
+        if !seen.tall_selected {
+            break;
+        }
+        let (a, b, h) = (was.top.unwrap_or(0), seen.top.unwrap_or(0), seen.text.len());
+        assert!(b < a && a - b <= (h / 4).max(1) + super::viewport::PEEK, "↑ walks through it: {a} → {b}\n{}", seen.text.join("\n"));
+        walks += 1;
+        assert!(walks < 100, "a walk that ends");
+        was = seen;
+    }
+    // (Its first line shows then, `PEEK` lines under the top: the core's walk tests hold the exact stop.)
+    assert!(walks > 0 && was.tall_shown, "walked back through it\n{}", was.text.join("\n"));
 }
 
 #[cfg(test)]
@@ -1302,6 +1323,37 @@ mod tests {
     }
 
     #[test]
+    fn growth_above_the_selection_never_moves_it() {
+        // Not a scroll: a live reply, replies fetched, a pill row, an edit in a block above the selection.
+        let mut t = Threads::default();
+        t.add_page((1..=12).map(|n| thread(n, false)).collect(), false);
+        drawn(&mut t);
+        let row_of = |t: &Threads| t.rows.iter().position(|r| r.as_ref() == t.selected.as_ref());
+        while row_of(&t).is_none_or(|row| row < 25) {
+            t.move_by(1);
+            drawn(&mut t);
+        }
+        let (sel, at) = (t.selected.clone(), row_of(&t));
+        let check = |t: &mut Threads, what: &str| {
+            drawn(t);
+            assert_eq!(t.selected, sel, "{what}: the same message selected");
+            assert_eq!(t.rows.iter().position(|r| r.as_ref() == t.selected.as_ref()), at, "{what}: on its row");
+        };
+        assert!(t.add_reply("C1", &reply(1, 3), true));
+        check(&mut t, "a live reply above");
+        t.merge_replies("C1", "2.000100", vec![reply(2, 4), reply(2, 5)]);
+        check(&mut t, "replies fetched above");
+        for m in t.copies_mut("C1", "1.000100") {
+            m.reactions.push(slack_core::types::Reaction { name: "eyes".into(), users: vec!["U2".into()], count: 1 });
+        }
+        check(&mut t, "a pill row above");
+        for m in t.copies_mut("C1", "2.000100") {
+            m.text = "parent 2\nnow\nfour\nlines".into();
+        }
+        check(&mut t, "an edit above");
+    }
+
+    #[test]
     fn growth_above_the_view_never_moves_it() {
         // Not a scroll: a live reply, replies fetched, a pill row, an edit in a block above the view.
         let mut t = Threads::default();
@@ -1332,6 +1384,30 @@ mod tests {
             m.text = "parent 2\nnow\nfour\nlines".into();
         }
         check(&mut t, "an edit above");
+    }
+
+    #[test]
+    fn up_onto_a_parent_shows_its_thread_header() {
+        // (Review 1: ↑ onto a parent above the view showed the parent and left its thread's header — where it is — hidden.)
+        let mut t = Threads::default();
+        t.add_page((1..=12).map(|n| thread(n, false)).collect(), false);
+        drawn(&mut t);
+        // Scrolled until a reply is on the top row (its thread's header and parent above the view); the reply selected.
+        for _ in 0..200 {
+            if t.visible.start > 10 && t.rows.first().cloned().flatten().is_some_and(|(_, ts)| ts.ends_with("000200")) {
+                break;
+            }
+            t.scroll_by(1);
+            drawn(&mut t);
+        }
+        let reply = t.rows[0].clone().expect("a reply on the top row");
+        t.selected = Some(reply.clone());
+        drawn(&mut t);
+        t.move_by(-1);
+        drawn(&mut t);
+        let parent = (reply.0.clone(), reply.1.replace("000200", "000100"));
+        assert_eq!(t.selected, Some(parent.clone()), "its parent");
+        assert_eq!((t.thread_at(t.list.x + 5, t.list.y), t.message_at(t.list.x + 5, t.list.y + 1)), (Some(parent.clone()), Some(parent)), "the thread's header on the top row, then the parent");
     }
 
     #[test]

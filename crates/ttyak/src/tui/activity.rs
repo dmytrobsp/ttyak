@@ -498,9 +498,10 @@ impl Activity {
     /// Show only the unread items, or all again; the selection stays on a shown item (the next one, else the one before).
     pub fn toggle_unread(&mut self) {
         self.dirty = true;
+        let was = self.selected_key();
         self.unread_only = !self.unread_only;
         self.acted();
-        self.keep_selection_shown();
+        self.keep_selection_shown(was);
     }
 
     /// You acted in the view: what stopped the list loading by itself (a failed page, [`AUTO_PAGES`], a page with nothing
@@ -514,13 +515,19 @@ impl Activity {
         self.cursor.is_some() && (self.auto_pages >= AUTO_PAGES || self.stuck)
     }
 
-    fn keep_selection_shown(&mut self) {
+    /// The selected item's key.
+    fn selected_key(&self) -> Option<String> {
+        self.selected_item().map(|it| it.key.clone())
+    }
+
+    /// The selection on a shown item; shown at the next draw (from its top: it has nothing to be entered from) when it
+    /// is another item than `was` (the one selected before the list changed). The same item stays where it is.
+    fn keep_selection_shown(&mut self, was: Option<String>) {
         let shown = self.visible();
         if !shown.contains(&self.selected) {
             self.selected = shown.iter().copied().find(|&n| n > self.selected).or(shown.iter().copied().rev().find(|&n| n < self.selected)).unwrap_or(0);
         }
-        // Shown at the next draw (from its top: it has nothing to be entered from).
-        if let Some(key) = self.selected_item().map(|it| it.key.clone()) {
+        if let Some(key) = self.selected_key().filter(|k| was.as_ref() != Some(k)) {
             self.view.push(Intent::Reveal(key, Edge::Top));
         }
     }
@@ -538,7 +545,8 @@ impl Activity {
         (self.failed, self.hover, self.at_end) = (None, None, false);
         self.acted();
         self.cursors.clear();
-        self.keep_selection_shown();
+        let was = self.selected_key();
+        self.keep_selection_shown(was);
     }
 
     /// Tab `tab`'s first page came (`cursor`: where the next one starts): shown if it is the tab shown (the selected
@@ -550,14 +558,15 @@ impl Activity {
             (kept.items, kept.cursor, kept.loading) = (Some(items), cursor, false);
             return;
         }
-        let key = self.selected_item().map(|it| it.key.clone()).or(self.want.clone());
+        let was = self.selected_key();
+        let key = was.clone().or(self.want.clone());
         self.selected = key.and_then(|k| items.iter().position(|it| it.key == k)).unwrap_or(0);
         if self.want.as_ref().is_some_and(|w| items.iter().any(|it| it.key == *w)) {
             self.want = None;
         }
         (self.items, self.failed, self.page_error, self.cursor, self.loading, self.stuck) = (Some(items), None, None, cursor, false, false);
         self.cursors.clear();
-        self.keep_selection_shown();
+        self.keep_selection_shown(was);
     }
 
     /// The next page of tab `tab` came: its items not listed yet go at the end (none asked for — the list was loaded
@@ -587,14 +596,15 @@ impl Activity {
             self.stuck = true;
         }
         // (Filtered with none shown before: the selection onto the first one shown now.)
+        let was = self.selected_key();
         if tab == self.tab && !self.visible().contains(&self.selected) {
-            self.keep_selection_shown();
+            self.keep_selection_shown(was.clone());
         }
         // The item a step lands on, on this page.
         let found = self.want.as_ref().filter(|_| tab == self.tab).and_then(|w| self.items.as_ref()?.iter().position(|it| it.key == *w));
         if let Some(n) = found {
             (self.selected, self.want) = (n, None);
-            self.keep_selection_shown();
+            self.keep_selection_shown(was);
         }
     }
 
@@ -644,8 +654,9 @@ impl Activity {
     fn reselect(&mut self, key: Option<String>) {
         let len = self.items.as_ref().map_or(0, Vec::len);
         let at = key.and_then(|k| self.items.as_ref()?.iter().position(|i| i.key == k));
+        let was = at.is_some().then(|| self.items.as_ref().and_then(|i| i.get(at?)).map(|it| it.key.clone())).flatten();
         self.selected = at.unwrap_or(self.selected.min(len.saturating_sub(1)));
-        self.keep_selection_shown();
+        self.keep_selection_shown(was);
     }
 
     /// A page could not be loaded: what is listed stays (the next one is asked for again when the end comes).
@@ -826,7 +837,11 @@ impl Activity {
         // Each item's lines, by its key (a date header, the rows between: none's).
         let all = self.items.as_deref().unwrap_or_default();
         let keys: Vec<Option<String>> = owners.iter().map(|o| o.map(|n| all[n].key.clone())).collect();
-        let layout = ListLayout::from_owners(&keys, more, height);
+        let mut layout = ListLayout::from_owners(&keys, more, height);
+        // A day's header goes with the item under it.
+        for &h in &built.headers {
+            layout.header(h);
+        }
         // The intents since the last draw, once; then only the line drawn at the top.
         let mut key = self.selected_item().map(|it| it.key.clone());
         // (No room at all leaves `total` one past the lines: start at most at their end.)
@@ -2067,6 +2082,36 @@ mod tests {
     }
 
     #[test]
+    fn growth_above_the_selection_never_moves_it() {
+        // Not a scroll: an item's message coming in, then a pill row on it, above the selection.
+        let ws = ws();
+        let media = super::super::media::Media::with(ratatui_image::picker::Picker::halfblocks());
+        let it = |key: &str| item(key, Kind::Mention("at_user".into()), "C1", key, None, false, noon(0));
+        let mut a = Activity::default();
+        a.set_items(Tab::All, (1..=40).map(|n| it(&n.to_string())).collect(), None);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        let mut draw = |a: &mut Activity| {
+            terminal.draw(|f| a.draw(f, f.area(), &Here::alone(&ws), true, &media)).unwrap();
+        };
+        draw(&mut a);
+        let row_of = |a: &Activity| a.rows.iter().position(|r| *r == Some(a.selected));
+        while row_of(&a).is_none_or(|row| row < 24) {
+            a.move_by(1);
+            draw(&mut a);
+        }
+        let (sel, at) = (a.selected, row_of(&a));
+        let top = a.items.as_ref().unwrap()[a.shown[0]].message_key();
+        a.add_message(top.clone(), Some(Message { ts: top.1.clone(), user: Some("U2".into()), text: "one\ntwo\nthree".into(), ..Default::default() }));
+        draw(&mut a);
+        assert_eq!((a.selected, row_of(&a)), (sel, at), "its message came in above: the same item, on its row");
+        for m in a.copies_mut(&top.0, &top.1) {
+            m.reactions.push(slack_core::types::Reaction { name: "eyes".into(), users: vec!["U2".into()], count: 1 });
+        }
+        draw(&mut a);
+        assert_eq!((a.selected, row_of(&a)), (sel, at), "a pill row above");
+    }
+
+    #[test]
     fn growth_above_the_view_never_moves_it() {
         // Not a scroll: an item's message coming in, then a pill row on it, above the view.
         let ws = ws();
@@ -2095,6 +2140,89 @@ mod tests {
         }
         draw(&mut a);
         assert_eq!((a.selected, row_of(&a), &a.rows), (sel, at, &rows), "a pill row above");
+    }
+
+    #[test]
+    fn a_change_elsewhere_never_moves_the_view() {
+        // (Review 1: every live change showed the selection again: walking through a tall item, the view jumped back to
+        // its start.)
+        let ws = ws();
+        let media = super::super::media::Media::with(ratatui_image::picker::Picker::halfblocks());
+        let it = |key: &str| Item { ty: "at_user".into(), ..item(key, Kind::Mention("at_user".into()), "C1", key, None, false, noon(0)) };
+        let mut a = Activity::default();
+        a.set_items(Tab::All, (1..=20).map(|n| it(&n.to_string())).collect(), None);
+        let key = a.items.as_ref().unwrap()[2].message_key();
+        a.add_message(key.clone(), Some(Message { ts: key.1.clone(), user: Some("U2".into()), text: super::super::threads::tall_text(), ..Default::default() }));
+        // (A view of four rows: the item is taller.)
+        let draw = |a: &mut Activity| {
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 7)).unwrap();
+            terminal.draw(|f| a.draw(f, f.area(), &Here::alone(&ws), true, &media)).unwrap();
+            (a.view.drawn(), a.rows.clone())
+        };
+        draw(&mut a);
+        a.selected = 2;
+        let tall = a.items.as_ref().unwrap()[2].key.clone();
+        a.view.push(Intent::Reveal(tall, Edge::Bottom));
+        let before = draw(&mut a);
+        assert!(before.1.contains(&Some(2)) && before.1[0] == Some(2), "its end on the view, its start above");
+        // An item far below is read elsewhere (Slack pushes it again): nothing on the view moves.
+        let mut read = it("15");
+        read.unread = true;
+        a.upsert(read);
+        assert_eq!((draw(&mut a), a.selected), (before, 2), "the view stays where it was");
+    }
+
+    #[test]
+    fn arrivals_above_keep_the_selection_on_its_row() {
+        // New items at the top of the list while you read further down: the selection stays on its row.
+        let ws = ws();
+        let media = super::super::media::Media::with(ratatui_image::picker::Picker::halfblocks());
+        let it = |key: &str, when: f64| Item { ty: "at_user".into(), ..item(key, Kind::Mention("at_user".into()), "C1", key, None, false, when) };
+        let mut a = Activity::default();
+        a.set_items(Tab::All, (1..=40).map(|n| it(&n.to_string(), noon(0))).collect(), None);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        let mut draw = |a: &mut Activity| {
+            terminal.draw(|f| a.draw(f, f.area(), &Here::alone(&ws), true, &media)).unwrap();
+        };
+        draw(&mut a);
+        let row_of = |a: &Activity| a.rows.iter().position(|r| *r == Some(a.selected));
+        while row_of(&a).is_none_or(|row| row < 13) {
+            a.move_by(1);
+            draw(&mut a);
+        }
+        let (key, at) = (a.selected_item().unwrap().key.clone(), row_of(&a));
+        for n in 0..3 {
+            a.upsert(it(&format!("new{n}"), noon(0) + 100.0 + n as f64));
+        }
+        draw(&mut a);
+        assert_eq!((a.selected_item().unwrap().key.clone(), row_of(&a)), (key, at), "the same item, on its row");
+    }
+
+    #[test]
+    fn up_to_the_first_item_shows_its_header() {
+        // (Review 1: the first day's header never came back by the keys.)
+        let ws = ws();
+        let media = super::super::media::Media::with(ratatui_image::picker::Picker::halfblocks());
+        let it = |key: &str| item(key, Kind::Mention("at_user".into()), "C1", key, None, false, noon(0));
+        let mut a = Activity::default();
+        a.set_items(Tab::All, (1..=40).map(|n| it(&n.to_string())).collect(), None);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 14)).unwrap();
+        let mut draw = |a: &mut Activity| {
+            terminal.draw(|f| a.draw(f, f.area(), &Here::alone(&ws), true, &media)).unwrap();
+            super::super::threads::rows_text(terminal.backend().buffer(), a.list)
+        };
+        draw(&mut a);
+        for _ in 0..10 {
+            a.move_by(1);
+            draw(&mut a);
+        }
+        let mut shown = Vec::new();
+        for _ in 0..10 {
+            a.move_by(-1);
+            shown = draw(&mut a);
+        }
+        assert_eq!(a.selected, 0);
+        assert!(shown[0].contains("Today"), "its day's header on the top row\n{}", shown.join("\n"));
     }
 
     #[test]

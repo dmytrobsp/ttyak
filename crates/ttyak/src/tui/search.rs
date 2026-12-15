@@ -106,8 +106,8 @@ impl Search {
 
     /// The hit drawn at a terminal position (each takes two rows).
     pub fn row_at(&self, column: u16, row: u16) -> Option<usize> {
-        let n = (row.checked_sub(self.list.y)? as usize) < self.shown;
-        (self.list.contains((column, row).into()) && n).then(|| (self.first + (row - self.list.y) as usize) / 2)
+        let drawn = (row.checked_sub(self.list.y)? as usize) < self.shown;
+        (self.list.contains((column, row).into()) && drawn).then(|| (self.first + (row - self.list.y) as usize) / 2)
     }
 
     /// The pointer moved to a position: hover the hit there (none off the list).

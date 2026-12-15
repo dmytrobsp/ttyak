@@ -2433,6 +2433,11 @@ impl App {
         self.threads.view.settle(now);
         self.activity.view.settle(now);
         self.huddles.view.settle(now);
+        // Details draws one tab: the other's view.
+        if let Some(d) = self.details.as_mut() {
+            d.view.settle(now);
+            d.about.settle(now);
+        }
     }
 
     /// The area of the view shown at the last draw (empty for the conversation).
@@ -11089,10 +11094,11 @@ mod tests {
         assert!(app.ws.joinable_live(None).is_empty(), "R1 is not live again, the badge is 0");
     }
 
-    /// g / G / Ctrl+U to the top in a view: `at` reads the selection as an index into its items. (Half pages:
-    /// [`half_page_keeps_focus`].)
-    fn top_bottom_and_half_pages(app: &mut super::App, count: usize, at: impl Fn(&super::App) -> usize) {
+    /// g / G / Ctrl+D / Ctrl+U in view `n` of [`long_list`] (`count` items). (Half pages: [`half_page_keeps_focus`].)
+    fn top_bottom_and_half_pages(n: usize, count: usize) {
         use crossterm::event::{KeyCode, KeyModifiers};
+        let (mut app, kit) = long_list(n);
+        let app = &mut app;
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         terminal.draw(|f| super::draw(f, app)).unwrap();
         let mut key = |app: &mut super::App, code: KeyCode, mods: KeyModifiers| {
@@ -11100,59 +11106,35 @@ mod tests {
             press(app, code, mods);
             terminal.draw(|f| super::draw(f, app)).unwrap();
         };
+        let at = kit.at;
+        let list = (kit.list)(app);
+        let on_screen = |app: &super::App, item: usize| (list.y..list.bottom()).any(|y| (kit.row)(app, y) == Some(item));
         key(app, KeyCode::Char('G'), KeyModifiers::SHIFT);
-        assert_eq!(at(app), count - 1, "G: the last");
+        assert_eq!(at(app), count - 1, "{}: G: the last", kit.name);
         key(app, KeyCode::Char('g'), KeyModifiers::NONE);
-        assert_eq!(at(app), 0, "g: the first");
+        assert_eq!(at(app), 0, "{}: g: the first", kit.name);
         key(app, KeyCode::Char('d'), KeyModifiers::CONTROL);
         key(app, KeyCode::Char('d'), KeyModifiers::CONTROL);
-        assert!(at(app) > 0, "Ctrl+D twice: the first is off the view, the selection followed");
-        let far = at(app);
+        assert!(at(app) > 0 && !on_screen(app, 0), "{}: Ctrl+D twice: the first is off the view, the selection followed", kit.name);
         for _ in 0..count {
             key(app, KeyCode::Char('u'), KeyModifiers::CONTROL);
         }
-        assert!(at(app) <= far, "Ctrl+U to the top: the selection followed onto the first page ({})", at(app));
+        assert!(on_screen(app, 0) && on_screen(app, at(app)), "{}: Ctrl+U to the top: the first on the view, the selection followed onto it ({})", kit.name, at(app));
     }
 
     #[tokio::test]
     async fn g_g_and_half_pages_move_the_selection_in_threads() {
-        use super::{Action, View};
-        let (mut app, _net) = test_app();
-        super::run_global(&mut app, Action::Threads);
-        assert_eq!(app.view, View::Threads);
-        let entries: Vec<_> = (0..30).map(|n| super::super::threads::Entry { channel: "C1".into(), root: slack_core::types::Message { ts: format!("{}.0", 100 + n), text: "a".into(), ..Default::default() }, ..Default::default() }).collect();
-        app.threads.add_page(entries, false);
-        let index = |app: &super::App| app.threads.selected.as_ref().map_or(0, |(_, ts)| ts[..3].parse::<usize>().unwrap() - 100);
-        top_bottom_and_half_pages(&mut app, 30, index);
+        top_bottom_and_half_pages(0, 30);
     }
 
     #[tokio::test]
     async fn g_g_and_half_pages_move_the_selection_in_activity() {
-        use super::{Action, View};
-        let (mut app, _net) = test_app();
-        super::run_global(&mut app, Action::Activity);
-        assert_eq!(app.view, View::Activity);
-        let items: Vec<_> = (0..40)
-            .map(|n| super::super::activity::Item { key: format!("k{n}"), ty: "at_user".into(), kind: super::super::activity::Kind::Mention("at_user".into()), channel: "C1".into(), ts: format!("{}.0", 1000 - n), author: None, unread: false, when: (1000 - n) as f64, ..Default::default() })
-            .collect();
-        app.activity.set_items(super::super::activity::Tab::All, items, None);
-        top_bottom_and_half_pages(&mut app, 40, |app| app.activity.selected);
+        top_bottom_and_half_pages(1, 40);
     }
 
     #[tokio::test]
     async fn g_g_and_half_pages_move_the_selection_in_huddles() {
-        use super::{Action, View};
-        let (mut app, _net) = test_app();
-        super::run_global(&mut app, Action::Huddles);
-        assert_eq!(app.view, View::Huddles);
-        let generation = app.huddles.generation;
-        let past: Vec<_> = (0..40).map(|n| slack_core::types::PastHuddle { id: format!("R{n}"), channel: "C1".into(), ended: true, start: 1000 - n, end: 1001 - n, ..Default::default() }).collect();
-        app.huddles.add_page(generation, false, past, None);
-        let index = |app: &super::App| match app.huddles.selected {
-            Some(super::super::huddles::Row::Past(n)) => n,
-            _ => 0,
-        };
-        top_bottom_and_half_pages(&mut app, 40, index);
+        top_bottom_and_half_pages(2, 40);
     }
 
     /// One of the three views that list what you read (Threads, Activity, Huddles), shown in an app with a long list:
@@ -11689,6 +11671,33 @@ mod tests {
         press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
         terminal.draw(|f| super::draw(f, &mut app)).unwrap();
         assert_ne!(drawn_rows(&terminal, pane), before, "from the composer: the conversation");
+    }
+
+    #[tokio::test]
+    async fn a_glide_in_details_about_ends_after_a_tab_switch() {
+        use super::super::listview::fake_clock;
+        use crossterm::event::{KeyCode, KeyModifiers};
+        // (Review 1: About no longer drawn, its glide never ended, and the frame tick ran on.)
+        let (mut app, _net) = test_app();
+        let topic = (1..=120).map(|n| format!("topic word {n}")).collect::<Vec<_>>().join(" ");
+        app.ws.conversations.insert("C1".into(), slack_core::types::Conversation { id: "C1".into(), name: "general".into(), is_channel: true, topic: slack_core::types::TextValue { value: topic, ..Default::default() }, ..Default::default() });
+        let mut d = super::super::details::Details::new("C1".into());
+        d.members = Some((0..60).map(|n| format!("U{n}")).collect());
+        app.details = Some(d);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 16)).unwrap();
+        let t0 = std::time::Instant::now();
+        fake_clock(t0, true);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert!(app.gliding(), "About glides");
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        let later = t0 + std::time::Duration::from_secs(5);
+        fake_clock(later, true);
+        app.glide_frame(later);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert!(!app.gliding(), "nothing glides: no frame tick");
+        fake_clock(later, false);
     }
 
     #[tokio::test]
@@ -13926,10 +13935,7 @@ mod tests {
         settle(&mut app, false);
         drawn(&mut app);
         assert!(app.threads.find("C1", "99.300000").is_some(), "in the feed");
-        // (The view at the top of the feed shows what arrives above, as a conversation at its newest shows what
-        // arrives below.)
-        let _ = at;
-        assert_eq!(app.threads.selected.clone(), picked, "the same message");
+        assert_eq!((app.threads.selected.clone(), row(&app)), (picked, at), "the same message, on its row");
         // `i`: the box replies in the thread picked.
         go(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
         assert_eq!(app.feed_reply, thread, "aimed at the thread picked");

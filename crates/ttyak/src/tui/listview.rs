@@ -61,6 +61,8 @@ pub struct ListLayout<K: Eq + Hash> {
     at: HashMap<K, usize>,
     total: usize,
     height: usize,
+    /// Header lines just above an item that go with it, by item ([`Layout::lead`]).
+    leads: HashMap<K, usize>,
 }
 
 impl<K: Clone + Eq + Hash> ListLayout<K> {
@@ -69,7 +71,7 @@ impl<K: Clone + Eq + Hash> ListLayout<K> {
     pub fn new(items: Vec<(K, Range<usize>)>, total: usize, height: usize) -> Self {
         let at = items.iter().enumerate().map(|(n, (k, _))| (k.clone(), n)).collect();
         let total = total.max(items.last().map_or(0, |(_, s)| s.end));
-        ListLayout { items, at, total, height }
+        ListLayout { items, at, total, height, leads: HashMap::new() }
     }
 
     /// From the item each line belongs to (none: a header, a gap): each item from its first line to its last; `more`
@@ -91,7 +93,15 @@ impl<K: Clone + Eq + Hash> ListLayout<K> {
         if let Some((_, s)) = items.last_mut().filter(|_| more > 0) {
             s.end = owners.len() + more;
         }
-        ListLayout { items, at, total: owners.len() + more, height }
+        ListLayout { items, at, total: owners.len() + more, height, leads: HashMap::new() }
+    }
+
+    /// The header on line `line` goes with the item right under it (shown with it when the item comes to the top).
+    pub fn header(&mut self, line: usize) {
+        let n = self.items.partition_point(|(_, s)| s.start <= line);
+        if let Some((k, s)) = self.items.get(n) {
+            self.leads.insert(k.clone(), s.start - line);
+        }
     }
 }
 
@@ -132,6 +142,10 @@ impl<K: Clone + Eq + Hash> Layout<K> for ListLayout<K> {
     fn item_at(&self, line: usize) -> Option<K> {
         let n = self.items.partition_point(|(_, s)| s.start <= line);
         n.checked_sub(1).map(|n| self.items[n].0.clone())
+    }
+
+    fn lead(&self, item: &K) -> usize {
+        self.leads.get(item).copied().unwrap_or(0)
     }
 }
 
@@ -189,6 +203,10 @@ impl<K: Clone + Eq + Hash> FocusList<K> {
             let rewrap = width != self.width || laid.height != layout.height;
             if rewrap || laid.items != layout.items || laid.total != layout.total {
                 self.view.push(Intent::Relayout { rewrap });
+                // The content changed: the focus keeps the row it had (when it showed). A re-wrap keeps the top line.
+                if let Some(focus) = self.view.focus().cloned().filter(|_| !rewrap) {
+                    self.view.keep_row(focus);
+                }
             }
         }
         if self.view.focus() != selected.as_ref() {
@@ -248,6 +266,11 @@ impl LineView {
 
     pub fn gliding(&self) -> bool {
         self.list.gliding()
+    }
+
+    /// Not drawn any more (another tab shown): a glide whose time is up at `now` ends.
+    pub fn settle(&mut self, now: Instant) {
+        self.list.settle(now);
     }
 }
 
@@ -351,6 +374,75 @@ mod tests {
         let grown = ListLayout::new((0..10usize).map(|n| (n, n * 4 + 2 * usize::from(n > 0)..n * 4 + 3 + 2 * usize::from(n > 0))).collect(), 42, 8);
         assert_eq!(list.top(grown, 20, &mut sel), 6);
         assert!(!list.gliding(), "a content change does not glide");
+    }
+
+    #[test]
+    fn a_content_change_keeps_the_focus_on_its_row() {
+        fake_clock(Instant::now(), false);
+        // Items of two lines with a gap, keys `first..first + n`; a view of 10 rows at the very top.
+        let layout = |first: usize, n: usize| ListLayout::new((first..first + n).map(|k| (k, (k - first) * 3..(k - first) * 3 + 2)).collect(), n * 3, 10);
+        let mut list: FocusList<usize> = FocusList::default();
+        // The focus on item 13, on row 9.
+        let mut sel = Some(13);
+        assert_eq!(list.top(layout(10, 20), 40, &mut sel), 0);
+        // Two items arrive above it: the view moves with it (it stays on row 9); the focus is the same.
+        assert_eq!((list.top(layout(8, 22), 40, &mut sel), sel), (6, Some(13)));
+        // One goes above it: back with it.
+        assert_eq!((list.top(layout(9, 21), 40, &mut sel), sel), (3, Some(13)));
+        // A re-wrap (another width) keeps the view's top line instead.
+        assert_eq!((list.top(layout(9, 21), 30, &mut sel), sel), (3, Some(13)));
+        // The focus scrolled off and back onto the view (it follows), then items arrive: it keeps its row again.
+        list.push(Intent::Lines(20));
+        let top = list.top(layout(9, 21), 30, &mut sel);
+        let first = sel;
+        assert_eq!((list.top(layout(7, 23), 30, &mut sel), sel), (top + 6, first));
+    }
+
+    #[test]
+    fn a_header_comes_with_its_item() {
+        fake_clock(Instant::now(), false);
+        // A header on line 0 over item 'a' (lines 1..3), 'b' 4..6 under another header on line 3, then 'c'… a view of 4.
+        let owners = [None, Some('a'), Some('a'), None, Some('b'), Some('b'), None, Some('c'), Some('c'), None, Some('d'), Some('d')];
+        let layout = || {
+            let mut l = ListLayout::from_owners(&owners, 0, 4);
+            l.header(0);
+            l.header(3);
+            l
+        };
+        assert_eq!((layout().lead(&'a'), layout().lead(&'b'), layout().lead(&'c')), (1, 1, 0));
+        let mut list: FocusList<char> = FocusList::default();
+        let mut sel = Some('d');
+        list.push(Intent::Edge(Edge::Bottom));
+        assert_eq!(list.top(layout(), 20, &mut sel), 8);
+        // Up onto 'c', 'b' (their first lines to the top: 'b' with its header), then 'a' with the list's first line.
+        let mut tops = Vec::new();
+        for _ in 0..3 {
+            list.key(Intent::Step(-1), &mut sel);
+            tops.push((list.top(layout(), 20, &mut sel), sel));
+        }
+        assert_eq!(tops, [(7, Some('c')), (3, Some('b')), (0, Some('a'))]);
+    }
+
+    #[test]
+    fn a_walk_through_a_tall_item_stops_past_its_end() {
+        fake_clock(Instant::now(), false);
+        // Items of 3, 30 and 3 lines with a gap between, a view of 10: down through the tall one.
+        let layout = || ListLayout::new(vec![(0, 0..3), (1, 4..34), (2, 35..38)], 38, 10);
+        let mut list: FocusList<usize> = FocusList::default();
+        let mut sel = Some(0);
+        list.top(layout(), 20, &mut sel);
+        let mut tops = vec![];
+        for _ in 0..40 {
+            list.key(Intent::Step(1), &mut sel);
+            tops.push((list.top(layout(), 20, &mut sel), sel));
+            if sel == Some(2) {
+                break;
+            }
+        }
+        let walks: Vec<usize> = tops.iter().filter(|(_, s)| *s == Some(1)).map(|(t, _)| *t).collect();
+        assert!(walks.windows(2).all(|w| w[1] > w[0] && w[1] - w[0] <= 2 + crate::tui::viewport::PEEK), "{tops:?}");
+        assert_eq!(*walks.last().unwrap(), 34 + crate::tui::viewport::PEEK - 10, "the last walk stops two lines past its end");
+        assert_eq!(tops.last().unwrap().1, Some(2), "then the next one");
     }
 
     #[test]

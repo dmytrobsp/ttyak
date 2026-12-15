@@ -248,7 +248,8 @@ impl Huddles {
         self.order = owners.iter().flatten().cloned().collect();
         self.order.dedup();
         // (While the recent ones load, a recent one selected stays chosen.)
-        if self.past.is_some() && self.selected.as_ref().is_none_or(|s| !self.order.contains(s)) {
+        // (None yet: the first. One gone from the list falls to its neighbour when the change is resolved.)
+        if self.past.is_some() && self.selected.is_none() {
             self.selected = self.order.first().cloned();
         }
         let height = inner.height as usize;
@@ -738,6 +739,25 @@ mod tests {
     }
 
     #[test]
+    fn growth_above_the_selection_never_moves_it() {
+        // Not a scroll: a huddle starting (the live list above grows).
+        let mut ws = ws();
+        let mut h = Huddles::default();
+        let first = h.reload();
+        h.add_page(first, false, (1..=30).map(|n| past(&format!("R{n}"), "C1", NOW - 3600 * n as i64, 60, &["U2"], &[], None)).collect(), None);
+        drawn(&mut h, &ws, 60, 30);
+        let row_of = |h: &Huddles| h.rows.iter().position(|r| r.as_ref() == h.selected.as_ref());
+        while row_of(&h).is_none_or(|row| row < 20) {
+            h.move_by(1);
+            drawn(&mut h, &ws, 60, 30);
+        }
+        let (sel, at) = (h.selected.clone(), row_of(&h));
+        ws.huddles.insert("D1".into(), Huddle { room: "R99".into(), participants: vec!["U2".into()], thread: None, start: NOW - 60 });
+        drawn(&mut h, &ws, 60, 30);
+        assert_eq!((h.selected.clone(), row_of(&h)), (sel, at), "the same row selected, where it was");
+    }
+
+    #[test]
     fn growth_above_the_view_never_moves_it() {
         // Not a scroll: a huddle starting (the live list above grows).
         let mut ws = ws();
@@ -755,12 +775,5 @@ mod tests {
         ws.huddles.insert("D1".into(), Huddle { room: "R99".into(), participants: vec!["U2".into()], thread: None, start: NOW - 60 });
         let after = drawn(&mut h, &ws, 60, 30);
         assert_eq!((h.selected.clone(), row_of(&h), &after), (sel.clone(), at, &before), "the same row selected, where it was");
-        // At the top of the list, what starts above shows (as the newest does at the end of a conversation).
-        ws.huddles.clear();
-        h.view.push(Intent::Lines(-100));
-        drawn(&mut h, &ws, 60, 30);
-        ws.huddles.insert("D1".into(), Huddle { room: "R99".into(), participants: vec!["U2".into()], thread: None, start: NOW - 60 });
-        let screen = drawn(&mut h, &ws, 60, 30);
-        assert!(screen.iter().any(|l| l.contains("Live now")), "{screen:#?}");
     }
 }

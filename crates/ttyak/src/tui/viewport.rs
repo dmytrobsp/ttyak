@@ -114,6 +114,12 @@ pub trait Layout<K> {
     fn new_line(&self) -> Option<usize> {
         None
     }
+    /// Lines just above `item` that go with it (a day's or a section's header, a thread's channel line): a move that
+    /// brings the item's first line to the view's top brings them too. They belong to no item otherwise (a focus never
+    /// rests on them).
+    fn lead(&self, _item: &K) -> usize {
+        0
+    }
     /// Items exist above the first laid out (not built, or not loaded yet).
     fn more_above(&self) -> bool {
         false
@@ -201,6 +207,10 @@ pub struct Viewport<K> {
     lens: Vec<(K, usize)>,
     /// The last resolve reached an end of the build with more beyond it.
     more: Option<Edge>,
+    /// The focus and its first line's row from the view's top (negative: above it) at the last resolve or frame, while
+    /// any of it showed; and the item [`keep_row`](Viewport::keep_row) asks to keep there.
+    row: Option<(K, isize)>,
+    keep: Option<K>,
 }
 
 impl<K: Clone + PartialEq> Viewport<K> {
@@ -219,6 +229,8 @@ impl<K: Clone + PartialEq> Viewport<K> {
             anchor_near: (None, None),
             lens: Vec::new(),
             more: None,
+            row: None,
+            keep: None,
         }
     }
 
@@ -263,6 +275,12 @@ impl<K: Clone + PartialEq> Viewport<K> {
         self.more
     }
 
+    /// Keep `item` (the focus) on the row it had, through the layout change resolved next: a list's content changed above
+    /// it while it showed. Resolved once, with the `Relayout` it goes with; nothing when `item` did not show.
+    pub fn keep_row(&mut self, item: K) {
+        self.keep = Some(item);
+    }
+
     /// The target's top line in `l` (where the view will rest). While the target's item is not laid out (a
     /// `Relayout` not resolved yet), the top line of the last resolve or frame.
     pub fn target_line(&self, l: &impl Layout<K>) -> usize {
@@ -291,6 +309,14 @@ impl<K: Clone + PartialEq> Viewport<K> {
         self.more = None;
         if self.intents.iter().any(|i| matches!(i, Intent::Relayout { .. })) {
             self.repair(l);
+        }
+        // The focus on the row it had while the content changed around it, before any intent of this batch moves it.
+        if let Some(k) = self.keep.take()
+            && let Some((_, row)) = self.row.as_ref().filter(|(was, _)| *was == k)
+            && let Some(s) = l.span(&k)
+        {
+            let top = (s.start as isize - row).max(0) as usize;
+            self.target = self.anchor(l, top.min(max_top(l)));
         }
         // An item toggled since the last draw: the view keeps its top line, by the item and line there (nothing above
         // the item changed), before any intent of this batch moves it.
@@ -378,6 +404,10 @@ impl<K: Clone + PartialEq> Viewport<K> {
     fn note(&mut self, l: &impl Layout<K>, top: usize) {
         self.last_top = top;
         self.pin = self.pin_at(l, top);
+        self.row = self.focus.as_ref().and_then(|f| {
+            let s = l.span(f).filter(|s| visible(s, top, l.height()) > 0)?;
+            Some((f.clone(), s.start as isize - top as isize))
+        });
         let near = |k: &K| (l.span(k).is_some()).then(|| (l.neighbour(k, -1), l.neighbour(k, 1)));
         if let Some(near) = self.focus.as_ref().and_then(near) {
             self.focus_near = near;
@@ -523,6 +553,8 @@ impl<K: Clone + PartialEq> Viewport<K> {
     /// shorter one) from its `side`. An item not laid out takes the focus; the view stays.
     fn reveal(&mut self, l: &impl Layout<K>, item: K, side: Edge) {
         let span = l.span(&item);
+        // The lines that go with it, when its first line comes to the top.
+        let lead = l.lead(&item);
         // The focus first: it is the place to look for the item at the new edge.
         self.focus = Some(item);
         if let Some(s) = span {
@@ -533,7 +565,9 @@ impl<K: Clone + PartialEq> Viewport<K> {
                 Edge::Bottom => (s.end - need, s.end),
             };
             if from < top {
-                self.set_top(l, from);
+                // (As many as the view has room for beside what it must show of the item.)
+                let lead = if from == s.start { lead.min(h.saturating_sub(to - from)).min(from) } else { 0 };
+                self.set_top(l, from - lead);
             } else if to > top + h {
                 self.set_top(l, to - h);
             }
