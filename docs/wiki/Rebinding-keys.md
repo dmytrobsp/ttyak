@@ -58,7 +58,7 @@ ttyak reads `keys.toml` when it starts and when it switches workspace; F6 → Ke
 - A sequence is keys separated by spaces: `"<leader> r"` or `"ctrl+x ctrl+s"`. `<leader>` is Space in the panes and
   views, and the insert leader (Ctrl+Space) while you type and in dialogs.
 - A key is written like `ctrl+k`, `alt+up`, `shift+tab`, `G`, `f5`, `space`, `pageup`, `enter`, `esc`, `backspace`,
-  `delete`, `plus`.
+  `delete`, `plus`, `ctrl+shift+k` (its own key in terminals with the kitty keyboard protocol and on Windows).
 - An action can have a key of its own and sequences at once.
 - Plain characters cannot be bound where you type: the composer, Ctrl+K, search, the reaction picker and text fields.
   There use `insert_leader` sequences. A plain character bound in `[global]` acts only in the panes and views
