@@ -17,6 +17,8 @@ use slack_core::types::{File, Message};
 
 use super::applink::{AppLink, Here};
 use super::feed::{Feed, ReadClock};
+use super::listview::{FocusList, ListLayout};
+use super::viewport::{Edge, Intent};
 use super::media::Media;
 use super::messages::{Avatars, ImageSlot, LinkSpot, PillSpot};
 
@@ -106,14 +108,9 @@ pub struct Threads {
     pub want: Option<(String, String, String)>,
     /// Pages asked for to find `want`.
     want_pages: usize,
-    /// Lines of the feed above the view.
-    pub scroll: usize,
-    /// Bring the selection into view at the next draw (it moved by the keys).
-    follow: bool,
-    /// Scrolled by you (the wheel) since the last draw: only then does the selection follow the view.
-    scrolled: bool,
-    /// The selection and the row its first line was on at the last draw (above the view: negative).
-    spot: Option<((String, String), isize)>,
+    /// The feed's view: where it is and goes, and the selection as its focus (the keys and the wheel push intents
+    /// there).
+    pub view: FocusList<(String, String)>,
     /// Last drawn area (empty while the view is not shown), for the mouse.
     pub area: Rect,
     /// The feed's rows at the last draw.
@@ -198,27 +195,20 @@ impl Threads {
         (self.has_more && !self.loading && oldest.is_finite()).then(|| format!("{oldest:.6}"))
     }
 
-    /// Move the selection by `delta` messages through the feed.
+    /// Move the selection by `delta` messages through the feed (walking through one taller than the view).
     pub fn move_by(&mut self, delta: isize) {
-        if self.order.is_empty() {
-            return;
-        }
-        let at = self.selected.as_ref().and_then(|s| self.order.iter().position(|o| o == s)).unwrap_or(0) as isize;
-        self.selected = Some(self.order[(at + delta).clamp(0, self.order.len() as isize - 1) as usize].clone());
-        (self.follow, self.want) = (true, None);
+        self.key(Intent::Step(delta));
     }
 
-    /// Messages a page moves (those on screen at the last draw).
-    pub fn page(&self) -> isize {
-        let mut shown: Vec<&(String, String)> = self.rows.iter().flatten().collect();
-        shown.dedup();
-        shown.len().max(1) as isize
+    /// A key that moves the feed or its selection: a step back or forward still landing gives way.
+    pub fn key(&mut self, intent: Intent<(String, String)>) {
+        self.view.key(intent, &mut self.selected);
+        self.want = None;
     }
 
-    /// Scroll the feed by `delta` lines (the wheel); a selection scrolled off goes onto the screen at the next draw.
+    /// Scroll the feed by `delta` lines (the wheel); a selection scrolled off goes onto the screen.
     pub fn scroll_by(&mut self, delta: isize) {
-        self.scroll = self.scroll.saturating_add_signed(delta);
-        self.scrolled = true;
+        self.view.key(Intent::Lines(delta), &mut self.selected);
     }
 
     /// The message drawn at a terminal position.
@@ -528,40 +518,24 @@ impl Threads {
             (self.built, self.dirty) = (Some((look, Instant::now())), false);
             self.builds += 1;
         }
+        // A step back or forward lands on its message once its page is in: shown, entered from its top.
         if let Some((channel, ts, _)) = self.want.take_if(|w| self.order.iter().any(|(c, t)| *c == w.0 && *t == w.1)) {
-            (self.selected, self.follow) = (Some((channel, ts)), true);
+            self.selected = Some((channel.clone(), ts.clone()));
+            self.view.push(Intent::Reveal((channel, ts), Edge::Top));
         }
         if self.selected.as_ref().is_none_or(|s| !self.order.contains(s)) {
             self.selected = self.order.first().cloned();
         }
         let feed = &self.feed;
         let height = inner.height as usize;
-        let more = if self.loading { 1 } else { 0 };
+        let more = usize::from(self.loading);
         let total = feed.lines.len() + more;
-        let scrolled = std::mem::take(&mut self.scrolled);
-        // Not scrolled (the feed changed, or it was drawn at another size and wrapped again): the selection on its row.
-        if let Some(sel) = self.selected.as_ref().filter(|_| !self.follow && !scrolled) {
-            let spot = self.spot.as_ref().map(|(s, row)| (s, *row));
-            (self.scroll, self.follow) = keep_spot(&feed.owners, self.scroll, height, sel, spot);
-        }
-        // Bring a selection moved by the keys into view (with its thread's header, for a parent).
-        if std::mem::take(&mut self.follow) {
-            if let Some(sel) = &self.selected {
-                if let (Some(first), Some(last)) = (feed.owners.iter().position(|o| o.as_ref() == Some(sel)), feed.owners.iter().rposition(|o| o.as_ref() == Some(sel))) {
-                    let first = if feed.blocks.iter().any(|b| b.rows.start + 1 == first) { first - 1 } else { first };
-                    self.scroll = bring_into_view(self.scroll, height, first, last);
-                }
-            }
-        }
-        self.scroll = self.scroll.min(total.saturating_sub(height));
+        // Each message's lines (a thread's header, the rows between: none's).
+        let layout = ListLayout::from_owners(&feed.owners, more, height);
+        // The intents since the last draw, once; then only the line drawn at the top.
         // (No room at all leaves `total` one past the lines: start at most at their end.)
-        let start = self.scroll.min(feed.lines.len());
+        let start = self.view.top(layout, inner.width as usize, &mut self.selected).min(feed.lines.len());
         let end = (start + height).min(feed.lines.len());
-        // Scrolled off the selection by you (the wheel): it follows onto the screen; the view stays.
-        if let Some(next) = self.selected.as_ref().filter(|_| scrolled).and_then(|s| follow_view(&feed.owners, start, end, height, s)) {
-            self.selected = Some(next);
-        }
-        self.spot = self.selected.clone().and_then(|s| Some((feed.owners.iter().position(|o| o.as_ref() == Some(&s))? as isize - start as isize, s))).map(|(row, s)| (s, row));
         let mut lines: Vec<Line<'static>> = feed.lines[start..end].to_vec();
         let mut rows: Vec<Option<(String, String)>> = feed.owners[start..end].to_vec();
         if self.loading && lines.len() < height {
@@ -601,6 +575,9 @@ impl Threads {
 
 /// The scroll (lines above the view) that shows lines `first..=last` of a top-anchored list: moved as little as it
 /// takes; one taller than the view shows from its start, unless it fills the view already.
+// (Unused since the lists moved onto the viewport; the unit of milestone 0.14.0 that merges second removes the old
+// helpers left unused.)
+#[allow(dead_code)]
 pub(super) fn bring_into_view(scroll: usize, height: usize, first: usize, last: usize) -> usize {
     let tall = last + 1 - first > height;
     if tall && first <= scroll && last + 1 >= scroll + height {
@@ -643,6 +620,9 @@ pub(super) fn view_edge<T: PartialEq + Clone>(owners: &[Option<T>], start: usize
 /// whether its selection `sel` must still be brought into view: back on the row it was on (`spot`: the selection then
 /// and that row) after the list changed above it (a reply, a message coming in, a pill row, an edit), which is not a
 /// scroll and never moves the selection.
+// (Unused since the lists moved onto the viewport; the unit of milestone 0.14.0 that merges second removes the old
+// helpers left unused.)
+#[allow(dead_code)]
 pub(super) fn keep_spot<T: PartialEq + Clone>(owners: &[Option<T>], scroll: usize, height: usize, sel: &T, spot: Option<(&T, isize)>) -> (usize, bool) {
     let mut scroll = scroll;
     if let (Some((_, row)), Some((first, _))) = (spot.filter(|(was, _)| *was == sel), span(owners, sel)) {
@@ -778,6 +758,30 @@ pub(super) fn keys_and_changes_on_tall<L>(list: &mut L, mut act: impl FnMut(&mut
     assert_eq!((again.tall_selected, &again.text), (true, &after.text), "an arrival leaves the view");
 }
 
+/// [`keys_and_changes_on_tall`] by the viewport's rules (the lists of milestone 0.14.0 on): with the tall item of
+/// `list` selected, its start on screen (`act` as in [`wheel_through_tall`]): ↓ onto it (from the one before) shows its
+/// first line (`first`); wheeled `to_end` lines on (its start off screen, its end on), ↓ goes to the next one and ↑
+/// comes back onto it from its end (never its first line); then a re-wrap and an arrival leave the view and the
+/// selection: the same top row (the bottom row, `bottom_anchored`) and the same screen after the arrival.
+#[cfg(test)]
+pub(super) fn steps_and_changes_on_tall<L>(list: &mut L, mut act: impl FnMut(&mut L, Act) -> OnScreen, first: &str, to_end: isize, bottom_anchored: bool) {
+    let shows_first = |seen: &OnScreen| seen.text.iter().any(|l| l.contains(first));
+    act(list, Act::Key(-1));
+    let seen = act(list, Act::Key(1));
+    assert!(seen.tall_selected && shows_first(&seen), "↓ onto it: its first line\n{}", seen.text.join("\n"));
+    let end = act(list, Act::Wheel(to_end));
+    assert!(end.tall_selected && end.tall_shown && !shows_first(&end), "its end on screen\n{}", end.text.join("\n"));
+    let next = act(list, Act::Key(1));
+    assert!(!next.tall_selected, "↓: the next one\n{}", next.text.join("\n"));
+    let before = act(list, Act::Key(-1));
+    assert!(before.tall_selected && before.tall_shown && !shows_first(&before), "↑ onto it: from its end\n{}", before.text.join("\n"));
+    let after = act(list, Act::Rewrap);
+    let edge = |seen: &OnScreen| if bottom_anchored { seen.text.last() } else { seen.text.first() }.map(|l| l.trim_end().to_string());
+    assert_eq!((after.tall_selected, edge(&after)), (true, edge(&before)), "a re-wrap leaves the view\n{}", after.text.join("\n"));
+    let again = act(list, Act::Arrive);
+    assert_eq!((again.tall_selected, &again.text), (true, &after.text), "an arrival leaves the view");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -856,7 +860,7 @@ mod tests {
         t.add_page(parse(&page()).0, true);
         t.loading = true;
         for height in 0..=3 {
-            t.scroll = 99;
+            t.view.push(Intent::Lines(99));
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, height)).unwrap().draw(|f| t.draw(f, f.area(), &Here::alone(&ws), true, &media)).unwrap();
         }
     }
@@ -1270,8 +1274,8 @@ mod tests {
     }
 
     #[test]
-    fn a_rewrap_keeps_the_selection_on_screen() {
-        // Shorter or narrower (a resize): not a scroll, the view goes to the selection instead.
+    fn a_rewrap_keeps_the_view_and_the_selection() {
+        // Shorter or narrower (a resize): not a scroll; the view keeps the message on its top row, the selection stays.
         let ws = Workspace::default();
         let media = Media::with(ratatui_image::picker::Picker::halfblocks());
         let mut t = Threads::default();
@@ -1284,30 +1288,37 @@ mod tests {
             t.move_by(1);
             draw(&mut t, 100, 30);
         }
-        let sel = t.selected.clone();
+        // Scrolled so a message's line is on the top row.
+        while t.rows[0].is_none() || t.visible.start == 0 {
+            t.scroll_by(1);
+            draw(&mut t, 100, 30);
+        }
+        let (sel, top) = (t.selected.clone(), t.rows[0].clone());
         for (width, height) in [(100, 16), (50, 16)] {
             draw(&mut t, width, height);
             assert_eq!(t.selected, sel, "{width}×{height}: the same message");
-            assert!(t.rows.contains(&sel), "{width}×{height}: on screen");
+            assert_eq!(t.rows[0], top, "{width}×{height}: the same message on the top row");
         }
     }
 
     #[test]
-    fn growth_above_the_selection_never_moves_it() {
-        // Not a scroll: a live reply, replies fetched, a pill row, an edit in a block above the selection.
+    fn growth_above_the_view_never_moves_it() {
+        // Not a scroll: a live reply, replies fetched, a pill row, an edit in a block above the view.
         let mut t = Threads::default();
         t.add_page((1..=12).map(|n| thread(n, false)).collect(), false);
         drawn(&mut t);
         let row_of = |t: &Threads| t.rows.iter().position(|r| r.as_ref() == t.selected.as_ref());
-        while row_of(&t).is_none_or(|row| row < 25) {
-            t.move_by(1);
-            drawn(&mut t);
-        }
-        let (sel, at) = (t.selected.clone(), row_of(&t));
+        // The first two threads above the view, a message in the middle of it selected.
+        t.scroll_by(24);
+        drawn(&mut t);
+        t.selected = t.rows[t.rows.len() / 2].clone().or_else(|| t.rows[t.rows.len() / 2 + 1].clone());
+        drawn(&mut t);
+        let (sel, at, rows) = (t.selected.clone(), row_of(&t), t.rows.clone());
+        assert!(at.is_some());
         let check = |t: &mut Threads, what: &str| {
             drawn(t);
             assert_eq!(t.selected, sel, "{what}: the same message selected");
-            assert_eq!(t.rows.iter().position(|r| r.as_ref() == t.selected.as_ref()), at, "{what}: on its row");
+            assert_eq!((t.rows.iter().position(|r| r.as_ref() == t.selected.as_ref()), &t.rows), (at, &rows), "{what}: on its row, the view as it was");
         };
         assert!(t.add_reply("C1", &reply(1, 3), true));
         check(&mut t, "a live reply above");
@@ -1374,7 +1385,7 @@ mod tests {
         super::wheel_through_tall(&mut t, &mut act);
         // ↑/↓ onto it; its end on screen (8 lines on, its reply whole): a re-wrap, a reply above.
         t.selected = Some(tall.clone());
-        super::keys_and_changes_on_tall(&mut t, &mut act, "tall 01", 8, false);
+        super::steps_and_changes_on_tall(&mut t, &mut act, "tall 01", 12, false);
         // A click on it while only its end shows (its reply selected): the view stays (in a pane too).
         let before = act(&mut t, Act::Key(1));
         let row = t.rows.iter().position(|r| r.as_ref() == Some(&tall)).expect("its end on screen") as u16;

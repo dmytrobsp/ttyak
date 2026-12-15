@@ -17,10 +17,12 @@ use slack_core::types::{File, Message};
 
 use super::applink::{AppLink, Here, Target};
 use super::i18n::tr;
+use super::listview::{FocusList, ListLayout};
 use super::media::Media;
 use super::messages::{self, Avatars, ImageSlot};
 use super::state::Workspace;
 use super::text;
+use super::viewport::{Edge, Intent};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Kind {
@@ -322,7 +324,7 @@ pub const WORDS: &[&str] = &[
 struct Kept {
     items: Option<Vec<Item>>,
     selected: usize,
-    scroll: usize,
+    view: FocusList<String>,
     cursor: Option<String>,
     loading: bool,
 }
@@ -361,15 +363,9 @@ pub struct Activity {
     pub messages: HashMap<(String, String), Option<Message>>,
     /// Messages asked for (loaded or not).
     pub requested: HashSet<(String, String)>,
-    /// Lines of the list above the view.
-    pub scroll: usize,
-    /// Bring the selection into view at the next draw (it moved by the keys).
-    follow: bool,
-    /// Scrolled since the last draw (the keys and the wheel move the selection instead): only then does the selection
-    /// follow the view.
-    scrolled: bool,
-    /// The selected item (its key) and the row its first line was on at the last draw (above the view: negative).
-    spot: Option<(String, isize)>,
+    /// The list's view: where it is and goes, and the selected item (its key) as its focus (the keys and the wheel
+    /// push intents there).
+    pub view: FocusList<String>,
     /// Last drawn area (empty while the view is not shown), for the mouse.
     pub area: Rect,
     /// The list's rows (under the tab bar) at the last draw, and the item each row belongs to.
@@ -484,21 +480,19 @@ impl Activity {
         }
     }
 
-    /// Move the selection by `delta` shown items.
+    /// Move the selection by `delta` shown items (walking through one taller than the view).
     pub fn move_by(&mut self, delta: isize) {
-        self.acted();
-        let shown = self.visible();
-        if shown.is_empty() {
-            return;
-        }
-        let at = shown.iter().position(|&n| n == self.selected).unwrap_or(0) as isize;
-        self.selected = shown[(at + delta).clamp(0, shown.len() as isize - 1) as usize];
-        self.follow = true;
+        self.key(Intent::Step(delta));
     }
 
-    /// Items a page moves (those on screen at the last draw).
-    pub fn page(&self) -> isize {
-        self.shown.len().max(1) as isize
+    /// A key or the wheel moves the list or its selection: you acted in the view.
+    pub fn key(&mut self, intent: Intent<String>) {
+        self.acted();
+        let mut key = self.selected_item().map(|it| it.key.clone());
+        self.view.key(intent, &mut key);
+        if let Some(n) = key.and_then(|k| self.items.as_ref()?.iter().position(|it| it.key == k)) {
+            self.selected = n;
+        }
     }
 
     /// Show only the unread items, or all again; the selection stays on a shown item (the next one, else the one before).
@@ -525,7 +519,10 @@ impl Activity {
         if !shown.contains(&self.selected) {
             self.selected = shown.iter().copied().find(|&n| n > self.selected).or(shown.iter().copied().rev().find(|&n| n < self.selected)).unwrap_or(0);
         }
-        self.follow = true;
+        // Shown at the next draw (from its top: it has nothing to be entered from).
+        if let Some(key) = self.selected_item().map(|it| it.key.clone()) {
+            self.view.push(Intent::Reveal(key, Edge::Top));
+        }
     }
 
     /// Show tab `tab`: its list as it was while the view has been open (none yet: to be loaded).
@@ -534,10 +531,10 @@ impl Activity {
             return;
         }
         self.dirty = true;
-        let here = Kept { items: self.items.take(), selected: self.selected, scroll: self.scroll, cursor: self.cursor.take(), loading: self.loading };
+        let here = Kept { items: self.items.take(), selected: self.selected, view: std::mem::take(&mut self.view), cursor: self.cursor.take(), loading: self.loading };
         self.kept.insert(self.tab, here);
         let there = self.kept.remove(&tab).unwrap_or_default();
-        (self.tab, self.items, self.selected, self.scroll, self.cursor, self.loading) = (tab, there.items, there.selected, there.scroll, there.cursor, there.loading);
+        (self.tab, self.items, self.selected, self.view, self.cursor, self.loading) = (tab, there.items, there.selected, there.view, there.cursor, there.loading);
         (self.failed, self.hover, self.at_end) = (None, None, false);
         self.acted();
         self.cursors.clear();
@@ -823,36 +820,21 @@ impl Activity {
         let Some(cache) = self.cache.take() else { return };
         let (built, owners, shown) = (&cache.built, &cache.owners, &cache.visible);
         let height = list.height as usize;
-        let scrolled = std::mem::take(&mut self.scrolled);
-        // Not scrolled (the list changed, or it was drawn at another size and wrapped again): the selection on its row.
-        if !self.follow && !scrolled {
-            let key = self.selected_item().map(|it| it.key.clone());
-            let spot = self.spot.as_ref().filter(|(k, _)| key.as_ref() == Some(k)).map(|(_, row)| (&self.selected, *row));
-            (self.scroll, self.follow) = super::threads::keep_spot(owners, self.scroll, height, &self.selected, spot);
-        }
-        // Bring a selection moved by the keys into view (with its date header, when it is the first of its day).
-        if std::mem::take(&mut self.follow) {
-            if let (Some(first), Some(last)) = (owners.iter().position(|o| *o == Some(self.selected)), owners.iter().rposition(|o| *o == Some(self.selected))) {
-                let first = if built.headers.contains(&first.saturating_sub(1)) { first - 1 } else { first };
-                self.scroll = super::threads::bring_into_view(self.scroll, height, first, last);
-            }
-        }
+        // (The line under the list: loading, or why the next page failed.)
         let more = usize::from(self.loading || self.page_error.is_some() || self.held());
         let total = built.lines.len() + more;
-        self.scroll = self.scroll.min(total.saturating_sub(height));
-        // (The last item on screen: the line under the list too — loading, or why the next page failed.)
-        if more > 0 && owners.iter().rposition(Option::is_some).is_some_and(|last| last < self.scroll + height) {
-            self.scroll = total.saturating_sub(height);
-        }
+        // Each item's lines, by its key (a date header, the rows between: none's).
+        let all = self.items.as_deref().unwrap_or_default();
+        let keys: Vec<Option<String>> = owners.iter().map(|o| o.map(|n| all[n].key.clone())).collect();
+        let layout = ListLayout::from_owners(&keys, more, height);
+        // The intents since the last draw, once; then only the line drawn at the top.
+        let mut key = self.selected_item().map(|it| it.key.clone());
         // (No room at all leaves `total` one past the lines: start at most at their end.)
-        let start = self.scroll.min(built.lines.len());
-        let end = (start + height).min(built.lines.len());
-        // Scrolled off the selection: it follows onto the screen; the view stays.
-        if let Some(next) = super::threads::follow_view(owners, start, end, height, &self.selected).filter(|_| scrolled) {
-            self.selected = next;
+        let start = self.view.top(layout, list.width as usize, &mut key).min(built.lines.len());
+        if let Some(n) = key.and_then(|k| all.iter().position(|it| it.key == k)) {
+            self.selected = n;
         }
-        let first = owners.iter().position(|o| *o == Some(self.selected));
-        self.spot = self.selected_item().map(|it| it.key.clone()).zip(first).map(|(key, first)| (key, first as isize - start as isize));
+        let end = (start + height).min(built.lines.len());
         let mut lines: Vec<Line<'static>> = built.lines[start..end].to_vec();
         let mut rows: Vec<Option<usize>> = owners[start..end].to_vec();
         if self.loading && lines.len() < height {
@@ -865,8 +847,8 @@ impl Activity {
             lines.push(Line::styled(tr(MORE_HELD).into_owned(), Style::default().fg(p.dim)));
             rows.push(None);
         }
-        // (The last item's rows, or the selection on the last item: time for the next page.)
-        self.at_end = (height > 0 && end == built.lines.len()) || shown.last() == Some(&self.selected);
+        // (The view going to the last item's rows, or the selection on the last item: time for the next page.)
+        self.at_end = (height > 0 && self.view.target_line() + height >= built.lines.len()) || shown.last() == Some(&self.selected);
         let selected = Some(&self.selected).filter(|_| focused);
         if let Some(sel) = selected {
             for (line, owner) in lines.iter_mut().zip(&rows) {
@@ -1584,12 +1566,19 @@ mod tests {
 
     #[test]
     fn unread_filter() {
+        let ws = ws();
+        let media = super::super::media::Media::with(ratatui_image::picker::Picker::halfblocks());
         let it = |key: &str, unread: bool| item(key, Kind::Mention("at_user".into()), "C1", key, None, unread, 0.0);
         let mut a = Activity { items: Some(vec![it("1", true), it("2", false), it("3", true), it("4", false)]), selected: 1, ..Default::default() };
+        // (The keys move the selection by the list as drawn.)
+        let draw = |a: &mut Activity| {
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 30)).unwrap().draw(|f| a.draw(f, f.area(), &Here::alone(&ws), true, &media)).unwrap();
+        };
         a.toggle_unread();
         assert!(a.unread_only);
         assert_eq!(a.visible(), [0, 2], "the read ones are hidden");
         assert_eq!(a.selected, 2, "the selection moves to a shown item (the next one)");
+        draw(&mut a);
         a.move_by(1);
         assert_eq!(a.selected, 2, "the last shown");
         a.move_by(-1);
@@ -1601,8 +1590,6 @@ mod tests {
         a.toggle_unread();
         assert_eq!(a.selected, 2);
         // Drawn: only the unread ones.
-        let ws = ws();
-        let media = super::super::media::Media::with(ratatui_image::picker::Picker::halfblocks());
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
         terminal.draw(|f| a.draw(f, f.area(), &Here::alone(&ws), true, &media)).unwrap();
         let shown: Vec<usize> = a.rows.iter().flatten().copied().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
@@ -1670,11 +1657,11 @@ mod tests {
         a.set_items(Tab::All, (1..=3).map(|n| it(&n.to_string())).collect(), Some("next".into()));
         a.loading = true;
         for height in 0..=4 {
-            a.scroll = 99;
+            a.view.push(Intent::Lines(99));
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, height)).unwrap().draw(|f| a.draw(f, f.area(), &Here::alone(&ws), true, &media)).unwrap();
         }
         // With no room the end is not on screen: no page is asked for.
-        a.loading = false;
+        (a.loading, a.selected) = (false, 0);
         ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 3)).unwrap().draw(|f| a.draw(f, f.area(), &Here::alone(&ws), true, &media)).unwrap();
         assert_eq!(a.next_page(), None);
     }
@@ -2033,7 +2020,7 @@ mod tests {
         };
         draw(&mut a);
         // Scrolled down (a scroll of yours): the top item on screen.
-        (a.scroll, a.scrolled) = (40, true);
+        a.key(Intent::Lines(40));
         draw(&mut a);
         assert_eq!(Some(&a.selected), a.shown.first(), "the top one");
         // ↓ and a page down move from there.
@@ -2041,17 +2028,18 @@ mod tests {
         a.move_by(1);
         draw(&mut a);
         assert_eq!((a.selected, a.shown.clone()), (first[1], first.clone()), "the next one, the view stays");
-        a.move_by(a.page());
+        a.key(Intent::Half(1));
         draw(&mut a);
-        assert!(a.shown.contains(&a.selected) && a.selected > first[1], "a page further, on screen");
+        assert!(a.shown.contains(&a.selected) && a.selected >= first[1], "half a page further, on screen");
         // Scrolled up: the bottom one.
-        (a.scroll, a.scrolled) = (0, true);
+        a.key(Intent::Lines(-1000));
         draw(&mut a);
         assert_eq!(Some(&a.selected), a.shown.last(), "the bottom one");
     }
 
     #[test]
-    fn a_rewrap_keeps_the_selection_on_screen() {
+    fn a_rewrap_keeps_the_view_and_the_selection() {
+        // Shorter or narrower (a resize): not a scroll; the view keeps the item on its top row, the selection stays.
         let ws = ws();
         let media = super::super::media::Media::with(ratatui_image::picker::Picker::halfblocks());
         let it = |key: &str| item(key, Kind::Mention("at_user".into()), "C1", key, None, false, noon(0));
@@ -2065,17 +2053,22 @@ mod tests {
             a.move_by(1);
             draw(&mut a, 100, 30);
         }
-        let sel = a.selected;
+        // Scrolled so an item's line is on the top row.
+        while a.rows[0].is_none() || a.view.drawn() == 0 {
+            a.key(Intent::Lines(1));
+            draw(&mut a, 100, 30);
+        }
+        let (sel, top) = (a.selected, a.rows[0]);
         for (width, height) in [(100, 14), (50, 14)] {
             draw(&mut a, width, height);
             assert_eq!(a.selected, sel, "{width}×{height}: the same item");
-            assert!(a.shown.contains(&sel), "{width}×{height}: on screen");
+            assert_eq!(a.rows[0], top, "{width}×{height}: the same item on the top row");
         }
     }
 
     #[test]
-    fn growth_above_the_selection_never_moves_it() {
-        // Not a scroll: an item's message coming in, then a pill row on it, above the selection.
+    fn growth_above_the_view_never_moves_it() {
+        // Not a scroll: an item's message coming in, then a pill row on it, above the view.
         let ws = ws();
         let media = super::super::media::Media::with(ratatui_image::picker::Picker::halfblocks());
         let it = |key: &str| item(key, Kind::Mention("at_user".into()), "C1", key, None, false, noon(0));
@@ -2087,20 +2080,21 @@ mod tests {
         };
         draw(&mut a);
         let row_of = |a: &Activity| a.rows.iter().position(|r| *r == Some(a.selected));
-        while row_of(&a).is_none_or(|row| row < 24) {
-            a.move_by(1);
-            draw(&mut a);
-        }
-        let (sel, at) = (a.selected, row_of(&a));
-        let top = a.items.as_ref().unwrap()[a.shown[0]].message_key();
-        a.add_message(top.clone(), Some(Message { ts: top.1.clone(), user: Some("U2".into()), text: "one\ntwo\nthree".into(), ..Default::default() }));
+        // Scrolled down, an item in the middle selected.
+        a.key(Intent::Lines(20));
         draw(&mut a);
-        assert_eq!((a.selected, row_of(&a)), (sel, at), "its message came in above: the same item, on its row");
-        for m in a.copies_mut(&top.0, &top.1) {
+        a.selected = a.shown[a.shown.len() / 2];
+        draw(&mut a);
+        let (sel, at, rows) = (a.selected, row_of(&a), a.rows.clone());
+        let above = a.items.as_ref().unwrap()[a.shown[0] - 2].message_key();
+        a.add_message(above.clone(), Some(Message { ts: above.1.clone(), user: Some("U2".into()), text: "one\ntwo\nthree".into(), ..Default::default() }));
+        draw(&mut a);
+        assert_eq!((a.selected, row_of(&a), &a.rows), (sel, at, &rows), "its message came in above: the same view");
+        for m in a.copies_mut(&above.0, &above.1) {
             m.reactions.push(slack_core::types::Reaction { name: "eyes".into(), users: vec!["U2".into()], count: 1 });
         }
         draw(&mut a);
-        assert_eq!((a.selected, row_of(&a)), (sel, at), "a pill row above");
+        assert_eq!((a.selected, row_of(&a), &a.rows), (sel, at, &rows), "a pill row above");
     }
 
     #[test]
@@ -2118,7 +2112,7 @@ mod tests {
         let mut act = |a: &mut Activity, act: Act| -> OnScreen {
             match act {
                 Act::Draw => {}
-                Act::Wheel(lines) => (a.scroll, a.scrolled) = (a.scroll.saturating_add_signed(lines), true),
+                Act::Wheel(lines) => a.key(Intent::Lines(lines)),
                 Act::Key(by) => a.move_by(by),
                 Act::Rewrap => height = 6,
                 Act::Arrive => {
@@ -2130,14 +2124,15 @@ mod tests {
             terminal.draw(|f| a.draw(f, f.area(), &Here::alone(&ws), true, &media)).unwrap();
             let text = super::super::threads::rows_text(terminal.backend().buffer(), a.list);
             let shown = |n: usize| a.rows.contains(&Some(n));
-            let at_end = a.cache.as_ref().is_some_and(|c| a.scroll + a.list.height as usize >= c.built.lines.len());
-            OnScreen { text, top: Some(a.scroll), at_top: a.scroll == 0, at_end, tall_shown: shown(2), tall_selected: a.selected == 2, selection_shown: shown(a.selected) }
+            let top = a.view.drawn();
+            let at_end = a.cache.as_ref().is_some_and(|c| top + a.list.height as usize >= c.built.lines.len());
+            OnScreen { text, top: Some(top), at_top: top == 0, at_end, tall_shown: shown(2), tall_selected: a.selected == 2, selection_shown: shown(a.selected) }
         };
         act(&mut a, Act::Draw);
         act(&mut a, Act::Key(2));
         super::super::threads::wheel_through_tall(&mut a, &mut act);
         // ↑/↓ onto it; its end on screen (3 lines on, the next one whole): a re-wrap, a message coming in above.
         a.selected = 2;
-        super::super::threads::keys_and_changes_on_tall(&mut a, &mut act, "tall 01", 3, false);
+        super::super::threads::steps_and_changes_on_tall(&mut a, &mut act, "tall 01", 3, false);
     }
 }

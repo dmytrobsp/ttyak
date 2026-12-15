@@ -23,6 +23,7 @@ use super::picker::EmojiPicker;
 use super::sidebar::Sidebar;
 use super::state::Workspace;
 use super::terminal::TerminalGuard;
+use super::viewport::{Edge, Intent};
 
 /// Results of background API calls.
 enum Net {
@@ -2338,13 +2339,13 @@ impl App {
                     Action::Close => self.close_view(),
                     Action::Up => t.move_by(-1),
                     Action::Down => t.move_by(1),
-                    Action::PageUp => t.move_by(-t.page()),
-                    Action::PageDown => t.move_by(t.page()),
-                    Action::Top => t.move_by(isize::MIN / 2),
-                    Action::Bottom => t.move_by(isize::MAX / 2),
-                    // Half of what is on screen, as in the messages.
-                    Action::HalfPageUp => t.move_by(-(t.page() / 2).max(1)),
-                    Action::HalfPageDown => t.move_by((t.page() / 2).max(1)),
+                    // Half a page, the selection staying while it shows, as in the messages.
+                    Action::PageUp | Action::HalfPageUp => t.key(Intent::Half(-1)),
+                    Action::PageDown | Action::HalfPageDown => t.key(Intent::Half(1)),
+                    Action::LineUp => t.key(Intent::Lines(-1)),
+                    Action::LineDown => t.key(Intent::Lines(1)),
+                    Action::Top => t.key(Intent::Edge(Edge::Top)),
+                    Action::Bottom => t.key(Intent::Edge(Edge::Bottom)),
                     Action::Refresh => self.open_view(View::Threads),
                     Action::Open => self.open_thread_item(),
                     // The composer under the feed, replying in the selected message's thread.
@@ -2363,13 +2364,13 @@ impl App {
                     Action::Close => self.close_view(),
                     Action::Up => a.move_by(-1),
                     Action::Down => a.move_by(1),
-                    Action::PageUp => a.move_by(-a.page()),
-                    Action::PageDown => a.move_by(a.page()),
-                    Action::Top => a.move_by(isize::MIN / 2),
-                    Action::Bottom => a.move_by(isize::MAX / 2),
-                    // Half of what is on screen, as in the messages.
-                    Action::HalfPageUp => a.move_by(-(a.page() / 2).max(1)),
-                    Action::HalfPageDown => a.move_by((a.page() / 2).max(1)),
+                    // Half a page, the selection staying while it shows, as in the messages.
+                    Action::PageUp | Action::HalfPageUp => a.key(Intent::Half(-1)),
+                    Action::PageDown | Action::HalfPageDown => a.key(Intent::Half(1)),
+                    Action::LineUp => a.key(Intent::Lines(-1)),
+                    Action::LineDown => a.key(Intent::Lines(1)),
+                    Action::Top => a.key(Intent::Edge(Edge::Top)),
+                    Action::Bottom => a.key(Intent::Edge(Edge::Bottom)),
                     Action::Refresh => self.open_view(View::Activity),
                     Action::Open => self.open_activity_item(),
                     Action::NextTab => {
@@ -2394,13 +2395,13 @@ impl App {
                     Action::Close => self.close_view(),
                     Action::Up => h.move_by(-1),
                     Action::Down => h.move_by(1),
-                    Action::PageUp => h.move_by(-h.page()),
-                    Action::PageDown => h.move_by(h.page()),
-                    Action::Top => h.move_by(isize::MIN / 2),
-                    Action::Bottom => h.move_by(isize::MAX / 2),
-                    // Half of what is on screen, as in the messages.
-                    Action::HalfPageUp => h.move_by(-(h.page() / 2).max(1)),
-                    Action::HalfPageDown => h.move_by((h.page() / 2).max(1)),
+                    // Half a page, the selection staying while it shows, as in the messages.
+                    Action::PageUp | Action::HalfPageUp => h.key(Intent::Half(-1)),
+                    Action::PageDown | Action::HalfPageDown => h.key(Intent::Half(1)),
+                    Action::LineUp => h.key(Intent::Lines(-1)),
+                    Action::LineDown => h.key(Intent::Lines(1)),
+                    Action::Top => h.key(Intent::Edge(Edge::Top)),
+                    Action::Bottom => h.key(Intent::Edge(Edge::Bottom)),
                     Action::Refresh => self.open_view(View::Huddles),
                     Action::Open => self.open_huddle_item(),
                     _ => {}
@@ -2408,6 +2409,18 @@ impl App {
             }
             View::Conversation => {}
         }
+    }
+
+    /// A view glides: the main loop draws frames ([`viewport::FRAME`](super::viewport::FRAME) apart) until none does.
+    fn gliding(&self) -> bool {
+        self.threads.view.gliding() || self.activity.view.gliding() || self.huddles.view.gliding()
+    }
+
+    /// A frame tick at `now` (drawn next): a glide in a view that is not drawn any more ends once its time is up.
+    fn glide_frame(&mut self, now: std::time::Instant) {
+        self.threads.view.settle(now);
+        self.activity.view.settle(now);
+        self.huddles.view.settle(now);
     }
 
     /// The area of the view shown at the last draw (empty for the conversation).
@@ -5560,6 +5573,9 @@ async fn run_workspace(
     let mut video_tick = tokio::time::interval(Duration::from_millis(40));
     // Redraws the call bar's level meters.
     let mut call_tick = tokio::time::interval(Duration::from_millis(100));
+    // Draws the frames of a glide, only while one runs.
+    let mut glide_tick = tokio::time::interval(super::viewport::FRAME);
+    glide_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         app.expire_status(std::time::Instant::now());
         app.follow_profiles(std::time::Instant::now());
@@ -5682,6 +5698,7 @@ async fn run_workspace(
                 }
             }
             _ = call_tick.tick(), if app.call.is_some() => {}
+            _ = glide_tick.tick(), if app.gliding() => app.glide_frame(std::time::Instant::now()),
             _ = video_tick.tick(), if app.player.is_some() => {
                 if let Some(p) = app.player.as_mut() {
                     p.advance();
@@ -6533,16 +6550,18 @@ fn handle_main(app: &mut App, ev: Event) -> bool {
                     v.scroll += 1;
                 }
             }
-            // The wheel over the Threads feed scrolls it, as in a conversation.
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if app.view == View::Threads && app.threads.area.contains((m.column, m.row).into()) => {
-                app.threads.scroll_by(if m.kind == MouseEventKind::ScrollDown { 3 } else { -3 });
-            }
-            // The wheel over a view moves its selection a step, like the keys.
+            // The wheel over a view scrolls it three lines, as in a conversation: its selection stays while it shows.
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if app.view_area().contains((m.column, m.row).into()) => {
-                app.threads.hover = None;
+                let lines = if m.kind == MouseEventKind::ScrollDown { 3 } else { -3 };
+                match app.view {
+                    View::Threads => app.threads.scroll_by(lines),
+                    View::Activity => app.activity.key(Intent::Lines(lines)),
+                    View::Huddles => app.huddles.key(Intent::Lines(lines)),
+                    View::Conversation => {}
+                }
+                // (What is under the pointer waits for its next move.)
                 app.activity.hover = None;
                 app.huddles.hover = None;
-                app.view_action(if m.kind == MouseEventKind::ScrollDown { Action::Down } else { Action::Up });
             }
             MouseEventKind::ScrollUp if app.sidebar.area.contains((m.column, m.row).into()) => app.browse_sidebar(-1, false),
             MouseEventKind::ScrollDown if app.sidebar.area.contains((m.column, m.row).into()) => app.browse_sidebar(1, false),
@@ -7646,6 +7665,8 @@ fn bottom_rows(area: Rect, call_rows: u16) -> [Rect; 3] {
 
 fn draw(f: &mut ratatui::Frame, app: &mut App) {
     app.screen = f.area();
+    // The time of this frame, for the views that glide.
+    super::listview::start_frame(std::time::Instant::now(), app.ws.settings.messages.smooth_scrolling);
     // A sequence started before a dialog opened (or closed) is over.
     let mode = app.mode();
     app.pending.sync(mode);
@@ -11018,8 +11039,9 @@ mod tests {
         assert!(app.ws.joinable_live(None).is_empty(), "R1 is not live again, the badge is 0");
     }
 
-    /// g / G / Ctrl+D / Ctrl+U in a view: `at` reads the selection as an index into its items, `shown` how many are on screen.
-    fn top_bottom_and_half_pages(app: &mut super::App, count: usize, at: impl Fn(&super::App) -> usize, shown: impl Fn(&super::App) -> usize) {
+    /// g / G / Ctrl+U to the top in a view: `at` reads the selection as an index into its items. (Half pages:
+    /// [`half_page_keeps_focus`].)
+    fn top_bottom_and_half_pages(app: &mut super::App, count: usize, at: impl Fn(&super::App) -> usize) {
         use crossterm::event::{KeyCode, KeyModifiers};
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         terminal.draw(|f| super::draw(f, app)).unwrap();
@@ -11028,26 +11050,18 @@ mod tests {
             press(app, code, mods);
             terminal.draw(|f| super::draw(f, app)).unwrap();
         };
-        let half = shown(app) / 2;
-        assert!(half >= 1 && half * 4 < count, "the test needs a list longer than a page ({half} of {count})");
         key(app, KeyCode::Char('G'), KeyModifiers::SHIFT);
         assert_eq!(at(app), count - 1, "G: the last");
         key(app, KeyCode::Char('g'), KeyModifiers::NONE);
         assert_eq!(at(app), 0, "g: the first");
-        // Half of what is on screen then (the rows on screen differ with the scroll).
-        let half = shown(app) / 2;
         key(app, KeyCode::Char('d'), KeyModifiers::CONTROL);
-        assert_eq!(at(app), half, "Ctrl+D: half a page down");
-        let (here, half) = (at(app), shown(app) / 2);
         key(app, KeyCode::Char('d'), KeyModifiers::CONTROL);
-        assert_eq!(at(app), here + half, "Ctrl+D again");
-        let (here, half) = (at(app), shown(app) / 2);
-        key(app, KeyCode::Char('u'), KeyModifiers::CONTROL);
-        assert_eq!(at(app), here - half, "Ctrl+U: half a page up");
+        assert!(at(app) > 0, "Ctrl+D twice: the first is off the view, the selection followed");
+        let far = at(app);
         for _ in 0..count {
             key(app, KeyCode::Char('u'), KeyModifiers::CONTROL);
         }
-        assert_eq!(at(app), 0, "Ctrl+U stops at the first");
+        assert!(at(app) <= far, "Ctrl+U to the top: the selection followed onto the first page ({})", at(app));
     }
 
     #[tokio::test]
@@ -11059,7 +11073,7 @@ mod tests {
         let entries: Vec<_> = (0..30).map(|n| super::super::threads::Entry { channel: "C1".into(), root: slack_core::types::Message { ts: format!("{}.0", 100 + n), text: "a".into(), ..Default::default() }, ..Default::default() }).collect();
         app.threads.add_page(entries, false);
         let index = |app: &super::App| app.threads.selected.as_ref().map_or(0, |(_, ts)| ts[..3].parse::<usize>().unwrap() - 100);
-        top_bottom_and_half_pages(&mut app, 30, index, |app| app.threads.page() as usize);
+        top_bottom_and_half_pages(&mut app, 30, index);
     }
 
     #[tokio::test]
@@ -11072,7 +11086,7 @@ mod tests {
             .map(|n| super::super::activity::Item { key: format!("k{n}"), ty: "at_user".into(), kind: super::super::activity::Kind::Mention("at_user".into()), channel: "C1".into(), ts: format!("{}.0", 1000 - n), author: None, unread: false, when: (1000 - n) as f64, ..Default::default() })
             .collect();
         app.activity.set_items(super::super::activity::Tab::All, items, None);
-        top_bottom_and_half_pages(&mut app, 40, |app| app.activity.selected, |app| app.activity.page() as usize);
+        top_bottom_and_half_pages(&mut app, 40, |app| app.activity.selected);
     }
 
     #[tokio::test]
@@ -11088,7 +11102,192 @@ mod tests {
             Some(super::super::huddles::Row::Past(n)) => n,
             _ => 0,
         };
-        top_bottom_and_half_pages(&mut app, 40, index, |app| app.huddles.page() as usize);
+        top_bottom_and_half_pages(&mut app, 40, index);
+    }
+
+    /// One of the three views that list what you read (Threads, Activity, Huddles), shown in an app with a long list:
+    /// how to read its selection and the item drawn on a row (both as an index into the list), its list's area, and how
+    /// to select an item.
+    struct ListKit {
+        name: &'static str,
+        at: fn(&super::App) -> usize,
+        row: fn(&super::App, u16) -> Option<usize>,
+        list: fn(&super::App) -> ratatui::layout::Rect,
+        select: fn(&mut super::App, usize),
+    }
+
+    /// The app with view `n` of Threads, Activity and Huddles open, its long list in, and its kit.
+    fn long_list(n: usize) -> (super::App, ListKit) {
+        use super::super::huddles::Row;
+        use super::Action;
+        let (mut app, _net) = test_app();
+        let ts = |n: usize| format!("{}.0", 100 + n);
+        match n {
+            0 => {
+                super::run_global(&mut app, Action::Threads);
+                let entries: Vec<_> = (0..30).map(|n| super::super::threads::Entry { channel: "C1".into(), root: slack_core::types::Message { ts: ts(n), text: "a".into(), ..Default::default() }, ..Default::default() }).collect();
+                app.threads.add_page(entries, false);
+                let kit = ListKit {
+                    name: "threads",
+                    at: |app| app.threads.selected.as_ref().map_or(0, |(_, ts)| ts[..3].parse::<usize>().unwrap() - 100),
+                    row: |app, y| app.threads.message_at(app.threads.list.x + 5, y).and_then(|(_, ts)| ts[..3].parse::<usize>().ok()).map(|n| n - 100),
+                    list: |app| app.threads.list,
+                    select: |app, n| app.threads.selected = Some(("C1".into(), format!("{}.0", 100 + n))),
+                };
+                (app, kit)
+            }
+            1 => {
+                super::run_global(&mut app, Action::Activity);
+                let items: Vec<_> = (0..40)
+                    .map(|n| super::super::activity::Item { key: format!("k{n}"), ty: "at_user".into(), kind: super::super::activity::Kind::Mention("at_user".into()), channel: "C1".into(), ts: format!("{}.0", 1000 - n), author: None, unread: false, when: (1000 - n) as f64, ..Default::default() })
+                    .collect();
+                app.activity.set_items(super::super::activity::Tab::All, items, None);
+                let kit = ListKit { name: "activity", at: |app| app.activity.selected, row: |app, y| app.activity.row_at(app.activity.list.x + 5, y), list: |app| app.activity.list, select: |app, n| app.activity.selected = n };
+                (app, kit)
+            }
+            _ => {
+                super::run_global(&mut app, Action::Huddles);
+                let generation = app.huddles.generation;
+                let past: Vec<_> = (0..40).map(|n| slack_core::types::PastHuddle { id: format!("R{n}"), channel: "C1".into(), ended: true, start: 1000 - n, end: 1001 - n, ..Default::default() }).collect();
+                app.huddles.add_page(generation, false, past, None);
+                let kit = ListKit {
+                    name: "huddles",
+                    at: |app| match app.huddles.selected {
+                        Some(Row::Past(n)) => n,
+                        _ => 0,
+                    },
+                    row: |app, y| match app.huddles.row_at(app.huddles.list.x + 5, y) {
+                        Some(Row::Past(n)) => Some(n),
+                        _ => None,
+                    },
+                    list: |app| app.huddles.list,
+                    select: |app, n| app.huddles.selected = Some(Row::Past(n)),
+                };
+                (app, kit)
+            }
+        }
+    }
+
+    /// The rows of `area` as drawn last in `terminal`.
+    fn drawn_rows(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>, area: ratatui::layout::Rect) -> Vec<String> {
+        super::super::threads::rows_text(terminal.backend().buffer(), area)
+    }
+
+    #[tokio::test]
+    async fn wheel_scrolls_activity_and_huddles() {
+        // (#49: the wheel over Activity and Huddles stepped their selection; it scrolls them, as over Threads.)
+        for n in 0..3 {
+            let (mut app, kit) = long_list(n);
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let list = (kit.list)(&app);
+            // An item in the middle of the screen selected.
+            let middle = (list.y + list.height / 2..list.bottom()).find_map(|y| (kit.row)(&app, y)).unwrap();
+            (kit.select)(&mut app, middle);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let before = drawn_rows(&terminal, list);
+            wheel(&mut app, true, list.x + 2, list.y + 1);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let after = drawn_rows(&terminal, list);
+            assert_eq!(after[..after.len() - 3], before[3..], "{}: three lines down\n{}", kit.name, after.join("\n"));
+            assert_eq!((kit.at)(&app), middle, "{}: the selection stays while it shows", kit.name);
+            wheel(&mut app, false, list.x + 2, list.y + 1);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            assert_eq!((drawn_rows(&terminal, list), (kit.at)(&app)), (before, middle), "{}: and back up", kit.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn half_page_keeps_focus() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        for n in 0..3 {
+            let (mut app, kit) = long_list(n);
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let list = (kit.list)(&app);
+            let (h, half) = (list.height as usize, (list.height as usize / 2).max(1));
+            // The item on the bottom rows selected: it stays on screen after half a page.
+            let low = (list.y..list.bottom()).rev().find_map(|y| (kit.row)(&app, y)).unwrap();
+            (kit.select)(&mut app, low);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            for (code, mods, what) in [(KeyCode::Char('d'), KeyModifiers::CONTROL, "Ctrl+D"), (KeyCode::PageDown, KeyModifiers::NONE, "PgDn")] {
+                let before = drawn_rows(&terminal, list);
+                press(&mut app, code, mods);
+                terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+                let after = drawn_rows(&terminal, list);
+                assert_eq!(after[..h - half], before[half..], "{}: {what} moves the view half a page\n{}", kit.name, after.join("\n"));
+                if (list.y..list.bottom()).any(|y| (kit.row)(&app, y) == Some(low)) {
+                    assert_eq!((kit.at)(&app), low, "{}: {what} keeps the selection while it shows", kit.name);
+                }
+            }
+            // Pressed on until the selection is off the view: it follows, onto the top item shown.
+            for _ in 0..4 {
+                press(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+                terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            }
+            let top = (list.y..list.bottom()).find_map(|y| (kit.row)(&app, y)).unwrap();
+            let at = (kit.at)(&app);
+            assert!(at > low && (at == top || at == top + 1), "{}: followed onto the top ({at}, top {top})", kit.name);
+            // Up again: PgUp is half a page too.
+            let before = drawn_rows(&terminal, list);
+            press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            assert_eq!(drawn_rows(&terminal, list)[half..], before[..h - half], "{}: PgUp half a page", kit.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn step_reveals_exactly() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        for n in 0..3 {
+            let (mut app, kit) = long_list(n);
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let list = (kit.list)(&app);
+            let rows_of = |app: &super::App, sel: usize| (list.y..list.bottom()).filter(|&y| (kit.row)(app, y) == Some(sel)).collect::<Vec<u16>>();
+            let mut moved = 0;
+            for (code, step) in [(KeyCode::Down, 1isize), (KeyCode::Up, -1)] {
+                for _ in 0..25 {
+                    let (was, before) = ((kit.at)(&app), drawn_rows(&terminal, list));
+                    press(&mut app, code, KeyModifiers::NONE);
+                    terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+                    let (at, after) = ((kit.at)(&app), drawn_rows(&terminal, list));
+                    assert_eq!(at as isize, was as isize + step, "{}: one item per press", kit.name);
+                    let rows = rows_of(&app, at);
+                    assert!(!rows.is_empty(), "{}: the selection shows", kit.name);
+                    if after != before {
+                        moved += 1;
+                        // The least move: the item just shows, at the edge it was entered from.
+                        let edge = if step > 0 { rows.last() == Some(&(list.bottom() - 1)) } else { rows[0] <= list.y + 1 };
+                        assert!(edge, "{}: {step}: only as far as it takes (rows {rows:?})\n{}", kit.name, after.join("\n"));
+                    }
+                }
+            }
+            assert!(moved > 0, "{}: the view moved", kit.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn shift_arrows_scroll_a_list_by_a_line() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        for n in 0..3 {
+            let (mut app, kit) = long_list(n);
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let list = (kit.list)(&app);
+            let low = (list.y..list.bottom()).rev().find_map(|y| (kit.row)(&app, y)).unwrap();
+            (kit.select)(&mut app, low);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let before = drawn_rows(&terminal, list);
+            press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let after = drawn_rows(&terminal, list);
+            assert_eq!(after[..after.len() - 1], before[1..], "{}: Shift+↓ one line", kit.name);
+            assert_eq!((kit.at)(&app), low, "{}: the selection stays", kit.name);
+            press(&mut app, KeyCode::Up, KeyModifiers::SHIFT);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            assert_eq!(drawn_rows(&terminal, list), before, "{}: Shift+↑ back", kit.name);
+        }
     }
 
     #[tokio::test]
@@ -12892,7 +13091,7 @@ mod tests {
             wheel(&mut app, false, x, y);
         }
         drawn(&mut app);
-        assert_eq!(app.threads.selected.as_ref(), feed_shown(&app).last(), "the wheel up: the bottom one");
+        assert!(feed_shown(&app).contains(app.threads.selected.as_ref().unwrap()), "the wheel up: still on screen");
         // Activity: forty items; PgDn, the wheel, j.
         go(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
         let dm = |n: usize| serde_json::json!({"feed_ts": format!("{}.0", 1000 - n), "is_unread": false, "key": format!("k{n}"), "item": {"type": "dm", "bundle_info": {"payload": {"dm_entry": {"latest_message": {"channel": "DU2", "ts": format!("{n}.0")}}}}}});
@@ -13322,7 +13521,10 @@ mod tests {
         settle(&mut app, false);
         drawn(&mut app);
         assert!(app.threads.find("C1", "99.300000").is_some(), "in the feed");
-        assert_eq!((app.threads.selected.clone(), row(&app)), (picked, at), "the same message, on its row");
+        // (The view at the top of the feed shows what arrives above, as a conversation at its newest shows what
+        // arrives below.)
+        let _ = at;
+        assert_eq!(app.threads.selected.clone(), picked, "the same message");
         // `i`: the box replies in the thread picked.
         go(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
         assert_eq!(app.feed_reply, thread, "aimed at the thread picked");
