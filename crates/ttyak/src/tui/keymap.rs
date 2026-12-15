@@ -608,6 +608,8 @@ actions! {
     Search {
         Up "up" "previous result" "up" "🔼" ["up"]
         Down "down" "next result" "down" "🔽" ["down", "tab"]
+        PageUp "page_up" "half a page up" "page up" "⏫" ["pageup"]
+        PageDown "page_down" "half a page down" "page down" "⏬" ["pagedown"]
         Open "open" "search, or go to the result" "search / go" "🚀" ["enter"]
         Close "close" "close" "close" "❎" ["esc"]
         Erase "erase" "delete a character" "erase" "🧽" ["backspace"]
@@ -627,6 +629,8 @@ actions! {
         NextTab "next_tab" "next tab" "next tab" "⏩" ["right", "l", "tab"]
         Up "up" "previous row" "up" "🔼" ["up", "k"]
         Down "down" "next row" "down" "🔽" ["down", "j"]
+        PageUp "page_up" "half a page up" "page up" "⏫" ["pageup"]
+        PageDown "page_down" "half a page down" "page down" "⏬" ["pagedown"]
         Open "open" "member: profile · pin: go to the message" "open" "📂" ["enter"]
     }
     Profile {
@@ -697,6 +701,8 @@ actions! {
         Close "close" "close" "close" "❎" ["esc", "q"]
         Up "up" "previous choice" "up" "🔼" ["up", "k"]
         Down "down" "next choice" "down" "🔽" ["down", "j"]
+        PageUp "page_up" "half a page up" "page up" "⏫" ["pageup"]
+        PageDown "page_down" "half a page down" "page down" "⏬" ["pagedown"]
         Top "top" "first choice" "top" "🔝" ["home", "g"]
         Bottom "bottom" "last choice" "bottom" "🔚" ["end", "G"]
         Open "choose" "move there (New section…: name it)" "move" "📦" ["enter"]
@@ -746,6 +752,8 @@ actions! {
     Preferences {
         Up "up" "previous setting" "up" "🔼" ["up", "k"]
         Down "down" "next setting" "down" "🔽" ["down", "j"]
+        PageUp "page_up" "half a page up" "page up" "⏫" ["pageup"]
+        PageDown "page_down" "half a page down" "page down" "⏬" ["pagedown"]
         PrevTab "previous_category" "previous category" "previous category" "⏪" ["left", "h", "shift+tab"]
         NextTab "next_category" "next category" "next category" "⏩" ["right", "l", "tab"]
         Open "change" "change the setting (Keys: record the new keys; on a group: rename it)" "change" "🔀" ["enter", "space"]
@@ -760,12 +768,16 @@ actions! {
     Menu {
         Up "up" "previous item" "up" "🔼" ["up", "k"]
         Down "down" "next item" "down" "🔽" ["down", "j"]
+        PageUp "page_up" "half a page up" "page up" "⏫" ["pageup"]
+        PageDown "page_down" "half a page down" "page down" "⏬" ["pagedown"]
         Open "choose" "do it" "do it" "✅" ["enter", "space"]
         Close "close" "close" "close" "❎" ["esc", "q"]
     }
     Save {
         Up "up" "previous file" "up" "🔼" ["up", "k"]
         Down "down" "next file" "down" "🔽" ["down", "j"]
+        PageUp "page_up" "half a page up" "page up" "⏫" ["pageup"]
+        PageDown "page_down" "half a page down" "page down" "⏬" ["pagedown"]
         Tick "tick" "tick / untick the file" "tick" "✅" ["space"]
         TickAll "tick_all" "tick all / none" "tick all" "💯" ["a"]
         Folder "folder" "edit the folder (Tab there completes it)" "folder" "📁" ["tab"]

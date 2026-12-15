@@ -5882,6 +5882,11 @@ fn handle_event(app: &mut App, ev: Event) -> bool {
     keep_going
 }
 
+/// Items half a page moves in a popup's list `rows` rows high (at least one).
+fn half_of(rows: u16) -> isize {
+    (rows as isize / 2).max(1)
+}
+
 /// What a key does in a view of lines with no selection (the help, the snippet view): ↑/↓ and Shift+↑/↓ a line,
 /// Ctrl+D/U and PgUp/PgDn half a view, Home/End to its ends.
 fn line_view_intent(action: Action) -> Option<Intent<usize>> {
@@ -5931,6 +5936,8 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
             match choice {
                 Some(Ok(Action::Up)) => m.move_by(-1),
                 Some(Ok(Action::Down)) => m.move_by(1),
+                Some(Ok(Action::PageUp)) => m.move_by(-half_of(m.area.height.saturating_sub(2))),
+                Some(Ok(Action::PageDown)) => m.move_by(half_of(m.area.height.saturating_sub(2))),
                 Some(Ok(Action::Open)) => app.run_menu(),
                 Some(Ok(Action::Close)) => app.menu = None,
                 Some(Err(n)) => {
@@ -6061,6 +6068,8 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 Some(Action::Close) => app.prefs = None,
                 Some(Action::Up) => p.move_by(-1, &app.keys),
                 Some(Action::Down) => p.move_by(1, &app.keys),
+                Some(Action::PageUp) => p.move_by(-half_of(p.list.height), &app.keys),
+                Some(Action::PageDown) => p.move_by(half_of(p.list.height), &app.keys),
                 Some(Action::PrevTab) => p.switch_category(-1),
                 Some(Action::NextTab) => p.switch_category(1),
                 Some(Action::Open) => app.change_preference(),
@@ -6131,6 +6140,8 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 (None, Some(Action::Close)) => app.mover = None,
                 (None, Some(Action::Up)) => m.move_by(-1),
                 (None, Some(Action::Down)) => m.move_by(1),
+                (None, Some(Action::PageUp)) => m.move_by(-half_of(m.list.height)),
+                (None, Some(Action::PageDown)) => m.move_by(half_of(m.list.height)),
                 (None, Some(Action::Top)) => m.move_by(isize::MIN / 2),
                 (None, Some(Action::Bottom)) => m.move_by(isize::MAX / 2),
                 (None, Some(Action::Open)) if on_new => m.naming = Some(String::new()),
@@ -6160,6 +6171,8 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 match save {
                     Some(Action::Up) => d.move_by(-1),
                     Some(Action::Down) => d.move_by(1),
+                    Some(Action::PageUp) => d.move_by(-d.half_page()),
+                    Some(Action::PageDown) => d.move_by(d.half_page()),
                     Some(Action::Tick) => d.tick(),
                     Some(Action::TickAll) => d.tick_all(),
                     Some(Action::Folder) => d.editing = true,
@@ -6220,6 +6233,8 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 Some(Action::NextTab) => d.switch_tab(1),
                 Some(Action::Up) => d.move_by(-1),
                 Some(Action::Down) => d.move_by(1),
+                Some(Action::PageUp) => d.half(-1),
+                Some(Action::PageDown) => d.half(1),
                 Some(Action::Open) => app.details_enter(),
                 _ => {}
             }
@@ -6232,6 +6247,12 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 Some(Action::Up) => search.move_by(-1),
                 Some(Action::Down) => {
                     search.move_by(1);
+                    app.search_more();
+                }
+                // (Two rows to a hit.)
+                Some(Action::PageUp) => search.move_by(-half_of(search.list.height / 2)),
+                Some(Action::PageDown) => {
+                    search.move_by(half_of(search.list.height / 2));
                     app.search_more();
                 }
                 Some(Action::Open) => app.search_enter(),
@@ -11565,6 +11586,109 @@ mod tests {
         terminal = draw(&mut app);
         assert_eq!((rows(&terminal), selected_row(&terminal, list)), (shown, Some(list.bottom() - 2)));
         fake_clock(t0, false);
+    }
+
+    #[tokio::test]
+    async fn page_keys_do_not_reach_behind_a_dialog() {
+        use super::Focus;
+        use crossterm::event::{KeyCode, KeyModifiers};
+        // A dialog without page keys of its own takes PgUp/PgDn: the conversation behind it stays where it was.
+        let opens: Vec<(&str, fn(&mut super::App))> = vec![
+            ("profile", |app| app.profile = super::super::profile::ProfileCard::new(vec!["U2".into()])),
+            ("viewer", |app| app.viewer = Some(super::super::viewer::Viewer::new(vec![slack_core::types::File { id: "F1".into(), name: "p.png".into(), mimetype: "image/png".into(), ..Default::default() }], 0))),
+            ("details", |app| app.details = Some(super::super::details::Details::new("C1".into()))),
+            ("search", |app| app.search = Some(super::super::search::Search::default())),
+            ("mover", |app| app.mover = Some(super::super::sections::MovePicker::new(&app.ws, "C1".into()))),
+            ("save", |app| app.save = Some(super::super::save::SaveDialog::new(vec![slack_core::types::File { id: "F1".into(), name: "a.txt".into(), ..Default::default() }], std::path::Path::new("/tmp/x")))),
+            ("menu", |app| {
+                let all = super::super::menu::Offers { own: true, open: true, save: true, text: true, reply: false };
+                app.menu = Some(super::super::menu::Menu::new(super::super::menu::Target::Conversation, (2, 2), &app.keys, all, true, false, false));
+            }),
+            ("preferences", |app| app.prefs = Some(super::super::prefs::Prefs::default())),
+        ];
+        let close = |app: &mut super::App| {
+            (app.profile, app.viewer, app.confirm, app.details, app.search, app.mover, app.save, app.menu, app.prefs) = (None, None, None, None, None, None, None, None, None);
+        };
+        let (mut app, _net) = with_channels(&["C1", "C2"]);
+        long_c1(&mut app, 200, 0);
+        app.jump_to("C1");
+        settle(&mut app, true);
+        app.focus = Focus::Messages;
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        // Up a page or two first: PgDn has somewhere to go.
+        press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+        press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let pane = app.messages.area;
+        let before = drawn_rows(&terminal, pane);
+        for (name, open) in opens {
+            open(&mut app);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            assert!(app.overlay().is_some(), "{name}: open");
+            for code in [KeyCode::PageUp, KeyCode::PageDown, KeyCode::PageDown] {
+                press(&mut app, code, KeyModifiers::NONE);
+                terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            }
+            close(&mut app);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            assert_eq!(drawn_rows(&terminal, pane), before, "{name}: the conversation behind stays");
+        }
+        // A question takes any key as its no: the key closes it and goes no further.
+        app.confirm = Some(super::Confirm::Leave("C1".into()));
+        press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert!(app.confirm.is_none());
+        assert_eq!(drawn_rows(&terminal, pane), before, "confirm: the conversation behind stays");
+        // Their own page keys: half a page of their list.
+        let lists: Vec<(&str, fn(&mut super::App), fn(&super::App) -> (usize, usize))> = vec![
+            ("details", |app| {
+                let mut d = super::super::details::Details::new("C1".into());
+                d.members = Some((0..60).map(|n| format!("U{n}")).collect());
+                d.tab = super::super::details::Tab::Members;
+                app.details = Some(d);
+            }, |app| app.details.as_ref().map_or((0, 0), |d| (d.first, d.list.height as usize / 2))),
+            ("search", |app| {
+                let hits: Vec<serde_json::Value> = (0..40).map(|n| serde_json::json!({"channel": {"id": "C1"}, "ts": format!("{}.0", 1000 + n), "user": "U2", "text": format!("hit {n}")})).collect();
+                let mut s = super::super::search::Search { query: "hit".into(), ..Default::default() };
+                s.add_page("hit".into(), 1, &serde_json::json!({"messages": {"matches": hits, "total": 40, "paging": {"pages": 1}}}));
+                app.search = Some(s);
+            }, |app| app.search.as_ref().map_or((0, 0), |s| (s.selected, (s.list.height as usize / 4).max(1)))),
+            ("save", |app| {
+                let files = (0..40).map(|n| slack_core::types::File { id: format!("F{n}"), name: format!("file{n}.txt"), ..Default::default() }).collect();
+                app.save = Some(super::super::save::SaveDialog::new(files, std::path::Path::new("/tmp/x")));
+            }, |app| app.save.as_ref().map_or((0, 0), |d| (d.selected, d.half_page() as usize))),
+            ("mover", |app| {
+                app.ws.sections = (0..40).map(|n| super::super::state::Section { id: format!("S{n}"), kind: "standard".into(), name: format!("section {n}"), ..Default::default() }).collect();
+                app.mover = Some(super::super::sections::MovePicker::new(&app.ws, "C1".into()));
+            }, |app| app.mover.as_ref().map_or((0, 0), |m| (m.selected, m.list.height as usize / 2))),
+            ("preferences", |app| {
+                // (Keys: the long list.)
+                let mut p = super::super::prefs::Prefs::default();
+                p.switch_category(-1);
+                app.prefs = Some(p);
+            }, |app| app.prefs.as_ref().map_or((0, 0), |p| (p.selected, p.list.height as usize / 2))),
+        ];
+        for (name, open, at) in lists {
+            open(&mut app);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let half = at(&app).1;
+            assert!(half > 0, "{name}");
+            press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            assert_eq!(at(&app).0, half, "{name}: PgDn half a page");
+            press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            assert_eq!(at(&app).0, 0, "{name}: PgUp");
+            close(&mut app);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            assert_eq!(drawn_rows(&terminal, pane), before, "{name}: the conversation behind stays");
+        }
+        // From the composer (no dialog) they still scroll the conversation above it.
+        app.focus = Focus::Composer;
+        press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_ne!(drawn_rows(&terminal, pane), before, "from the composer: the conversation");
     }
 
     #[tokio::test]

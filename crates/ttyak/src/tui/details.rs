@@ -89,6 +89,15 @@ impl Details {
         }
     }
 
+    /// PgUp/PgDn: half a view of the tab shown.
+    pub fn half(&mut self, dir: isize) {
+        if self.tab == Tab::About {
+            self.about.push(Intent::Half(dir));
+        } else {
+            self.key(Intent::Half(dir));
+        }
+    }
+
     fn key(&mut self, intent: Intent<usize>) {
         let mut sel = Some(self.selected);
         self.view.key(intent, &mut sel);

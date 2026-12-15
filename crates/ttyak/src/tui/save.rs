@@ -40,6 +40,11 @@ impl SaveDialog {
         SaveDialog { files, ticked, selected: 0, folder: shown_folder(folder), editing: false, area: Rect::default(), rows: Rect::default(), first: 0, hover: None, view: Default::default() }
     }
 
+    /// Files half a page moves (half the file rows shown at the last draw).
+    pub fn half_page(&self) -> isize {
+        (self.rows.height as isize / 2).max(1)
+    }
+
     pub fn move_by(&mut self, delta: isize) {
         self.selected = (self.selected as isize + delta).clamp(0, self.files.len().saturating_sub(1) as isize) as usize;
     }
