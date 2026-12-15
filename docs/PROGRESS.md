@@ -3,47 +3,37 @@
 The current state, in short. This page is rewritten when things change, never appended to; keep it near 100 lines.
 What happened before is in [history/](history/README.md), the plans' ledgers and `git log`.
 
-Last rewritten: 2026-12-14 (milestone 0.13.0 started).
+Last rewritten: 2026-12-15 (0.13.0 released, without macOS).
 
 ## Latest release
 
-- **0.12.3**, released 2026-10-29: [release page](https://github.com/dmytrobsp/ttyak/releases/tag/v0.12.3), the
-  first release of a milestone run by the multi-agent workflow (below).
-- What it brought: a conversation with more unread than a page loads back to the first of them (the "new" line in
-  the right place, a note past five pages), and a link or notification lands on its message; the Huddles view's
-  "1 h", names instead of ids, a start notice independent of event order, its short audio line translated; 307/308
-  redirects followed only to Slack's own hosts; mouse buttons 10 and 11 read and ignored; timeouts in pages.yml.
-- Before it: 0.12.2 (2026-10-26, Windows hardening, VIPs as in Slack, notification fixes), 0.12.1 and 0.12.0
-  (2026-10-25, attention: notifications, the bell, the tab title, clicks).
-- The wiki was published at the v0.12.3 tag; the README is the short front door, the
+- **0.13.0**, released 2026-12-15: [release page](https://github.com/dmytrobsp/ttyak/releases/tag/v0.13.0), from
+  milestone 0.13.0 (the maintainer's daily use; ledger
+  [2026-12-14-milestone-0.13.0.md](superpowers/ledgers/2026-12-14-milestone-0.13.0.md)).
+- What it brought: shortcuts by key position in Russian and Ukrainian layouts, with a switch in F6 → Keys (#73);
+  staying online while ttyak runs (#74: a `tickle` every minute); the workspace rail's count in the tile's corner
+  (#75); AltGr text on Windows (#76); Ctrl+Shift+letter as its own key; the Hyprland 0.57 raise (#72); CI and the
+  release on `macos-15` (#77).
+- **No macOS build in 0.13.0**: Apple's notarization refused the account (an agreement to accept), so
+  `packaging/held_back.json` holds macOS back at 0.12.3 — not built, the Homebrew tap at 0.12.3, install.sh and the
+  site give 0.12.3 on a Mac ([#85](https://github.com/dmytrobsp/ttyak/issues/85), [RELEASING.md](RELEASING.md) step 1).
+- Before it: 0.12.3 (2026-10-29), 0.12.2, 0.12.1 and 0.12.0 (October).
+- The wiki was published at the v0.13.0 tag; the README is the short front door, the
   [wiki](https://github.com/dmytrobsp/ttyak/wiki) is the manual.
-- The whole `cargo test` passed at 0.12.3: in CI on Linux and macOS, and on Windows in throwaway Windows 11 clones
+- The whole `cargo test` passed at 0.13.0: in CI on Linux and macOS, and on Windows in a throwaway Windows 11 clone
   (CI does not run the Windows tests: #61; the recipe in
   [live-testing.md](agents/live-testing.md#the-whole-cargo-test-in-a-clone)).
-- How a release is made: [RELEASING.md](RELEASING.md) (its dry run is now skipped unless the release build's own
-  inputs change).
+- How a release is made: [RELEASING.md](RELEASING.md).
 
 ## In flight
 
-- **Milestone [0.13.0](https://github.com/dmytrobsp/ttyak/milestone/5)** (started 2026-12-14, from the maintainer's
-  daily use): plan [2026-12-14-milestone-0.13.0.md](superpowers/plans/2026-12-14-milestone-0.13.0.md), ledger
-  [2026-12-14-milestone-0.13.0.md](superpowers/ledgers/2026-12-14-milestone-0.13.0.md). Units:
-  - `keys` — shortcuts in Russian and Ukrainian layouts ([#73](https://github.com/dmytrobsp/ttyak/issues/73)) and
-    AltGr on Windows ([#76](https://github.com/dmytrobsp/ttyak/issues/76)); design
-    [2026-12-14-keyboard-layouts-design.md](superpowers/specs/2026-12-14-keyboard-layouts-design.md);
-  - `presence` — staying online while ttyak runs ([#74](https://github.com/dmytrobsp/ttyak/issues/74));
-  - `rail` — the mention count in the workspace tile's corner ([#75](https://github.com/dmytrobsp/ttyak/issues/75));
-  - `small` — the retired `macos-14` runner ([#77](https://github.com/dmytrobsp/ttyak/issues/77): the next release
-    needs it) and the Hyprland 0.57 raise ([#72](https://github.com/dmytrobsp/ttyak/issues/72)).
-
-  The smaller units' design: [2026-12-14-milestone-0.13.0-design.md](superpowers/specs/2026-12-14-milestone-0.13.0-design.md).
-- Last done: milestone 0.12.3 (released 2026-10-29); before it the milestone workflow (#29) and the test machines
-  (#30).
+- Nothing: milestone 0.13.0 is merged, released and closed (its retro is in its ledger).
 
 ## Outside waits
 
-- **Package registries** (winget, Chocolatey): submissions waiting for review — tracked in
-  [#40](https://github.com/dmytrobsp/ttyak/issues/40), updated at each release.
+- **macOS builds** wait for the maintainer to accept Apple's agreement — [#85](https://github.com/dmytrobsp/ttyak/issues/85).
+- **winget**: 0.13.0 was not submitted — the `WINGET_TOKEN` secret needs renewing (the maintainer); Chocolatey's 0.13.0
+  waits for moderation — both in [#40](https://github.com/dmytrobsp/ttyak/issues/40), updated at each release.
 - **The AUR**: publishing waits for its sign-up to reopen — [#4](https://github.com/dmytrobsp/ttyak/issues/4).
 - **The Apple Developer ID certificate** expires 2027-11-22: renew it before then —
   [#62](https://github.com/dmytrobsp/ttyak/issues/62).
@@ -56,7 +46,7 @@ a milestone to the maintainer (a few related issues, and why they go together), 
 
 The maintainer's next topics, about how the work gets done (`process`, `needs-user`):
 
-- After 0.13.0: the navigation rework ([#2](https://github.com/dmytrobsp/ttyak/issues/2), the maintainer: "we will
+- Next: the navigation rework ([#2](https://github.com/dmytrobsp/ttyak/issues/2), the maintainer: "we will
   get to it soon"), and layout detection for shortcuts ([#78](https://github.com/dmytrobsp/ttyak/issues/78)).
 - [#39](https://github.com/dmytrobsp/ttyak/issues/39) — maintenance: watch dependencies and Slack for changes,
   re-test when they change.

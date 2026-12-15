@@ -202,6 +202,12 @@ refused, 3 a merge conflict.
   the controller did not expect is noted in the ledger: the batching missed something.
 - **The long pole first**: the unit with a live check or the most review risk is dispatched in the first wave, so the
   small ones finish around it.
+- **Live checks share two test accounts**: claims queue, so one long live run (over about 15 minutes) blocks every
+  other unit's live check. Plan it: a long run goes when the others' checks are done, or the start sitting says so
+  (0.13.0: a 40-minute run held both accounts for over an hour while two units waited).
+- **Test images before the first dispatch**: `<tool> instance base ls` at the start sitting; a base the tool calls old,
+  or one whose desktop has a new release the milestone needs, is rebuilt first (0.13.0 found a Hyprland base that 0.57
+  broke and a Windows base that refused clones, both mid-milestone).
 
 ### A unit, from brief to merge
 
