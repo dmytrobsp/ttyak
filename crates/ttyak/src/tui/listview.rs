@@ -1,5 +1,6 @@
-//! The lists on the shared [`viewport`](super::viewport): Threads, Activity and Huddles, whose selection is the view's
-//! focus ([`FocusList`]); the sidebar and the popups' lists, whose view follows their selection ([`Follow`]).
+//! The lists on the shared [`viewport`](super::viewport): Threads, Activity, Huddles and Details' lists, whose selection
+//! is the view's focus ([`FocusList`]); the sidebar, the popups' lists and F6, whose view follows their selection
+//! ([`Follow`]); and the plain views (help, the snippet view, Details' About: lines, no selection: [`LineView`]).
 //!
 //! A draw gives a list's layout ([`ListLayout`]) to its view, which resolves the intents pushed since (once) and then
 //! only says which line to draw at the top. Nothing here moves a view or a selection at draw time but those intents: a
@@ -224,6 +225,32 @@ impl<K: Clone + Eq + Hash> FocusList<K> {
     }
 }
 
+/// A view of lines with no selection (help, the snippet view, Details' About): ↑/↓ and the wheel move it by lines,
+/// Ctrl+D/U and PgUp/PgDn by half views, Home/End to its ends.
+#[derive(Debug, Default)]
+pub struct LineView {
+    list: FocusList<usize>,
+}
+
+impl LineView {
+    pub fn push(&mut self, intent: Intent<usize>) {
+        self.list.push(intent);
+    }
+
+    /// The line to draw at the top of `lines` lines on a view `height` rows tall, `width` wide.
+    pub fn top(&mut self, lines: usize, width: usize, height: usize) -> usize {
+        let mut none = None;
+        let top = self.list.top(ListLayout::rows(lines, 1, height), width, &mut none);
+        // (Home/End focus an end: a view of lines has no focus.)
+        self.list.view.set_focus(None);
+        top
+    }
+
+    pub fn gliding(&self) -> bool {
+        self.list.gliding()
+    }
+}
+
 /// A list whose view follows its selection (the sidebar, the popups' lists): the selection is the list's own and moves
 /// by its keys; each change of it is shown once, by the least move, gliding.
 #[derive(Debug)]
@@ -324,6 +351,22 @@ mod tests {
         let grown = ListLayout::new((0..10usize).map(|n| (n, n * 4 + 2 * usize::from(n > 0)..n * 4 + 3 + 2 * usize::from(n > 0))).collect(), 42, 8);
         assert_eq!(list.top(grown, 20, &mut sel), 6);
         assert!(!list.gliding(), "a content change does not glide");
+    }
+
+    #[test]
+    fn a_line_view_has_no_focus() {
+        fake_clock(Instant::now(), false);
+        let mut v = LineView::default();
+        assert_eq!(v.top(30, 10, 10), 0);
+        v.push(Intent::Edge(Edge::Bottom));
+        assert_eq!(v.top(30, 10, 10), 20);
+        v.push(Intent::Half(-1));
+        v.push(Intent::Lines(-1));
+        assert_eq!(v.top(30, 10, 10), 14, "half a view and a line up");
+        v.push(Intent::Lines(-100));
+        assert_eq!(v.top(30, 10, 10), 0, "stops at the top");
+        v.push(Intent::Lines(100));
+        assert_eq!(v.top(30, 10, 10), 20, "and the end");
     }
 
     #[test]

@@ -2420,7 +2420,11 @@ impl App {
             || self.save.as_ref().is_some_and(|d| d.view.gliding())
             || self.mover.as_ref().is_some_and(|m| m.view.gliding())
             || self.menu.as_ref().is_some_and(|m| m.view.gliding())
-            || self.prefs.as_ref().and_then(|p| p.picker.as_ref()).is_some_and(|t| t.view.gliding());
+            || self.prefs.as_ref().and_then(|p| p.picker.as_ref()).is_some_and(|t| t.view.gliding())
+            || self.prefs.as_ref().is_some_and(|p| p.view.gliding())
+            || self.help.as_ref().is_some_and(|h| h.view.gliding())
+            || self.snippet.as_ref().is_some_and(|v| v.view.gliding())
+            || self.details.as_ref().is_some_and(|d| d.view.gliding() || d.about.gliding());
         views || popups
     }
 
@@ -3974,8 +3978,9 @@ impl App {
     }
 
     /// The mouse wheel over an open list (Ctrl+K, the section mover, F5, search) moves
-    /// its selection a step, like the keys; in the help and the preferences (one-row entries) it
-    /// goes three rows, as in the message panes. False when none is open.
+    /// its selection a step, like the keys; in the preferences (one-row entries) it goes three rows; the help, the
+    /// snippet view and Details (its lists and About) scroll three lines, as in the message panes. The profile card,
+    /// the picture viewer and the player have nothing to scroll: the wheel does nothing there. False when none is open.
     fn wheel_in_popup(&mut self, down: bool) -> bool {
         let step = if down { 1 } else { -1 };
         // The update screen does not scroll, and nothing under it moves.
@@ -3988,7 +3993,7 @@ impl App {
         } else if let Some(d) = self.save.as_mut() {
             d.move_by(step);
         } else if let Some(help) = self.help.as_mut() {
-            help.scroll_by(3 * step);
+            help.view.push(Intent::Lines(3 * step));
         } else if let Some(p) = self.prefs.as_mut() {
             if let Some(picker) = p.picker.as_mut() {
                 picker.move_by(step);
@@ -4001,11 +4006,19 @@ impl App {
             sw.move_by(step, len);
         } else if let Some(m) = self.mover.as_mut().filter(|m| m.naming.is_none()) {
             m.move_by(step);
+        } else if self.profile.is_some() {
+            // A person's card has nothing to scroll; the next person is too easy to reach by accident (#86).
+        } else if let Some(d) = self.details.as_mut() {
+            d.scroll(3 * step);
         } else if let Some(search) = self.search.as_mut() {
             search.move_by(step);
             if down {
                 self.search_more();
             }
+        } else if let Some(v) = self.snippet.as_mut() {
+            v.view.push(Intent::Lines(3 * step));
+        } else if self.player.is_some() || self.viewer.is_some() {
+            // Nothing to scroll; the next picture is too easy to reach by accident (#86).
         } else {
             return false;
         }
@@ -5869,6 +5882,20 @@ fn handle_event(app: &mut App, ev: Event) -> bool {
     keep_going
 }
 
+/// What a key does in a view of lines with no selection (the help, the snippet view): ↑/↓ and Shift+↑/↓ a line,
+/// Ctrl+D/U and PgUp/PgDn half a view, Home/End to its ends.
+fn line_view_intent(action: Action) -> Option<Intent<usize>> {
+    Some(match action {
+        Action::Up | Action::LineUp => Intent::Lines(-1),
+        Action::Down | Action::LineDown => Intent::Lines(1),
+        Action::PageUp | Action::HalfPageUp => Intent::Half(-1),
+        Action::PageDown | Action::HalfPageDown => Intent::Half(1),
+        Action::Top => Intent::Edge(Edge::Top),
+        Action::Bottom => Intent::Edge(Edge::Bottom),
+        _ => return None,
+    })
+}
+
 /// Input while a dialog is open: the topmost dialog takes every key and click; nothing under
 /// it reacts.
 fn handle_dialog(app: &mut App, ev: &Event) -> bool {
@@ -5962,16 +5989,13 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
             let action = app.action_in(Context::Help, &k);
             let Some(h) = app.help.as_mut() else { return true };
             match action {
-                Some(Action::Up) => h.scroll_by(-1),
-                Some(Action::Down) => h.scroll_by(1),
-                Some(Action::PageUp) => h.scroll_by(-h.page()),
-                Some(Action::PageDown) => h.scroll_by(h.page()),
-                Some(Action::Top) => h.scroll_by(isize::MIN / 2),
-                Some(Action::Bottom) => h.scroll_by(isize::MAX / 2),
-                Some(Action::HalfPageUp) => h.scroll_by(-(h.page() / 2).max(1)),
-                Some(Action::HalfPageDown) => h.scroll_by((h.page() / 2).max(1)),
                 Some(Action::Close) => app.help = None,
-                _ => {}
+                Some(action) => {
+                    if let Some(intent) = line_view_intent(action) {
+                        h.view.push(intent);
+                    }
+                }
+                None => {}
             }
         }
         Event::Key(k) if k.kind != KeyEventKind::Release && app.update_view.is_some() => {
@@ -6237,21 +6261,18 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
             let Some(v) = app.snippet.as_mut() else { return true };
             match action {
                 Some(Action::Close) => app.snippet = None,
-                Some(Action::Up) => v.scroll_by(-1),
-                Some(Action::Down) => v.scroll_by(1),
-                Some(Action::PageUp) => v.scroll_by(-v.page()),
-                Some(Action::PageDown) => v.scroll_by(v.page()),
-                Some(Action::HalfPageUp) => v.scroll_by(-(v.page() / 2).max(1)),
-                Some(Action::HalfPageDown) => v.scroll_by((v.page() / 2).max(1)),
-                Some(Action::Top) => v.scroll_by(isize::MIN / 2),
-                Some(Action::Bottom) => v.scroll_by(isize::MAX / 2),
                 Some(Action::Copy) => {
                     if let Some(Ok(text)) = &v.text {
                         let how = app.clipboard.copy(text);
                         app.status = format!("copied the snippet to the {how}");
                     }
                 }
-                _ => {}
+                Some(action) => {
+                    if let Some(intent) = line_view_intent(action) {
+                        v.view.push(intent);
+                    }
+                }
+                None => {}
             }
         }
         Event::Key(k) if k.kind != KeyEventKind::Release && app.viewer.is_some() => {
@@ -11372,6 +11393,180 @@ mod tests {
         }
     }
 
+    /// The app with a plain view open over it: the help (`snippet` false) or a snippet of 200 lines; how to read the
+    /// line on its top row and its rows of text.
+    fn plain_view(snippet: bool) -> (super::App, fn(&super::App) -> (usize, usize)) {
+        let (mut app, _net) = test_app();
+        if snippet {
+            let mut v = super::super::snippet::SnippetView::new(slack_core::types::File::default());
+            v.set_text(Ok((1..=200).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n")));
+            app.snippet = Some(v);
+            (app, |app| app.snippet.as_ref().map_or((0, 0), |v| (v.scroll, v.height)))
+        } else {
+            app.help = Some(super::super::help::Help::default());
+            (app, |app| app.help.as_ref().map_or((0, 0), |h| (h.scroll, h.height)))
+        }
+    }
+
+    #[tokio::test]
+    async fn help_and_snippet_scroll_by_lines() {
+        use super::super::listview::fake_clock;
+        use super::super::viewport::GLIDE;
+        use crossterm::event::{KeyCode, KeyModifiers};
+        for snippet in [false, true] {
+            let what = if snippet { "the snippet" } else { "the help" };
+            let (mut app, at) = plain_view(snippet);
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            let t0 = std::time::Instant::now();
+            let mut now = t0;
+            let mut key = |app: &mut super::App, code: KeyCode, mods: KeyModifiers, wait: bool| {
+                fake_clock(now, true);
+                press(app, code, mods);
+                terminal.draw(|f| super::draw(f, app)).unwrap();
+                let first = at(app).0;
+                now += GLIDE * 2;
+                if wait {
+                    fake_clock(now, true);
+                    terminal.draw(|f| super::draw(f, app)).unwrap();
+                }
+                first
+            };
+            key(&mut app, KeyCode::Null, KeyModifiers::NONE, true);
+            let half = (at(&app).1 / 2).max(1);
+            // ↑/↓ and Shift+↑/↓: a line, at once.
+            assert_eq!(key(&mut app, KeyCode::Down, KeyModifiers::NONE, false), 1, "{what}: ↓ a line");
+            assert_eq!(key(&mut app, KeyCode::Down, KeyModifiers::SHIFT, false), 2, "{what}: Shift+↓ a line");
+            assert_eq!(key(&mut app, KeyCode::Up, KeyModifiers::SHIFT, false), 1, "{what}: Shift+↑");
+            assert_eq!(key(&mut app, KeyCode::Up, KeyModifiers::NONE, false), 0, "{what}: ↑");
+            // Ctrl+D/U and PgUp/PgDn: half a view, gliding (the first frame where it was).
+            for (code, mods, to) in [(KeyCode::Char('d'), KeyModifiers::CONTROL, half), (KeyCode::PageDown, KeyModifiers::NONE, 2 * half), (KeyCode::PageUp, KeyModifiers::NONE, half), (KeyCode::Char('u'), KeyModifiers::CONTROL, 0)] {
+                let was = at(&app).0;
+                assert_eq!(key(&mut app, code, mods, true), was, "{what}: {code:?} glides from where it was");
+                assert_eq!(at(&app).0, to, "{what}: {code:?}: half a view");
+            }
+            // End, Home.
+            key(&mut app, KeyCode::End, KeyModifiers::NONE, true);
+            assert!(at(&app).0 > 2 * half, "{what}: the end");
+            key(&mut app, KeyCode::Home, KeyModifiers::NONE, true);
+            assert_eq!(at(&app).0, 0, "{what}: the start");
+        }
+    }
+
+    #[tokio::test]
+    async fn wheel_over_details_and_snippet() {
+        use crossterm::event::KeyCode;
+        // (#86: the wheel did nothing over them.)
+        let (mut app, at) = plain_view(true);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let area = app.snippet.as_ref().unwrap().area;
+        wheel(&mut app, true, area.x + 5, area.y + 5);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(at(&app).0, 3, "the snippet: three lines");
+        wheel(&mut app, false, area.x + 5, area.y + 5);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(at(&app).0, 0);
+        // Details: its members, then About.
+        let (mut app, _net) = test_app();
+        let topic = (1..=120).map(|n| format!("topic word {n}")).collect::<Vec<_>>().join(" ");
+        app.ws.conversations.insert("C1".into(), slack_core::types::Conversation { id: "C1".into(), name: "general".into(), is_channel: true, topic: slack_core::types::TextValue { value: topic, ..Default::default() }, ..Default::default() });
+        let mut d = super::super::details::Details::new("C1".into());
+        d.members = Some((0..60).map(|n| format!("U{n}")).collect());
+        d.tab = super::super::details::Tab::Members;
+        app.details = Some(d);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 16)).unwrap();
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let list = app.details.as_ref().unwrap().list;
+        let first = |app: &super::App| app.details.as_ref().unwrap().row_at(list.x + 2, list.y);
+        assert_eq!(first(&app), Some(0));
+        wheel(&mut app, true, list.x + 2, list.y + 1);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(first(&app), Some(3), "the members: three rows");
+        let d = app.details.as_ref().unwrap();
+        assert!(d.selected >= 3, "the selection follows onto the view ({})", d.selected);
+        press(&mut app, KeyCode::Left, crossterm::event::KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(app.details.as_ref().unwrap().tab, super::super::details::Tab::About);
+        let body = |terminal: &ratatui::Terminal<ratatui::backend::TestBackend>| drawn_rows(terminal, list);
+        let before = body(&terminal);
+        wheel(&mut app, true, list.x + 2, list.y + 1);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let after = body(&terminal);
+        assert_eq!(after[..after.len() - 3], before[3..], "About: three lines\n{}", after.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn wheel_inert_over_profile_and_viewer() {
+        // Nothing to scroll: the wheel neither steps them nor reaches what is behind them.
+        for viewer in [false, true] {
+            let (mut app, _net) = with_channels(&["C1"]);
+            if viewer {
+                let files = (0..3).map(|n| slack_core::types::File { id: format!("F{n}"), name: format!("p{n}.png"), mimetype: "image/png".into(), ..Default::default() }).collect();
+                app.viewer = Some(super::super::viewer::Viewer::new(files, 1));
+            } else {
+                app.profile = super::super::profile::ProfileCard::new(vec!["U1".into(), "U2".into(), "U3".into()]);
+                app.profile.as_mut().unwrap().step(1);
+            }
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let index = |app: &super::App| if viewer { app.viewer.as_ref().unwrap().index } else { app.profile.as_ref().unwrap().index };
+            let screen = drawn_rows(&terminal, ratatui::layout::Rect::new(0, 0, 100, 30));
+            let area = app.dialog_area().unwrap();
+            for down in [true, false, true] {
+                wheel(&mut app, down, area.x + area.width / 2, area.y + area.height / 2);
+                terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+                assert_eq!(index(&app), 1, "viewer {viewer}: no step");
+                assert_eq!(drawn_rows(&terminal, ratatui::layout::Rect::new(0, 0, 100, 30)), screen, "viewer {viewer}: nothing moved");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn prefs_is_a_list() {
+        use super::super::listview::fake_clock;
+        use super::super::viewport::GLIDE;
+        use crossterm::event::{KeyCode, KeyModifiers};
+        // F6: a list with a selection; the view follows it (the least move), gliding; the wheel moves the selection.
+        let (mut app, _net) = test_app();
+        let mut p = super::super::prefs::Prefs::default();
+        p.switch_category(-1);
+        assert!(p.keys_shown(), "the long list: Keys");
+        app.prefs = Some(p);
+        // (A fresh screen for each draw: a wide icon's second cell keeps what an earlier frame drew there.)
+        let draw = |app: &mut super::App| {
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| super::draw(f, app)).unwrap();
+            terminal
+        };
+        let t0 = std::time::Instant::now();
+        fake_clock(t0, false);
+        draw(&mut app);
+        let list = app.prefs.as_ref().unwrap().list;
+        let rows = |terminal: &ratatui::Terminal<ratatui::backend::TestBackend>| drawn_rows(terminal, list).into_iter().map(|l| l.trim_end().to_string()).collect::<Vec<_>>();
+        // Down to the last row: the view stays.
+        let room = list.height as usize;
+        for _ in 0..room - 1 {
+            press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        }
+        let mut terminal = draw(&mut app);
+        let before = rows(&terminal);
+        assert_eq!(selected_row(&terminal, list), Some(list.bottom() - 1));
+        // One more, smooth: a glide, its first frame where it was; then one row down.
+        fake_clock(t0, true);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        terminal = draw(&mut app);
+        assert_eq!(rows(&terminal), before, "the first frame");
+        fake_clock(t0 + GLIDE, true);
+        terminal = draw(&mut app);
+        assert_eq!(rows(&terminal)[..room - 1], before[1..], "one row");
+        // Up: the selection up the view, the view stays.
+        let shown = rows(&terminal);
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        terminal = draw(&mut app);
+        assert_eq!((rows(&terminal), selected_row(&terminal, list)), (shown, Some(list.bottom() - 2)));
+        fake_clock(t0, false);
+    }
+
     #[tokio::test]
     async fn shift_arrows_scroll_a_list_by_a_line() {
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -11393,25 +11588,6 @@ mod tests {
             terminal.draw(|f| super::draw(f, &mut app)).unwrap();
             assert_eq!(drawn_rows(&terminal, list), before, "{}: Shift+↑ back", kit.name);
         }
-    }
-
-    #[tokio::test]
-    async fn g_g_and_half_pages_scroll_the_keys_page() {
-        use crossterm::event::{KeyCode, KeyModifiers};
-        let (mut app, _net) = test_app();
-        app.help = Some(super::super::help::Help::default());
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
-        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
-        let half = app.help.as_ref().unwrap().page() / 2;
-        let at = |app: &super::App| app.help.as_ref().unwrap().scroll;
-        press(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
-        assert_eq!(at(&app) as isize, half, "Ctrl+D: half a page");
-        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
-        assert_eq!(at(&app), 0, "Ctrl+U");
-        press(&mut app, KeyCode::Char('G'), KeyModifiers::SHIFT);
-        assert!(at(&app) as isize > half, "G: the end");
-        press(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
-        assert_eq!(at(&app), 0, "g: the start");
     }
 
     #[tokio::test]

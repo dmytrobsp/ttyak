@@ -14,8 +14,10 @@ pub struct SnippetView {
     pub text: Option<Result<String, String>>,
     /// The text's lines, highlighted.
     lines: Vec<Vec<Span<'static>>>,
-    /// First line shown.
+    /// The line drawn on the top row at the last draw.
     pub scroll: usize,
+    /// Its view (the keys and the wheel push intents there).
+    pub view: super::listview::LineView,
     /// Rows of text on the last draw (for paging).
     pub height: usize,
     /// Last drawn area, for clicks.
@@ -24,7 +26,7 @@ pub struct SnippetView {
 
 impl SnippetView {
     pub fn new(file: File) -> SnippetView {
-        SnippetView { file, text: None, lines: vec![], scroll: 0, height: 0, area: Rect::default() }
+        SnippetView { file, text: None, lines: vec![], scroll: 0, view: Default::default(), height: 0, area: Rect::default() }
     }
 
     pub fn set_text(&mut self, result: Result<String, String>) {
@@ -34,18 +36,6 @@ impl SnippetView {
         self.text = Some(result);
     }
 
-    fn line_count(&self) -> usize {
-        self.lines.len()
-    }
-
-    pub fn scroll_by(&mut self, delta: isize) {
-        let max = self.line_count().saturating_sub(self.height.max(1));
-        self.scroll = (self.scroll as isize + delta).clamp(0, max as isize) as usize;
-    }
-
-    pub fn page(&self) -> isize {
-        self.height.saturating_sub(1).max(1) as isize
-    }
 
     pub fn draw(&mut self, f: &mut Frame, area: Rect) {
         self.area = area;
@@ -59,6 +49,7 @@ impl SnippetView {
             .title(format!(" {name}{lang} "));
         let inner = block.inner(area);
         self.height = inner.height as usize;
+        self.scroll = self.view.top(self.lines.len(), inner.width as usize, self.height);
         let lines: Vec<Line> = match &self.text {
             None => vec![Line::styled("Loading…", Style::default().fg(super::theme::p().dim))],
             Some(Err(e)) => vec![Line::styled(format!("cannot load the snippet: {e}"), Style::default().fg(super::theme::p().danger))],
@@ -91,14 +82,20 @@ mod tests {
 
     #[test]
     fn scrolling_stops_at_the_end() {
+        use crate::tui::viewport::Intent;
         let mut v = SnippetView::new(File::default());
         v.set_text(Ok((1..=30).map(|n| n.to_string()).collect::<Vec<_>>().join("\n")));
-        v.height = 10;
-        v.scroll_by(100);
-        assert_eq!(v.scroll, 20);
-        v.scroll_by(-3);
-        assert_eq!(v.scroll, 17);
-        v.scroll_by(-100);
-        assert_eq!(v.scroll, 0);
+        // Ten rows of text inside the frame.
+        let draw = |v: &mut SnippetView| {
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 12)).unwrap().draw(|f| v.draw(f, f.area())).unwrap();
+            v.scroll
+        };
+        draw(&mut v);
+        v.view.push(Intent::Lines(100));
+        assert_eq!(draw(&mut v), 20);
+        v.view.push(Intent::Lines(-3));
+        assert_eq!(draw(&mut v), 17);
+        v.view.push(Intent::Lines(-100));
+        assert_eq!(draw(&mut v), 0);
     }
 }

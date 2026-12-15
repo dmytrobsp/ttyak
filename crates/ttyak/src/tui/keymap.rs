@@ -710,12 +710,14 @@ actions! {
         Close "close" "close" "close" "❎" ["esc", "q"]
         Up "up" "line up" "up" "🔼" ["up", "k"]
         Down "down" "line down" "down" "🔽" ["down", "j"]
-        PageUp "page_up" "page up" "page up" "⏫" ["pageup"]
-        PageDown "page_down" "page down" "page down" "⏬" ["pagedown", "space"]
+        PageUp "page_up" "half a page up" "page up" "⏫" ["pageup"]
+        PageDown "page_down" "half a page down" "page down" "⏬" ["pagedown", "space"]
         Top "top" "start" "top" "🔝" ["home", "g"]
         Bottom "bottom" "end" "bottom" "🔚" ["end", "G"]
         HalfPageUp "half_page_up" "half a page up" "half page up" "⏫" ["ctrl+u"]
         HalfPageDown "half_page_down" "half a page down" "half page down" "⏬" ["ctrl+d"]
+        LineUp "line_up" "a line up" "line up" "🔼" ["shift+up"]
+        LineDown "line_down" "a line down" "line down" "🔽" ["shift+down"]
         Copy "copy" "copy the whole snippet" "copy" "📄" ["y"]
     }
     Viewer {
@@ -773,12 +775,14 @@ actions! {
     Help {
         Up "up" "scroll up" "up" "🔼" ["up", "k"]
         Down "down" "scroll down" "down" "🔽" ["down", "j"]
-        PageUp "page_up" "page up" "page up" "⏫" ["pageup"]
-        PageDown "page_down" "page down" "page down" "⏬" ["pagedown", "space"]
+        PageUp "page_up" "half a page up" "page up" "⏫" ["pageup"]
+        PageDown "page_down" "half a page down" "page down" "⏬" ["pagedown", "space"]
         Top "top" "start" "top" "🔝" ["home", "g"]
         Bottom "bottom" "end" "bottom" "🔚" ["end", "G"]
         HalfPageUp "half_page_up" "half a page up" "half page up" "⏫" ["ctrl+u"]
         HalfPageDown "half_page_down" "half a page down" "half page down" "⏬" ["ctrl+d"]
+        LineUp "line_up" "a line up" "line up" "🔼" ["shift+up"]
+        LineDown "line_down" "a line down" "line down" "🔽" ["shift+down"]
         Close "close" "close" "close" "❎" ["esc", "q", "f1", "?"]
     }
     Update {
