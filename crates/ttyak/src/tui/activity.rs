@@ -2125,6 +2125,7 @@ mod tests {
                     let top = a.items.as_ref().unwrap()[0].message_key();
                     a.add_message(top.clone(), Some(Message { ts: top.1.clone(), user: Some("U2".into()), text: "one\ntwo\nthree".into(), ..Default::default() }));
                 }
+                Act::Wait(_) | Act::Line(_) | Act::Half(_) => unreachable!("not used here"),
             }
             let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, height)).unwrap();
             terminal.draw(|f| a.draw(f, f.area(), &Here::alone(&ws), true, &media)).unwrap();

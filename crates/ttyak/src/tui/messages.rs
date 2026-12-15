@@ -15,6 +15,10 @@ use super::applink::{AppLink, Here};
 use super::media::{Media, Thumb};
 use super::state::{Timeline, Workspace};
 use super::text;
+use super::viewport::{Edge, GLIDE, Intent, Layout, Pos, Viewport};
+use std::collections::HashMap;
+use std::ops::Range;
+use std::time::Instant;
 
 /// Rows reserved for an image thumbnail, starting at line `line` of the rendered timeline.
 #[derive(Debug, Clone)]
@@ -150,38 +154,105 @@ pub fn initials(name: &str) -> String {
     format!("{out:<w$}", w = out.chars().count() + 2 - used)
 }
 
-/// The fewest messages built for a draw (more when the view or the selection needs them).
+/// The fewest messages built around the view (more when the view, the selection or a move pending needs them).
 const BUILD_CHUNK: usize = 100;
 
+/// A message pane's lines as built for its draws: the shown messages `from..to` of a conversation (all of a thread's),
+/// with the notes on top, the "— new —" line and the gutter. It is the pane's [`Layout`]: built again at a draw after
+/// an event (what it shows may have changed since), drawn again as it is on a glide's frames.
 #[derive(Debug, Default)]
+pub struct PaneLayout {
+    lines: Vec<Line<'static>>,
+    owners: Vec<Option<String>>,
+    slots: Vec<ImageSlot>,
+    links: Vec<LinkSpot>,
+    pills: Vec<PillSpot>,
+    /// The messages built, in order, with their lines.
+    items: Vec<(String, Range<usize>)>,
+    /// Where each message built is in `items`.
+    index: HashMap<String, usize>,
+    /// The messages built are `from..to` of the `count` shown.
+    from: usize,
+    to: usize,
+    count: usize,
+    /// Older messages are still to load above the first (a conversation's history; a thread is loaded whole).
+    older: bool,
+    new_line: Option<usize>,
+    /// The jump to the "— new —" line waits: older pages are on their way to where the unread part starts.
+    held: bool,
+    /// Nothing to jump to: the history is in, and nothing in it is new from someone else.
+    nothing_new: bool,
+    width: u16,
+    height: usize,
+}
+
+impl PaneLayout {
+    /// The same messages built, each over the same lines, under the same notes: nothing laid out moved.
+    fn same(&self, other: &PaneLayout) -> bool {
+        (self.from, self.to, self.count, self.lines.len(), self.new_line) == (other.from, other.to, other.count, other.lines.len(), other.new_line) && self.items == other.items
+    }
+}
+
+impl Layout<String> for PaneLayout {
+    fn height(&self) -> usize {
+        self.height
+    }
+    fn total(&self) -> usize {
+        self.lines.len()
+    }
+    fn span(&self, item: &String) -> Option<Range<usize>> {
+        self.index.get(item).map(|&i| self.items[i].1.clone())
+    }
+    fn neighbour(&self, item: &String, delta: isize) -> Option<String> {
+        let i = self.index.get(item)?.checked_add_signed(delta)?;
+        self.items.get(i).map(|(k, _)| k.clone())
+    }
+    fn first(&self) -> Option<String> {
+        self.items.first().map(|(k, _)| k.clone())
+    }
+    fn last(&self) -> Option<String> {
+        self.items.last().map(|(k, _)| k.clone())
+    }
+    fn new_line(&self) -> Option<usize> {
+        self.new_line
+    }
+    fn more_above(&self) -> bool {
+        self.from > 0 || self.older
+    }
+    fn more_below(&self) -> bool {
+        self.to < self.count
+    }
+    fn item_at(&self, line: usize) -> Option<String> {
+        let n = self.items.partition_point(|(_, s)| s.start <= line);
+        n.checked_sub(1).map(|i| self.items[i].0.clone())
+    }
+}
+
+#[derive(Debug)]
 pub struct MessagePane {
-    /// The message at the bottom edge of the view (None: the newest, following new ones), so a
-    /// draw builds only the messages around the view however far up it is.
-    anchor: Option<String>,
-    /// Lines of the anchor message (of everything, when following) hidden below the view.
-    scroll: usize,
-    /// Lines to scroll down past the anchor, applied at the next draw.
-    down: usize,
+    /// Where the view is and is going, and the selection (message ts): moved only by the intents pushed, once each.
+    view: Viewport<String>,
+    /// What the last draw built (a glide's frames draw it again).
+    layout: Option<PaneLayout>,
+    /// Intents pushed since the last draw (it builds what they need, then gives them to the view).
+    pending: Vec<Intent<String>>,
+    /// An intent waiting for what it goes to: a message selected that is not loaded yet (a search hit, a step back),
+    /// or the jump to the "— new —" line before the line is there. Given to the view once a draw has it; a move of
+    /// yours drops it.
+    waiting: Option<Intent<String>>,
+    /// The next draw is a glide's frame at this time: the lines built are drawn again as they are.
+    frame_at: Option<Instant>,
+    /// The last resolve reached the top of what is loaded, with older messages to load.
+    older: bool,
+    /// The tests' clock (None: the real one).
+    #[cfg(test)]
+    pub clock: Option<Instant>,
+    /// How many times the lines were built (tests).
+    #[cfg(test)]
+    builds: usize,
     pub area: Rect,
     /// The top of the loaded history was on screen at the last draw.
     top: bool,
-    /// Selected message ts (message focus).
-    pub selected: Option<String>,
-    /// The selection was put there (a step back or forward, a link) and has not been on screen since, nor left: it is
-    /// where you are even so.
-    put: bool,
-    /// The selection (or message being edited) last brought into view: it is brought into view
-    /// once, when it changes; after that a scroll carries the selection along instead.
-    shown: Option<String>,
-    /// Back at the newest since the last draw ([`MessagePane::to_bottom`]).
-    newest: bool,
-    /// Scrolled by the keys or the wheel since the last draw.
-    scrolled: bool,
-    /// Scrolled, or the selection put or moved, since the pane was last back at the newest ([`MessagePane::to_bottom`]):
-    /// by you (or a link), not by landing on the messages.
-    moved: bool,
-    /// The selection was clicked since the last draw: one taller than the view stays where it is (you look at it).
-    clicked: bool,
     /// Message ts owning each visible row of the last draw (for clicks).
     rows: Vec<Option<String>>,
     /// Where links were drawn at the last draw (for clicks and the hover note): the address, for a link into the
@@ -200,12 +271,38 @@ pub struct MessagePane {
     /// Read up to here when the conversation was opened with unreads: a "— new —" line stands
     /// above the first newer message from someone else.
     pub new_since: Option<String>,
-    /// Bring the "— new —" line into view at the next draw (set when a conversation opens).
-    pub jump_to_new: bool,
     /// `new_since` is the read mark the conversation was opened with (not one set here by marking unread): the unread
     /// part may start above what is loaded. While it does, there is no line: older pages are on their way to it (the
     /// jump waits for them), or a note at the top ([`MORE_NEW_ABOVE`]) says so, until scrolling up loads it.
     pub new_above: bool,
+}
+
+impl Default for MessagePane {
+    fn default() -> Self {
+        MessagePane {
+            view: Viewport::new(true),
+            layout: None,
+            pending: Vec::new(),
+            waiting: None,
+            frame_at: None,
+            older: false,
+            #[cfg(test)]
+            clock: None,
+            #[cfg(test)]
+            builds: 0,
+            area: Rect::default(),
+            top: false,
+            rows: Vec::new(),
+            links: Vec::new(),
+            pills: Vec::new(),
+            thread: false,
+            hover: None,
+            editing: None,
+            wanted: Vec::new(),
+            new_since: None,
+            new_above: false,
+        }
+    }
 }
 
 /// The note at the top of the loaded messages when the unread part starts further up.
@@ -226,77 +323,121 @@ impl MessagePane {
         MessagePane { thread: true, ..Default::default() }
     }
 
-    #[cfg(test)]
-    pub fn offset(&self) -> usize {
-        self.scroll
+    /// A cause that moves the view or the selection (a key, the wheel, a click, a link), resolved at the next draw.
+    /// One of yours drops what still waits: a message selected not loaded yet, the jump to the "— new —" line.
+    pub fn push(&mut self, intent: Intent<String>) {
+        if !matches!(intent, Intent::JumpNew | Intent::Relayout { .. }) {
+            self.drop_jump();
+            self.waiting = None;
+        }
+        self.pending.push(intent);
     }
 
-    /// Scroll `n` lines up (older); a selection scrolled off goes onto the screen at the next draw.
-    pub fn scroll_up(&mut self, n: usize) {
-        let back = n.min(self.down);
-        self.down -= back;
-        self.scroll = self.scroll.saturating_add(n - back);
-        (self.scrolled, self.moved) = (true, true);
+    /// Another conversation or thread in the pane: at its newest, nothing selected, nothing pending.
+    pub fn reset(&mut self) {
+        self.view = Viewport::new(true);
+        (self.layout, self.waiting, self.frame_at, self.older) = (None, None, None, false);
+        self.pending.clear();
+        self.rows.clear();
     }
 
-    /// Scroll `n` lines down (newer), as [`MessagePane::scroll_up`].
-    pub fn scroll_down(&mut self, n: usize) {
-        let here = n.min(self.scroll);
-        self.scroll -= here;
-        self.down += n - here;
-        (self.scrolled, self.moved) = (true, true);
-    }
-
-    /// How many different messages the last draw showed.
-    pub fn shown_count(&self) -> usize {
-        self.rows.iter().flatten().collect::<std::collections::HashSet<_>>().len()
-    }
-
-    /// Back to the newest message, following new ones (a selection it leaves off screen goes onto the newest).
+    /// Back to the newest message, following new ones, the selection on it (you sent).
     pub fn to_bottom(&mut self) {
-        (self.anchor, self.scroll, self.down, self.put, self.newest, self.moved) = (None, 0, 0, false, true, false);
+        self.push(Intent::Newest);
     }
 
-    /// Still as opened: following the newest, neither scrolled nor the selection moved (landing on the messages
-    /// selects the newest: that is not moving).
+    /// Back on the messages (from the composer, or landing on them): the newest selected and the view at it; while the
+    /// jump to the "— new —" line waits, the selection only (`newest`), and the jump takes it along.
+    pub fn land(&mut self, newest: Option<String>) {
+        if !self.untouched() {
+            self.push(Intent::Newest);
+        } else if let Some(ts) = newest {
+            // Before the jump: it is not yours, and the jump carries it to the first new message.
+            let at = self.pending.iter().position(|i| *i == Intent::JumpNew).unwrap_or(self.pending.len());
+            self.pending.insert(at, Intent::Focus(ts));
+        }
+    }
+
+    /// The jump to the "— new —" line still waits for its line: nothing of yours moved the pane since it opened.
     pub fn untouched(&self) -> bool {
-        self.anchor.is_none() && self.scroll == 0 && !self.moved
+        self.waiting == Some(Intent::JumpNew) || self.pending.contains(&Intent::JumpNew)
+    }
+
+    /// The jump to the "— new —" line is given up (a search hit or a mark unread takes its place, you moved).
+    pub fn drop_jump(&mut self) {
+        self.pending.retain(|i| *i != Intent::JumpNew);
+        if self.waiting == Some(Intent::JumpNew) {
+            self.waiting = None;
+        }
     }
 
     /// True once the top of the loaded history is on screen.
+    #[cfg(test)]
     pub fn at_top(&self) -> bool {
         self.top
     }
 
-    /// The selection as where you are in the pane (what the history keeps): none when it is the newest message
-    /// (`newest`), or when the pane follows the newest and it was not on screen at the last draw.
-    pub fn kept_selection(&self, newest: Option<&str>) -> Option<String> {
-        let selected = self.selected.as_ref()?;
-        let left = !self.put && self.anchor.is_none() && !self.rows.iter().flatten().any(|r| r == selected);
-        (newest != Some(selected.as_str()) && !left).then(|| selected.clone())
+    /// The view reached the top of what is loaded, with older messages to load: ask for them (it stays so until the
+    /// next move).
+    pub fn wants_older(&self) -> bool {
+        self.older
     }
 
-    /// Select message `ts`, brought into view at the next draw (even when it was the one last brought into view).
-    pub fn select(&mut self, ts: Option<String>) {
-        (self.selected, self.shown, self.put, self.moved) = (ts, None, true, true);
+    /// A glide runs: the app draws frames.
+    pub fn gliding(&self) -> bool {
+        self.view.gliding()
     }
 
-    /// Select message `ts` where it is (picked: its menu, a reaction pill, an edit), as moving to it.
-    pub fn pick(&mut self, ts: String) {
-        (self.selected, self.moved) = (Some(ts), true);
-    }
-
-    /// Move the selection by `delta` messages among the shown ones (`order` = ts list).
-    pub fn move_selection(&mut self, order: &[String], delta: isize) {
-        self.put = false;
-        self.moved |= delta != 0;
-        if order.is_empty() {
-            self.selected = None;
-            return;
+    /// The next draw is a glide's frame at `now` (this pane's, or another's: nothing happened since the last draw but
+    /// time, so what was built is drawn again; a pane not built yet builds).
+    pub fn glide_frame(&mut self, now: Instant) {
+        if self.layout.is_some() {
+            self.frame_at = Some(now);
         }
-        let pos = self.selected.as_ref().and_then(|s| order.iter().position(|t| t == s)).map(|p| p as isize).unwrap_or(order.len() as isize);
-        let next = (pos + delta).clamp(0, order.len() as isize - 1) as usize;
-        self.selected = Some(order[next].clone());
+    }
+
+    /// The selection: where an intent not resolved yet puts it (a click, a link), else the view's focus.
+    pub fn selected(&self) -> Option<&String> {
+        for intent in self.pending.iter().rev() {
+            match intent {
+                Intent::Reveal(k, _) | Intent::Focus(k) | Intent::Toggle(k) => return Some(k),
+                Intent::JumpNew | Intent::Relayout { .. } => {}
+                // (Moved by the rules at the next draw: as it is until then.)
+                _ => break,
+            }
+        }
+        match &self.waiting {
+            Some(Intent::Reveal(k, _)) => Some(k),
+            _ => self.view.focus(),
+        }
+    }
+
+    /// The selection as where you are in the pane (what the history keeps): none when it is the newest message
+    /// (`newest`), or when the pane follows the newest and it was not on screen at the last draw (and is not on its way
+    /// there: a link's).
+    pub fn kept_selection(&self, newest: Option<&str>) -> Option<String> {
+        let selected = self.selected()?.clone();
+        let put = self.pending.iter().chain(&self.waiting).any(|i| matches!(i, Intent::Reveal(k, _) if *k == selected));
+        let following = self.view.target() == &Pos::Following;
+        let left = !put && following && !self.rows.iter().flatten().any(|r| *r == selected);
+        (newest != Some(selected.as_str()) && !left).then_some(selected)
+    }
+
+    /// Select message `ts`, brought into view (a search hit, a link, a step back or forward; once it is loaded).
+    pub fn select(&mut self, ts: Option<String>) {
+        match ts {
+            Some(ts) => self.push(Intent::Reveal(ts, Edge::Top)),
+            None => {
+                self.pending.retain(|i| !matches!(i, Intent::Reveal(..) | Intent::Focus(_)));
+                self.waiting = None;
+                self.view.set_focus(None);
+            }
+        }
+    }
+
+    /// Select message `ts` where it is (picked: its menu, a reaction pill, an edit).
+    pub fn pick(&mut self, ts: String) {
+        self.push(Intent::Focus(ts));
     }
 
     /// The message drawn at a terminal position.
@@ -320,13 +461,22 @@ impl MessagePane {
         drawn.len()
     }
 
+    /// The intents pushed and not drawn yet.
+    #[cfg(test)]
+    pub fn pending(&self) -> &[Intent<String>] {
+        &self.pending
+    }
+
     /// The pane is not drawn now (the thread or the huddle view in its place, or the thread closed): nothing of it is on
-    /// screen for the mouse or the author lookups.
+    /// screen for the mouse or the author lookups, and a glide ends where it goes (no frames for it).
     pub fn hide(&mut self) {
         self.area = Rect::default();
         self.links.clear();
         self.pills.clear();
         self.hover = None;
+        // (Any glide is over by then.)
+        self.view.settle(Instant::now() + GLIDE * 1000);
+        self.frame_at = None;
     }
 
     /// The link into the profile's workspaces drawn at a terminal position.
@@ -362,111 +512,125 @@ impl MessagePane {
         }
     }
 
-    /// Select the message drawn at terminal row `row`; true if one was hit.
+    /// Select the message drawn at terminal row `row` (where it is: the view stays); true if one was hit.
     pub fn click(&mut self, column: u16, row: u16) -> bool {
         match self.message_at(column, row) {
             Some(ts) => {
-                (self.selected, self.clicked, self.moved) = (Some(ts), true, true);
+                self.push(Intent::Focus(ts));
                 true
             }
             None => false,
         }
     }
 
-    pub fn draw(&mut self, f: &mut Frame, area: Rect, here: &Here, title: &str, timeline: Option<&Timeline>, focused: bool, media: &Media) {
+    /// The time now (the tests' clock, when set).
+    fn clock_now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.clock {
+            return now;
+        }
+        Instant::now()
+    }
+
+    /// The lines to draw `width`×`height` (inner): the messages around the view's target with two views and what the
+    /// moves pending may go to spare each way, the selection and its neighbours, and whatever a move pending goes to
+    /// (a message, an end, the "— new —" line). A thread is built whole.
+    fn build(&self, here: &Here, timeline: Option<&Timeline>, width: u16, height: usize, thumb_size: ThumbSize, avatars: Avatars) -> PaneLayout {
         let ws = here.ws;
-        let following = self.anchor.is_none();
-        self.area = area;
-        self.links.clear();
-        self.pills.clear();
-        let title = if title.is_empty() { String::new() } else { format!(" {title} ") };
-        let border = if focused { Style::default().fg(super::theme::p().accent) } else { Style::default().fg(super::theme::p().dim) };
-        let block = Block::default().borders(Borders::ALL).border_style(border).title(title);
-        let inner = block.inner(area);
-        let width = inner.width.saturating_sub(1 + GUTTER) as usize;
-        let thumb_size = |file: &File, max_cols: u16| media.thumb_size(file, max_cols).filter(|_| ws.settings.messages.inline_images);
-        let avatars = if !ws.settings.messages.avatars {
-            Avatars::Off
-        } else if media.avatars {
-            Avatars::Pictures
-        } else {
-            Avatars::Initials
-        };
-        let order: Vec<&str> = timeline.map(|t| shown_messages(t, self.thread).map(|m| m.ts.as_str()).collect()).unwrap_or_default();
+        let Some(t) = timeline else { return PaneLayout { width, height, ..Default::default() } };
+        let order: Vec<&str> = shown_messages(t, self.thread).map(|m| m.ts.as_str()).collect();
+        let count = order.len();
         let since = self.new_since.as_deref().filter(|_| !self.thread);
         // The unread part starts above what is loaded (see `new_above`): no line; the jump waits while older pages
         // come, else it goes to the note at the top.
-        let above = self.new_above && since.is_some_and(|s| timeline.is_some_and(|t| t.has_more && t.messages.first().is_some_and(|m| ts_after(&m.ts, s))));
-        let held = above && timeline.is_some_and(|t| t.loading);
+        let above = self.new_above && since.is_some_and(|s| t.has_more && t.messages.first().is_some_and(|m| ts_after(&m.ts, s)));
+        let held = above && t.loading;
         // The first newer message from someone else: the "— new —" line goes above it.
-        let first_new: Option<String> = match (timeline, since) {
-            (Some(t), Some(since)) if !above => shown_messages(t, false).find(|m| ts_after(&m.ts, since) && m.user.as_deref() != Some(ws.self_id.as_str())).map(|m| m.ts.clone()),
+        let first_new: Option<String> = match since {
+            Some(since) if !above => shown_messages(t, false).find(|m| ts_after(&m.ts, since) && m.user.as_deref() != Some(ws.self_id.as_str())).map(|m| m.ts.clone()),
             _ => None,
         };
-        // Nothing new once the history is in: nothing to jump to.
-        if first_new.is_none() && !above && timeline.is_some_and(|t| t.loaded) {
-            self.jump_to_new = false;
+        let nothing_new = first_new.is_none() && !above && t.loaded;
+        if !t.loaded && t.messages.is_empty() {
+            let lines = vec![Line::styled("Loading messages…", Style::default().fg(super::theme::p().dim))];
+            return PaneLayout { lines, owners: vec![None], count, width, height, ..Default::default() };
         }
-        let height = inner.height as usize;
-        // The part of the timeline that is built: `from..to` among the shown messages.
-        let (mut from, mut to) = (0, order.len());
-        let (mut lines, mut owners, mut slots) = match timeline {
-            Some(t) if t.loaded || !t.messages.is_empty() => {
-                // Building costs time for every line, on every frame: only the messages around
-                // the view (with a screen to spare), the selection and the message being edited
-                // are built, up to the anchor at the view's bottom edge. A thread is built whole.
-                let last = order.len();
-                let anchored = self.anchor.as_deref().and_then(|a| order.iter().rposition(|o| *o == a));
-                if self.anchor.is_some() && anchored.is_none() {
-                    // The anchor went away (deleted): back to the newest.
-                    self.to_bottom();
-                }
-                to = anchored.map_or(last, |i| i + 1);
-                // The view's bottom edge: the build reaches up from here.
-                let edge = to;
-                let jump = if above { order.first().map(|o| o.to_string()) } else { first_new.clone() }.filter(|_| self.jump_to_new && !held);
-                let kept: Vec<usize> = [&self.selected, &self.editing, &jump].into_iter().flatten().filter_map(|ts| order.iter().rposition(|s| *s == ts.as_str())).collect();
-                if let Some(&k) = kept.iter().max() {
-                    to = to.max(k + 1);
-                }
-                let kept_first = kept.iter().min().copied();
-                let mut take = BUILD_CHUNK;
-                let mut more = BUILD_CHUNK;
-                loop {
-                    from = if self.thread { 0 } else { edge.saturating_sub(take) };
-                    if let Some(k) = kept_first {
-                        from = from.min(k);
-                    }
-                    let end = if self.thread { last } else { to };
-                    let built = build_lines_range(here, t, from, end, width, self.thread, &thumb_size, avatars, first_new.as_deref());
-                    // Lines after the anchor message (to scroll down past it).
-                    let below_anchor = anchored.and_then(|i| order.get(i)).and_then(|a| built.1.iter().rposition(|o| o.as_deref() == Some(*a))).map_or(0, |l| built.0.len() - 1 - l);
-                    let enough_above = from == 0 || built.0.len() - below_anchor >= self.scroll + 2 * height;
-                    let enough_below = self.down <= below_anchor || end == last;
-                    if enough_above && enough_below {
-                        to = end;
-                        // Scrolling down past the anchor: the lines after it, less those asked.
-                        if anchored.is_some() {
-                            self.scroll = (self.scroll + below_anchor).saturating_sub(self.down);
-                        }
-                        self.down = 0;
-                        break built;
-                    }
-                    if !enough_above {
-                        take *= 2;
-                    }
-                    if !enough_below {
-                        to = (to + more).min(last);
-                        more *= 2;
-                    }
-                }
-            }
-            Some(_) => (vec![Line::styled("Loading messages…", Style::default().fg(super::theme::p().dim))], vec![None], vec![]),
-            None => (vec![], vec![], vec![]),
+        let pos = |ts: &str| order.iter().rposition(|o| *o == ts);
+        let last = count.saturating_sub(1);
+        // The message the view is anchored to (the newest when it follows them; when it went, the nearest left).
+        let center = match self.view.target() {
+            Pos::Following => last,
+            Pos::Start { .. } => 0,
+            Pos::At { item, .. } => pos(item).or_else(|| self.survivor(item, &pos)).unwrap_or(last),
         };
-        let partial = from > 0;
+        let mut kept = vec![center];
+        let (mut reach, mut steps) = (0, 0);
+        for intent in self.pending.iter().chain(&self.waiting) {
+            match intent {
+                Intent::Lines(n) => reach += n.unsigned_abs(),
+                Intent::Half(n) => reach += n.unsigned_abs() * (height / 2).max(1),
+                Intent::Step(n) => {
+                    steps += n.unsigned_abs();
+                    reach += n.unsigned_abs() * height;
+                }
+                Intent::Reveal(k, _) | Intent::Focus(k) | Intent::Toggle(k) => kept.extend(pos(k)),
+                Intent::Edge(Edge::Top) => kept.push(0),
+                Intent::Edge(Edge::Bottom) | Intent::Newest => kept.push(last),
+                Intent::JumpNew => {
+                    kept.extend(first_new.as_deref().and_then(pos));
+                    if above {
+                        kept.push(0);
+                    }
+                }
+                Intent::Relayout { .. } => {}
+            }
+        }
+        // The selection (a message not built would read as gone) and as many on each side as the steps may go.
+        if let Some(at) = self.view.focus().and_then(|f| pos(f)) {
+            kept.extend([at.saturating_sub(steps + 1), at, (at + steps + 1).min(last)]);
+        }
+        let (mut from, mut to) = match self.thread {
+            true => (0, count),
+            false => (center.saturating_sub(BUILD_CHUNK).min(kept.iter().copied().min().unwrap_or(0)), (kept.iter().copied().max().unwrap_or(0) + 1).min(count)),
+        };
+        let spare = 2 * height + reach;
+        let (mut up, mut down) = (BUILD_CHUNK, BUILD_CHUNK / 4);
+        loop {
+            let built = self.lay_out(here, t, &order, from, to, width, height, thumb_size, avatars, first_new.as_deref(), above);
+            let top = self.view.target_line(&built);
+            let enough_above = from == 0 || top >= spare;
+            let enough_below = to == count || built.lines.len().saturating_sub(top + height) >= spare;
+            if enough_above && enough_below {
+                return PaneLayout { held, nothing_new, ..built };
+            }
+            if !enough_above {
+                from = from.saturating_sub(up);
+                up *= 2;
+            }
+            if !enough_below {
+                to = (to + down).min(count);
+                down *= 2;
+            }
+        }
+    }
+
+    /// Where message `gone` (not shown any more: deleted) was, by the last build: the nearest message still shown.
+    fn survivor(&self, gone: &str, pos: &impl Fn(&str) -> Option<usize>) -> Option<usize> {
+        let old = self.layout.as_ref()?;
+        let at = *old.index.get(gone)?;
+        (1..old.items.len()).find_map(|d| [at.checked_sub(d), at.checked_add(d)].into_iter().flatten().filter_map(|i| old.items.get(i)).find_map(|(k, _)| pos(k)))
+    }
+
+    /// The shown messages `from..to` of `t` (`order`) laid out `width` wide (the pane's inner width), `height` high:
+    /// the notes on top (from the first message), the "— new —" line above `first_new` (or the note on top,
+    /// `above`), the gutter, where each message, link and pill is.
+    #[allow(clippy::too_many_arguments)]
+    fn lay_out(&self, here: &Here, t: &Timeline, order: &[&str], from: usize, to: usize, width: u16, height: usize, thumb_size: ThumbSize, avatars: Avatars, first_new: Option<&str>, above: bool) -> PaneLayout {
+        let ws = here.ws;
+        let text_width = width.saturating_sub(1 + GUTTER) as usize;
+        let (mut lines, mut owners, mut slots) = build_lines_range(here, t, from, to, text_width, self.thread, thumb_size, avatars, first_new);
         let mut new_line = None;
-        if let Some(t) = timeline.filter(|_| !self.thread && !partial) {
+        if !self.thread && from == 0 {
             let note = if t.loading && t.loaded {
                 Some(super::i18n::tr(LOADING_OLDER))
             } else if t.loaded && !t.has_more && !t.messages.is_empty() {
@@ -486,118 +650,125 @@ impl MessagePane {
                 }
             }
         }
-        if let Some(first) = &first_new {
-            if let Some(at) = owners.iter().position(|o| o.as_ref() == Some(first)) {
+        if let Some(first) = first_new {
+            if let Some(at) = owners.iter().position(|o| o.as_deref() == Some(first)) {
                 new_line = Some(at);
-                lines.insert(at, new_rule(width));
+                lines.insert(at, new_rule(text_width));
                 owners.insert(at, None);
                 for slot in slots.iter_mut().filter(|s| s.line >= at) {
                     slot.line += 1;
                 }
             }
         }
-        if let Some(t) = timeline {
-            let own: std::collections::HashSet<&str> = t.messages.iter().filter(|m| m.user.as_deref() == Some(ws.self_id.as_str()) && !is_system(m)).map(|m| m.ts.as_str()).collect();
-            let system: std::collections::HashSet<&str> = t.messages.iter().filter(|m| is_system(m)).map(|m| m.ts.as_str()).collect();
-            let authors: std::collections::HashMap<&str, &str> = t.messages.iter().filter_map(|m| Some((m.ts.as_str(), m.user.as_deref()?))).collect();
-            add_gutter(&mut lines, &owners, &own, &system, &authors);
-        }
-        let total = lines.len();
-        // Bring a new selection (or, from the composer, the message being edited) into view.
-        // A re-wrap (another width or height: a resize, a thread opened beside, the composer growing) is not a scroll,
-        // and never changes whether the pane follows the newest: scrolled up, a selection it put off screen is brought
-        // back into view (below).
-        let (newest, scrolled, clicked) = (std::mem::take(&mut self.newest), std::mem::take(&mut self.scrolled), std::mem::take(&mut self.clicked));
-        let keeps_selection = focused || self.editing.is_none();
-        let keep = if keeps_selection { self.selected.clone() } else { self.editing.clone() };
-        if keep != self.shown {
-            self.shown = None;
-        }
-        if let Some(sel) = keep.as_ref().filter(|_| self.shown.is_none()) {
-            if let (Some(first), Some(last)) = (owners.iter().position(|o| o.as_ref() == Some(sel)), owners.iter().rposition(|o| o.as_ref() == Some(sel))) {
-                // (One taller than the view, clicked: the view stays.)
-                if !(clicked && last + 1 - first > height) {
-                    self.scroll = keep_in_view(total, height, self.scroll, first, last);
-                }
-                self.shown = Some(sel.clone());
+        // (The messages built only: a long history costs no more per build than a short one.)
+        let built: Vec<&Message> = shown_messages(t, self.thread).skip(from).take(to.saturating_sub(from)).collect();
+        let own: std::collections::HashSet<&str> = built.iter().filter(|m| m.user.as_deref() == Some(ws.self_id.as_str()) && !is_system(m)).map(|m| m.ts.as_str()).collect();
+        let system: std::collections::HashSet<&str> = built.iter().filter(|m| is_system(m)).map(|m| m.ts.as_str()).collect();
+        let authors: HashMap<&str, &str> = built.iter().filter_map(|m| Some((m.ts.as_str(), m.user.as_deref()?))).collect();
+        add_gutter(&mut lines, &owners, &own, &system, &authors);
+        let mut items: Vec<(String, Range<usize>)> = Vec::new();
+        for (n, owner) in owners.iter().enumerate() {
+            let Some(ts) = owner else { continue };
+            match items.last_mut() {
+                Some((k, span)) if k == ts && span.end == n => span.end = n + 1,
+                _ => items.push((ts.clone(), n..n + 1)),
             }
         }
-        // Just opened with more unread than fits: up to the "— new —" line.
-        if let Some(at) = new_line.filter(|_| self.jump_to_new) {
-            let start = total.saturating_sub(self.scroll).saturating_sub(height);
-            if at < start {
-                self.scroll = total.saturating_sub(at + height);
-                // A selection you did not move (landing on the messages puts it on the newest) goes along to the
-                // first message under the line, or it would bring the view back down.
-                if self.selected.is_some() && !self.moved {
-                    if let Some(below) = owners[at + 1..].iter().flatten().next() {
-                        (self.selected, self.shown) = (Some(below.clone()), Some(below.clone()));
+        let index = items.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)).collect();
+        let links = link_spots(here, &built, &lines, &owners);
+        let pills = pill_spots(ws, &built, &lines, &owners);
+        let older = !self.thread && t.has_more;
+        PaneLayout { lines, owners, slots, links, pills, items, index, from, to, count: order.len(), older, new_line, held: false, nothing_new: false, width, height }
+    }
+
+    /// Take up the lines built for this draw: a change in what is laid out goes to the view first (`rewrap`: another
+    /// width or height), then the intents pending, but those that wait for what they go to (a message not loaded, the
+    /// jump before its line); one that waited goes once this has what it waits for.
+    fn take_up(&mut self, fresh: PaneLayout) {
+        match &self.layout {
+            Some(old) if (old.width, old.height) != (fresh.width, fresh.height) => self.view.push(Intent::Relayout { rewrap: true }),
+            Some(old) if old.same(&fresh) => {}
+            _ => self.view.push(Intent::Relayout { rewrap: false }),
+        }
+        let jump_ready = fresh.new_line.is_some() && !fresh.held;
+        for intent in std::mem::take(&mut self.pending) {
+            match intent {
+                Intent::Reveal(ref k, _) if fresh.span(k).is_none() => self.waiting = Some(intent),
+                Intent::JumpNew if !jump_ready => {
+                    if !fresh.nothing_new {
+                        self.waiting = Some(intent);
                     }
                 }
+                intent => self.view.push(intent),
             }
-            self.jump_to_new = false;
         }
-        self.scroll = self.scroll.min(total.saturating_sub(height));
-        let mut end = total.saturating_sub(self.scroll);
-        let mut start = end.saturating_sub(height);
-        // A selection off screen (not one put there and still on its way):
-        // - scrolled off by you (the keys, the wheel), it follows onto the screen and the view stays; back at the
-        //   newest (you sent), onto the newest whenever it is not shown whole (a tall one's end on screen too); with
-        //   nothing selected (it stands for the newest), the focused pane's bottom message;
-        // - put off a pane following the newest by anything else (a re-wrap, new messages: not a scroll), it is left
-        //   where it is — not moved, not dropped — until you scroll or move it ([`MessagePane::kept_selection`] counts it
-        //   as left behind); the pane goes on following;
-        // - in a pane scrolled up, anything else (a re-wrap, a message above grew) brings it back into view.
-        let cut = |sel: &String| owners.iter().position(|o| o.as_ref() == Some(sel)).is_some_and(|first| first < start) || owners.iter().rposition(|o| o.as_ref() == Some(sel)).is_some_and(|last| last >= end);
-        let off = self.selected.as_ref().filter(|_| !self.put).and_then(|sel| {
-            let next = super::threads::follow_view(&owners, start, end, height, sel).or_else(|| (newest && cut(sel)).then(|| sel.clone()));
-            next.map(|next| (sel.clone(), next))
-        });
-        match off {
-            Some((_, next)) if scrolled || newest => {
-                let next = if newest { order.last().map_or(next, |n| n.to_string()) } else { next };
-                if keeps_selection {
-                    self.shown = Some(next.clone());
-                }
-                self.selected = Some(next);
-            }
-            Some(_) if following => {}
-            Some((sel, _)) if keeps_selection => {
-                if let (Some(first), Some(last)) = (owners.iter().position(|o| o.as_ref() == Some(&sel)), owners.iter().rposition(|o| o.as_ref() == Some(&sel))) {
-                    self.scroll = keep_in_view(total, height, self.scroll, first, last).min(total.saturating_sub(height));
-                    end = total.saturating_sub(self.scroll);
-                    start = end.saturating_sub(height);
-                }
-            }
-            Some(_) => {}
-            None if self.selected.is_none() && scrolled && focused && (to < order.len() || end < total) => self.selected = super::threads::view_edge(&owners, start, end, false),
-            None => {}
+        match self.waiting.take() {
+            Some(Intent::Reveal(k, edge)) if fresh.span(&k).is_some() => self.view.push(Intent::Reveal(k, edge)),
+            Some(Intent::JumpNew) if jump_ready => self.view.push(Intent::JumpNew),
+            Some(Intent::JumpNew) if fresh.nothing_new => {}
+            waiting => self.waiting = waiting,
         }
+        self.layout = Some(fresh);
+    }
+
+    pub fn draw(&mut self, f: &mut Frame, area: Rect, here: &Here, title: &str, timeline: Option<&Timeline>, focused: bool, media: &Media) {
+        let ws = here.ws;
+        let frame = self.frame_at.take();
+        let now = frame.unwrap_or_else(|| self.clock_now());
+        self.area = area;
+        self.links.clear();
+        self.pills.clear();
+        let title = if title.is_empty() { String::new() } else { format!(" {title} ") };
+        let border = if focused { Style::default().fg(super::theme::p().accent) } else { Style::default().fg(super::theme::p().dim) };
+        let block = Block::default().borders(Borders::ALL).border_style(border).title(title);
+        let inner = block.inner(area);
+        let height = inner.height as usize;
+        let thumb_size = |file: &File, max_cols: u16| media.thumb_size(file, max_cols).filter(|_| ws.settings.messages.inline_images);
+        let avatars = if !ws.settings.messages.avatars {
+            Avatars::Off
+        } else if media.avatars {
+            Avatars::Pictures
+        } else {
+            Avatars::Initials
+        };
+        // A glide's frame draws what was built again; any other draw builds afresh (what it shows may have changed).
+        let reuse = frame.is_some() && self.pending.is_empty() && self.layout.as_ref().is_some_and(|l| (l.width, l.height) == (inner.width, height));
+        if !reuse {
+            #[cfg(test)]
+            {
+                self.builds += 1;
+            }
+            let fresh = self.build(here, timeline, inner.width, height, &thumb_size, avatars);
+            self.take_up(fresh);
+        }
+        let Some(l) = self.layout.as_ref() else { return };
+        self.view.resolve(l, now, ws.settings.messages.smooth_scrolling);
+        self.older = l.from == 0 && l.older && self.view.wants_more() == Some(Edge::Top);
+        let total = l.lines.len();
+        let start = self.view.frame(l, now).min(total);
+        let end = (start + height).min(total);
+        let mut visible: Vec<Line> = l.lines[start..end].to_vec();
+        let mut rows: Vec<Option<String>> = l.owners[start..end].to_vec();
         let pal = super::theme::p();
-        if focused {
-            if let Some(sel) = &self.selected {
-                for (line, owner) in lines.iter_mut().zip(&owners) {
-                    if owner.as_ref() == Some(sel) {
-                        *line = super::theme::on_selection_in(std::mem::take(line), &pal);
-                    }
+        let selected = self.view.focus().filter(|_| focused);
+        if let Some(sel) = selected {
+            for (line, owner) in visible.iter_mut().zip(&rows) {
+                if owner.as_ref() == Some(sel) {
+                    *line = super::theme::on_selection_in(std::mem::take(line), &pal);
                 }
             }
         }
         if let Some(ts) = &self.editing {
-            mark_editing(&mut lines, &owners, ts, &pal);
+            // (Tagged on its first line, when that is on screen.)
+            if l.span(ts).is_some_and(|s| s.start >= start) {
+                mark_editing(&mut visible, &rows, ts, &pal);
+            } else {
+                for (line, _) in visible.iter_mut().zip(&rows).filter(|(_, o)| o.as_ref() == Some(ts)) {
+                    *line = super::theme::on_selection_in(std::mem::take(line), &pal);
+                }
+            }
         }
-        self.top = !partial && start == 0;
-        // Anchor the view to the message at its bottom row (or the next one, for a separator
-        // row), unless it shows the newest message's end: then it follows new ones.
-        if to == order.len() && end == total {
-            (self.anchor, self.scroll) = (None, 0);
-        } else if let Some((at, owner)) = owners.iter().enumerate().skip(end.saturating_sub(1)).find_map(|(n, o)| o.as_ref().map(|o| (n, o))) {
-            let last_line = owners.iter().rposition(|o| o.as_ref() == Some(owner)).unwrap_or(at);
-            self.anchor = Some(owner.clone());
-            self.scroll = last_line + 1 - end.min(last_line + 1);
-        }
-        let mut visible: Vec<Line> = lines[start..end].to_vec();
-        let mut rows: Vec<Option<String>> = owners[start..end].to_vec();
+        self.top = l.from == 0 && start == 0;
         // Anchor short timelines to the bottom like a chat.
         let pad = height.saturating_sub(visible.len());
         if pad > 0 {
@@ -609,41 +780,36 @@ impl MessagePane {
             rows = prow;
         }
         self.rows = rows;
-        if self.selected.as_ref().is_some_and(|s| self.rows.iter().flatten().any(|r| r == s)) {
-            self.put = false;
-        }
         // Where we are, counted in messages (only part of a long history is built).
-        let mut on_screen: Vec<&str> = self.rows.iter().flatten().map(String::as_str).collect();
+        let mut on_screen: Vec<usize> = self.rows.iter().flatten().filter_map(|ts| l.index.get(ts)).map(|i| l.from + i).collect();
         on_screen.dedup();
-        let index = |ts: &&str| order.iter().rposition(|o| o == ts);
         // Reading further up: how many messages are below the view.
-        let newer = on_screen.last().and_then(index).filter(|_| self.anchor.is_some()).map_or(0, |b| order.len() - 1 - b);
+        let newer = on_screen.last().map_or(0, |b| l.count - 1 - b);
         let block = match newer {
             0 => block,
             n => block.title_bottom(Line::styled(format!(" ↓ {n} newer "), Style::default().fg(super::theme::p().accent)).right_aligned()),
         };
         // The selected message (and the one being edited) is highlighted from edge to edge, like a
         // list selection; the message under the pointer is shaded the same way.
-        let marked = [self.selected.as_ref().filter(|_| focused), self.editing.as_ref()];
+        let marked = [selected, self.editing.as_ref()];
+        let slots: Vec<ImageSlot> = l.slots.iter().filter(|s| s.line + s.size.1 as usize > start && s.line < end).cloned().collect();
         fill_rows(f, inner, &self.rows, &marked, self.hover.as_ref(), &slots, start, pad, media);
         f.render_widget(Paragraph::new(visible).block(block), area);
         // Links the terminal can open on its own click.
-        if let Some(t) = timeline {
-            for spot in link_spots(here, &t.messages, &lines, &owners).into_iter().filter(|s| (start..end).contains(&s.line)) {
-                let y = inner.y + (pad + spot.line - start) as u16;
-                let x = inner.x + spot.col;
-                let width = spot.width.min(inner.right().saturating_sub(x));
-                hyperlink(f.buffer_mut(), x, y, width, &spot.url);
-                self.links.push((Rect { x, y, width, height: 1 }, spot.url.clone(), spot.app, spot.wants_author));
-            }
-            for spot in pill_spots(ws, &t.messages, &lines, &owners).into_iter().filter(|s| (start..end).contains(&s.line)) {
-                let (x, y) = (inner.x + spot.col, inner.y + (pad + spot.line - start) as u16);
-                let width = spot.width.min(inner.right().saturating_sub(x));
-                self.pills.push((Rect { x, y, width, height: 1 }, spot.ts, spot.name));
-            }
+        for spot in l.links.iter().filter(|s| (start..end).contains(&s.line)) {
+            let y = inner.y + (pad + spot.line - start) as u16;
+            let x = inner.x + spot.col;
+            let width = spot.width.min(inner.right().saturating_sub(x));
+            hyperlink(f.buffer_mut(), x, y, width, &spot.url);
+            self.links.push((Rect { x, y, width, height: 1 }, spot.url.clone(), spot.app.clone(), spot.wants_author));
         }
-        if let (Some(top), Some(bottom)) = (on_screen.first().and_then(index), on_screen.last().and_then(index)) {
-            super::scroll::indicator(f, area, top, bottom + 1 - top, order.len(), border);
+        for spot in l.pills.iter().filter(|s| (start..end).contains(&s.line)) {
+            let (x, y) = (inner.x + spot.col, inner.y + (pad + spot.line - start) as u16);
+            let width = spot.width.min(inner.right().saturating_sub(x));
+            self.pills.push((Rect { x, y, width, height: 1 }, spot.ts.clone(), spot.name.clone()));
+        }
+        if let (Some(&top), Some(&bottom)) = (on_screen.first(), on_screen.last()) {
+            super::scroll::indicator(f, area, top, bottom + 1 - top, l.count, border);
         }
         self.wanted = draw_pictures(f, inner, slots, start, pad, media);
     }
@@ -718,24 +884,6 @@ pub fn draw_pictures(f: &mut Frame, inner: Rect, slots: Vec<ImageSlot>, start: u
         }
     }
     wanted
-}
-
-/// The scroll (lines hidden below the view) that shows lines `first..=last` of `total`: moved as
-/// little as it takes; a message taller than the view shows from its start, unless the view is
-/// already all inside it.
-fn keep_in_view(total: usize, height: usize, scroll: usize, first: usize, last: usize) -> usize {
-    let end = total.saturating_sub(scroll);
-    let start = end.saturating_sub(height);
-    let from_start = total.saturating_sub(first + height);
-    if last + 1 - first > height {
-        if first <= start && last + 1 >= end { scroll } else { from_start }
-    } else if last >= end {
-        total - (last + 1)
-    } else if first < start {
-        from_start
-    } else {
-        scroll
-    }
 }
 
 /// Lines of a snippet shown under its file line.
@@ -905,7 +1053,7 @@ pub struct LinkSpot {
 /// underlined link pieces of each message (in the link colour, or the app-link colour for links into the profile's
 /// workspaces), matched in order to the links its text and its attachments' text hold (a wrapped link is several
 /// pieces).
-pub fn link_spots(here: &Here, messages: &[Message], lines: &[Line], owners: &[Option<String>]) -> Vec<LinkSpot> {
+pub fn link_spots<M: std::borrow::Borrow<Message>>(here: &Here, messages: &[M], lines: &[Line], owners: &[Option<String>]) -> Vec<LinkSpot> {
     let link_fg = [Some(super::theme::p().link), Some(super::theme::p().app_link)];
     let letters = |s: &str| s.chars().filter(|c| !c.is_whitespace()).count();
     let mut out = Vec::new();
@@ -916,7 +1064,7 @@ pub fn link_spots(here: &Here, messages: &[Message], lines: &[Line], owners: &[O
             continue;
         };
         let end = owners[n..].iter().position(|o| o.as_deref() != Some(ts)).map_or(lines.len(), |k| n + k);
-        if let Some(m) = messages.iter().find(|m| m.ts == ts) {
+        if let Some(m) = messages.iter().map(|m| m.borrow()).find(|m| m.ts == ts) {
             let here = here.of(m);
             let mut links = text::links_shown(&here, &format::message_blocks(&m.text, &m.blocks));
             for att in &m.attachments {
@@ -980,7 +1128,7 @@ pub fn pill_of(ws: &Workspace, span: &Span, name: &str, count: Option<u64>) -> b
 /// made of pills alone (and the spaces between them, the gutter), matched in order to its reactions, each pill
 /// showing its reaction's emoji and count. A row with a pill cut in two (a pane narrower than it), or a pill that is
 /// not the next reaction's, ends the message's pills: no pill ever stands for another reaction.
-pub fn pill_spots(ws: &Workspace, messages: &[Message], lines: &[Line], owners: &[Option<String>]) -> Vec<PillSpot> {
+pub fn pill_spots<M: std::borrow::Borrow<Message>>(ws: &Workspace, messages: &[M], lines: &[Line], owners: &[Option<String>]) -> Vec<PillSpot> {
     let blank = |s: &Span| s.content.chars().all(|c| c.is_whitespace() || matches!(c, '▌' | '▎' | '▏'));
     let mut out = Vec::new();
     let mut n = 0;
@@ -990,7 +1138,7 @@ pub fn pill_spots(ws: &Workspace, messages: &[Message], lines: &[Line], owners: 
             continue;
         };
         let end = owners[n..].iter().position(|o| o.as_deref() != Some(ts)).map_or(lines.len(), |k| n + k);
-        let reactions = lines[n..end].iter().any(|l| l.spans.iter().any(|s| pill_count(s).is_some())).then(|| messages.iter().find(|m| m.ts == ts)).flatten().map(|m| m.reactions.as_slice()).unwrap_or_default();
+        let reactions = lines[n..end].iter().any(|l| l.spans.iter().any(|s| pill_count(s).is_some())).then(|| messages.iter().map(|m| m.borrow()).find(|m| m.ts == ts)).flatten().map(|m| m.reactions.as_slice()).unwrap_or_default();
         let mut next = reactions.iter();
         'lines: for (k, line) in lines[n..end].iter().enumerate() {
             if !line.spans.iter().all(|s| pill_count(s).is_some() || blank(s)) {
@@ -1287,6 +1435,15 @@ mod tests {
 
     use super::*;
     use slack_core::types::Reaction;
+    use super::super::viewport::{Edge, FRAME, GLIDE, Intent, Pos};
+    use std::time::{Duration, Instant};
+
+    /// A pane with message `ts` selected (at its next draw, where it is).
+    fn picked(ts: &str) -> MessagePane {
+        let mut pane = MessagePane::default();
+        pane.pick(ts.into());
+        pane
+    }
 
     fn msg(ts: &str, user: &str, text: &str) -> Message {
         Message { ts: ts.into(), user: Some(user.into()), text: text.into(), ..Default::default() }
@@ -1491,7 +1648,7 @@ mod tests {
         let buf = terminal.backend().buffer().clone();
         let (x, y) = (0..buf.area.height).flat_map(|y| (0..buf.area.width).map(move |x| (x, y))).find(|&(x, y)| buf[(x, y)].symbol().contains("↪")).expect("the link is on screen at the bottom");
         assert!(pane.link_under(x + 3, y).is_some());
-        pane.scroll_up(6);
+        pane.push(Intent::Lines(-6));
         terminal.draw(|f| pane.draw(f, f.area(), &here, "t", Some(&t), true, &media)).unwrap();
         assert_eq!(pane.link_under(x + 3, y), None, "scrolled away: nothing under the pointer any more");
     }
@@ -1516,7 +1673,7 @@ mod tests {
         let pal = crate::tui::theme::TERMINAL;
         crate::tui::theme::with_palette(pal, || {
             let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 8)).unwrap();
-            let mut pane = MessagePane { selected: Some("1729440000.000100".into()), ..Default::default() };
+            let mut pane = picked("1729440000.000100");
             terminal.draw(|f| pane.draw(f, f.area(), &here, "t", Some(&t), true, &media)).unwrap();
             let buf = terminal.backend().buffer().clone();
             let mut seen = 0;
@@ -1548,7 +1705,7 @@ mod tests {
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10)).unwrap();
         let p = crate::tui::theme::p();
         let rows_of = |pane: &MessagePane, ts: &str| (0..pane.rows.len()).filter(|&n| pane.rows[n].as_deref() == Some(ts)).map(|n| n as u16 + 1).collect::<Vec<u16>>();
-        let mut pane = MessagePane { selected: Some("1729440000.000100".into()), ..Default::default() };
+        let mut pane = picked("1729440000.000100");
         terminal.draw(|f| pane.draw(f, f.area(), &here, "t", Some(&t), true, &media)).unwrap();
         let buf = terminal.backend().buffer().clone();
         let (first, second) = (rows_of(&pane, "1729440000.000100"), rows_of(&pane, "1729440000.000200"));
@@ -1561,7 +1718,7 @@ mod tests {
             assert!((1..39).all(|x| buf[(x, y)].bg != p.selection), "row {y}: the other message is not highlighted");
         }
         // Selected, the code block keeps its own background over the selection.
-        pane.selected = Some("1729440000.000200".into());
+        pane.pick("1729440000.000200".into());
         terminal.draw(|f| pane.draw(f, f.area(), &here, "t", Some(&t), true, &media)).unwrap();
         let buf = terminal.backend().buffer().clone();
         let (body, code) = rows_of(&pane, "1729440000.000200").into_iter().find_map(|y| (1..38).find(|&x| buf[(x, y)].symbol() == "c" && buf[(x + 1, y)].symbol() == "o").map(|x| (y, x))).expect("the code block is drawn");
@@ -1600,7 +1757,7 @@ mod tests {
             assert!((0..40).all(|x| buf[(x, y)].bg != p.hover), "row {y}: the other message is not shaded");
         }
         // Selected as well: the selection wins on every row.
-        pane.selected = Some("1729440000.000100".into());
+        pane.pick("1729440000.000100".into());
         terminal.draw(|f| pane.draw(f, f.area(), &here, "t", Some(&t), true, &media)).unwrap();
         let buf = terminal.backend().buffer().clone();
         for &y in &rows_of(&pane, "1729440000.000100") {
@@ -1622,7 +1779,7 @@ mod tests {
         picker.set_protocol_type(ratatui_image::picker::ProtocolType::Kitty);
         let mut media = Media::with(picker);
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 16)).unwrap();
-        let mut pane = MessagePane { selected: Some("1729440000.000100".into()), ..Default::default() };
+        let mut pane = picked("1729440000.000100");
         terminal.draw(|f| pane.draw(f, f.area(), &here, "t", Some(&t), true, &media)).unwrap();
         let (file, size) = pane.wanted.first().cloned().expect("the picture is asked for");
         let font = media.picker.font_size();
@@ -1877,7 +2034,7 @@ mod tests {
                 start.elapsed().as_secs_f64() * 1000.0 / runs as f64
             };
             let bottom = frame(&mut pane, runs);
-            pane.scroll_up(rows * 3 / 4);
+            pane.push(Intent::Lines(-((rows * 3 / 4) as isize)));
             // The jump itself builds the whole way once; the frames after it are anchored.
             let jump = frame(&mut pane, 1);
             let far = frame(&mut pane, runs);
@@ -1891,6 +2048,8 @@ mod tests {
         for (id, name) in [("U1", "ann"), ("U2", "bob"), ("U3", "carol")] {
             ws.users.insert(id.into(), slack_core::types::User { id: id.into(), name: name.into(), ..Default::default() });
         }
+        // (Where each move goes, at once.)
+        ws.settings.messages.smooth_scrolling = false;
         let texts = ["short", "a longer message that wraps over a few rows of this narrow pane, as chat does", "line one\nline two\nline three"];
         let mut t = Timeline { loaded: true, ..Default::default() };
         // 400 messages over several days, in groups and alone.
@@ -1917,10 +2076,10 @@ mod tests {
         let mut s = 0usize;
         for (up, n) in [(true, 3), (true, 40), (true, 500), (false, 7), (true, 1), (true, 2000), (false, 900), (false, 1), (true, 5000), (false, 333), (false, 99999)] {
             if up {
-                pane.scroll_up(n);
+                pane.push(Intent::Lines(-((n) as isize)));
                 s = (s + n).min(whole.len() - rows);
             } else {
-                pane.scroll_down(n);
+                pane.push(Intent::Lines((n) as isize));
                 s = s.saturating_sub(n);
             }
             draw(&mut pane, &t);
@@ -1928,7 +2087,7 @@ mod tests {
             assert_eq!(pane.at_top(), s == whole.len() - rows, "at the top only there");
         }
         // Scrolled up, a new message leaves the view where it is; at the bottom it shows.
-        pane.scroll_up(150);
+        pane.push(Intent::Lines(-150));
         draw(&mut pane, &t);
         let before = pane.rows.clone();
         let mut t2 = t.clone();
@@ -1943,7 +2102,7 @@ mod tests {
         assert_eq!(pane.rows.last().cloned().flatten().as_deref(), Some("1800000100.000000"), "following the newest");
         // Selecting a message far above the view brings it into view.
         let far = t3.messages[20].ts.clone();
-        pane.selected = Some(far.clone());
+        pane.select(Some(far.clone()));
         terminal.draw(|f| pane.draw(f, f.area(), &Here::alone(&ws), "t", Some(&t3), true, &media)).unwrap();
         assert!(pane.rows.contains(&Some(far)), "the selection is on screen");
     }
@@ -1951,6 +2110,7 @@ mod tests {
     #[test]
     fn a_message_taller_than_the_view_stays_put_when_selected() {
         let mut ws = Workspace::default();
+        ws.settings.messages.smooth_scrolling = false;
         ws.users.insert("U1".into(), slack_core::types::User { id: "U1".into(), name: "ann".into(), ..Default::default() });
         let mut t = Timeline { loaded: true, ..Default::default() };
         t.upsert(msg("1700000000.000000", "U1", "before"));
@@ -1972,26 +2132,26 @@ mod tests {
         let y = shown.lines().position(|l| l.contains("line 30")).expect("its end on screen") as u16;
         assert!(pane.click(5, y));
         let first = draw(&mut pane);
-        assert_eq!((pane.selected.as_deref(), first.as_str()), (Some(tall.as_str()), shown.as_str()), "clicked: the view stays");
+        assert_eq!((pane.selected().map(String::as_str), first.as_str()), (Some(tall.as_str()), shown.as_str()), "clicked: the view stays");
         for n in 0..4 {
             pane.hover = if n % 2 == 0 { Some(tall.clone()) } else { None };
             assert_eq!(draw(&mut pane), first, "redraw {n} does not move the view");
         }
         // The wheel scrolls through it, and it stays selected while any of it shows (line by line: below).
-        pane.scroll_up(5);
+        pane.push(Intent::Lines(-5));
         let up = draw(&mut pane);
         assert_ne!(up, first, "scrolled");
         assert_eq!(draw(&mut pane), up, "and stays scrolled");
-        assert_eq!(pane.selected.as_deref(), Some(tall.as_str()), "still selected");
-        pane.scroll_down(100);
+        assert_eq!(pane.selected().map(String::as_str), Some(tall.as_str()), "still selected");
+        pane.push(Intent::Lines(100));
         assert!(draw(&mut pane).contains("after"), "scrolled to the bottom");
-        assert_eq!(pane.selected.as_deref(), Some(tall.as_str()), "its end still shows: still selected");
+        assert_eq!(pane.selected().map(String::as_str), Some(tall.as_str()), "its end still shows: still selected");
         // Back at the newest (you sent): onto the newest, though its end still shows.
         pane.to_bottom();
         draw(&mut pane);
-        assert_eq!(pane.selected.as_deref(), Some("1700000120.000000"), "the newest");
+        assert_eq!(pane.selected().map(String::as_str), Some("1700000120.000000"), "the newest");
         // Selecting another message brings that one into view.
-        pane.selected = Some("1700000000.000000".into());
+        pane.select(Some("1700000000.000000".into()));
         assert!(draw(&mut pane).contains("before"));
     }
 
@@ -2014,55 +2174,572 @@ mod tests {
         (ws, t, at(3))
     }
 
+    /// A message pane (the thread pane, `thread`) `w` wide (60) and `h` high over `t`, drawn as the app draws it, on a fake
+    /// clock (smooth scrolling as `ws`'s settings say: on by default).
+    struct Driver {
+        ws: Workspace,
+        t: Timeline,
+        pane: MessagePane,
+        w: u16,
+        h: u16,
+        media: Media,
+    }
+
+    impl Driver {
+        fn new(ws: Workspace, t: Timeline, thread: bool, h: u16) -> Driver {
+            let mut pane = if thread { MessagePane::thread() } else { MessagePane::default() };
+            pane.clock = Some(Instant::now());
+            Driver { ws, t, pane, w: 60, h, media: Media::with(ratatui_image::picker::Picker::halfblocks()) }
+        }
+
+        /// Draw (focused): the pane's rows, as text.
+        fn draw(&mut self) -> Vec<String> {
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(self.w, self.h)).unwrap();
+            let (pane, ws, t, media) = (&mut self.pane, &self.ws, &self.t, &self.media);
+            terminal.draw(|f| pane.draw(f, f.area(), &Here::alone(ws), "t", Some(t), true, media)).unwrap();
+            let inner = self.pane.area.inner(ratatui::layout::Margin { horizontal: 1, vertical: 1 });
+            super::super::threads::rows_text(terminal.backend().buffer(), inner)
+        }
+
+        /// `ms` later: a frame of the glide (as the app's frame tick draws it), or a plain draw when none runs.
+        fn wait(&mut self, ms: u64) -> Vec<String> {
+            let now = self.pane.clock.unwrap() + Duration::from_millis(ms);
+            self.pane.clock = Some(now);
+            if self.pane.gliding() {
+                self.pane.glide_frame(now);
+            }
+            self.draw()
+        }
+
+        /// `intent` pushed (a key, the wheel, …), then a draw.
+        fn push(&mut self, intent: Intent<String>) -> Vec<String> {
+            self.pane.push(intent);
+            self.draw()
+        }
+
+        /// Message `ts` selected (a search hit, a link), drawn, and the time for its glide.
+        fn select(&mut self, ts: &str) -> Vec<String> {
+            self.pane.select(Some(ts.to_string()));
+            self.draw();
+            self.wait((GLIDE + FRAME).as_millis() as u64)
+        }
+
+        /// A step (↑/↓), and the time for its glide.
+        fn step(&mut self, by: isize) -> Vec<String> {
+            self.push(Intent::Step(by));
+            self.wait((GLIDE + FRAME).as_millis() as u64)
+        }
+
+        /// The conversation's lines as a pane tall enough for all of them draws them (text, from its first).
+        fn whole(&self) -> Vec<String> {
+            let mut tall = if self.pane.thread { MessagePane::thread() } else { MessagePane::default() };
+            (tall.new_since, tall.new_above) = (self.pane.new_since.clone(), self.pane.new_above);
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(self.w, 3000)).unwrap();
+            terminal.draw(|f| tall.draw(f, f.area(), &Here::alone(&self.ws), "t", Some(&self.t), false, &self.media)).unwrap();
+            let inner = tall.area.inner(ratatui::layout::Margin { horizontal: 1, vertical: 1 });
+            let rows = super::super::threads::rows_text(terminal.backend().buffer(), inner);
+            rows.into_iter().skip_while(|r| r.trim().is_empty()).collect()
+        }
+
+        /// Where `rows` are in [`Driver::whole`]: its line at the top row.
+        fn at(&self, rows: &[String]) -> usize {
+            let whole = self.whole();
+            let found: Vec<usize> = (0..=whole.len().saturating_sub(rows.len())).filter(|&i| whole[i..i + rows.len()] == *rows).collect();
+            assert_eq!(found.len(), 1, "the rows once in the whole: {found:?}\n{}", rows.join("\n"));
+            found[0]
+        }
+
+        /// The first line of message `ts` in [`Driver::whole`] (its header) and its last.
+        fn lines_of(&self, first: &str, last: &str) -> (usize, usize) {
+            let whole = self.whole();
+            let at = |s: &str| whole.iter().position(|r| r.contains(s)).unwrap_or_else(|| panic!("{s} drawn"));
+            (at(first), at(last))
+        }
+
+        fn selected(&self) -> Option<String> {
+            self.pane.selected().cloned()
+        }
+
+        /// `intent` pushed, then frames every 16 ms for 200 ms: the line at the top row as the intent's draw shows it,
+        /// then at each frame; the target asserted the same at every frame (no frame moves it: one glide).
+        fn glide(&mut self, intent: Intent<String>) -> Vec<usize> {
+            let rows = self.push(intent);
+            let target = self.pane.view.target().clone();
+            let mut tops = vec![self.at(&rows)];
+            for _ in 0..12 {
+                let rows = self.wait(16);
+                tops.push(self.at(&rows));
+                assert_eq!(self.pane.view.target(), &target, "no frame moves the target");
+            }
+            tops
+        }
+
+        /// What the harness in `threads` sees, with the tall message `tall`.
+        fn seen(&self, text: Vec<String>, tall: &str) -> super::super::threads::OnScreen {
+            let shown = |ts: Option<&String>| ts.is_some_and(|ts| self.pane.rows.iter().flatten().any(|r| r == ts));
+            let selected = self.pane.selected().cloned();
+            super::super::threads::OnScreen {
+                text,
+                top: None,
+                at_top: self.pane.at_top(),
+                at_end: self.pane.view.target() == &Pos::Following,
+                tall_shown: shown(Some(&tall.to_string())),
+                tall_selected: selected.as_deref() == Some(tall),
+                selection_shown: shown(selected.as_ref()),
+            }
+        }
+
+        /// The harness's [`Act`](super::super::threads::Act) done, then drawn.
+        fn act(&mut self, act: super::super::threads::Act, tall: &str) -> super::super::threads::OnScreen {
+            use super::super::threads::Act;
+            let rows = match act {
+                Act::Draw => self.draw(),
+                Act::Wheel(n) | Act::Line(n) => self.push(Intent::Lines(n)),
+                Act::Key(n) => self.push(Intent::Step(n)),
+                Act::Half(n) => self.push(Intent::Half(n)),
+                Act::Wait(ms) => self.wait(ms),
+                // (The composer grows.)
+                Act::Rewrap => {
+                    self.h -= 1;
+                    self.draw()
+                }
+                Act::Arrive => {
+                    let mut arrived = msg("1800000000.000000", "U1", "brand new");
+                    if self.pane.thread {
+                        arrived.thread_ts = self.t.messages.first().map(|m| m.ts.clone());
+                    }
+                    self.t.upsert(arrived);
+                    self.draw()
+                }
+            };
+            self.seen(rows, tall)
+        }
+    }
+
+    /// The ts of message `k` of [`conversation`].
+    fn at(k: usize) -> String {
+        format!("{}.000000", 1_700_000_000 + 600 * k)
+    }
+
+    /// Lines "`prefix` 01" to "`prefix` `n`".
+    fn numbered_lines(prefix: &str, n: usize) -> String {
+        (1..=n).map(|i| format!("{prefix} {i:02}")).collect::<Vec<_>>().join("\n")
+    }
+
+    /// A conversation by one person, ten minutes apart (each message under its own header, a blank row between two):
+    /// the messages' texts, oldest first ([`at`] their ts).
+    fn conversation(texts: &[String]) -> (Workspace, Timeline) {
+        let mut ws = Workspace::default();
+        ws.users.insert("U1".into(), slack_core::types::User { id: "U1".into(), name: "ann".into(), ..Default::default() });
+        let mut t = Timeline { loaded: true, ..Default::default() };
+        for (k, text) in texts.iter().enumerate() {
+            t.upsert(msg(&at(k), "U1", text));
+        }
+        (ws, t)
+    }
+
+    /// `text` `n` times, numbered ("`text` 1", …).
+    fn short(text: &str, n: usize) -> Vec<String> {
+        (1..=n).map(|k| format!("{text} {k}")).collect()
+    }
+
+    /// The lines at the top row over a glide (`tops`, a frame every 16 ms) approach one place and stay: never past it,
+    /// never back; there by 160 ms; and (`glides`) not there at once.
+    fn one_glide(tops: &[usize], glides: bool, what: &str) {
+        let end = *tops.last().unwrap();
+        let gap = |t: usize| t.abs_diff(end);
+        for (n, pair) in tops.windows(2).enumerate() {
+            assert!(gap(pair[1]) <= gap(pair[0]), "{what}: frame {} goes back: {tops:?}", n + 1);
+            assert!((pair[0] <= end) == (pair[1] <= end) || pair[1] == end, "{what}: frame {} goes past: {tops:?}", n + 1);
+        }
+        assert_eq!(tops[10], end, "{what}: there by 160 ms: {tops:?}");
+        if glides {
+            assert_ne!(tops[0], end, "{what}: it glides, not there at once: {tops:?}");
+        }
+    }
+
+    #[test]
+    fn screen_minus_five_above_one_liner() {
+        // The view 20 rows: a message 15 lines tall (its header and 14), a one-liner under it, then one of 11 lines.
+        let mut texts = short("before", 8);
+        texts.extend([numbered_lines("tall", 14), "the one-liner".into(), numbered_lines("last", 10)]);
+        let (ws, t) = conversation(&texts);
+        let (tall, one, last) = (at(8), at(9), at(10));
+        let mut d = Driver::new(ws, t, false, 22);
+        d.draw();
+        // From the newest, ↑ (its end on screen, so is the one-liner and five lines of the tall one).
+        d.step(-1);
+        assert_eq!(d.selected(), Some(last.clone()), "nothing selected: ↑ takes the bottom message");
+        let (tall_top, _) = d.lines_of("tall 01", "tall 14");
+        let tall_top = tall_top - 1;
+        let mut focus = vec![];
+        let rows = d.draw();
+        let was = d.at(&rows);
+        for n in 0..5 {
+            let tops = d.glide(Intent::Step(-1));
+            one_glide(&tops, false, "↑");
+            assert!(tops[0] != tall_top && *tops.last().unwrap() != tall_top, "never its start at the top (a snap to it): {tops:?}");
+            if focus.last() != d.selected().as_ref() {
+                focus.push(d.selected().unwrap());
+            }
+            if n < 2 {
+                assert!(tops.iter().all(|&t| t == was), "press {n}: onto the one-liner, then the tall one, its end on screen: the view stays: {tops:?}");
+            }
+        }
+        assert_eq!(focus, vec![one.clone(), tall.clone(), at(7)], "↑: the one-liner, the tall one (read upward), the one before");
+        // And down again: one message on per press, never back.
+        let mut focus = vec![d.selected().unwrap()];
+        for _ in 0..6 {
+            one_glide(&d.glide(Intent::Step(1)), false, "↓");
+            if focus.last() != d.selected().as_ref() {
+                focus.push(d.selected().unwrap());
+            }
+        }
+        assert_eq!(focus, vec![at(7), tall, one, last], "↓: one message per press, none twice");
+    }
+
+    #[test]
+    fn ends_one_line_above_bottom() {
+        // A tall message, its last line on the row above the bottom one (a blank row there), the next message under.
+        let mut texts = short("before", 4);
+        texts.extend([numbered_lines("tall", 30), "next one".into()]);
+        texts.extend(short("after", 6));
+        let (ws, t) = conversation(&texts);
+        let mut d = Driver::new(ws, t, false, 22);
+        d.draw();
+        let rows = d.select(&at(4));
+        let (top, (_, end)) = (d.at(&rows), d.lines_of("tall 01", "tall 30"));
+        let rows = d.push(Intent::Lines(end as isize - 18 - top as isize));
+        assert_eq!(rows.iter().position(|r| r.contains("tall 30")), Some(18), "its end one row above the bottom:\n{}", rows.join("\n"));
+        assert_eq!(d.selected(), Some(at(4)), "still selected");
+        let was = d.at(&rows);
+        let tops = d.glide(Intent::Step(1));
+        one_glide(&tops, true, "↓");
+        assert_eq!(d.selected(), Some(at(5)), "one press: the next message");
+        assert_eq!(*tops.last().unwrap(), was + 2, "the view goes the least that shows it (its two lines)");
+    }
+
+    #[test]
+    fn three_short_below_tall_one_focus_per_press() {
+        let mut texts = short("before", 4);
+        texts.push(numbered_lines("tall", 30));
+        texts.extend(short("short", 3));
+        let (ws, t) = conversation(&texts);
+        let mut d = Driver::new(ws, t, false, 22);
+        d.draw();
+        d.select(&at(4));
+        // Read down through it, then the three short ones: one press each, each shown with no more than it.
+        let mut presses = 0;
+        while d.selected() == Some(at(4)) {
+            d.step(1);
+            presses += 1;
+            assert!(presses < 20);
+        }
+        assert!(presses > 2, "walked through it first");
+        for k in 5..=7 {
+            if k > 5 {
+                d.step(1);
+            }
+            let rows = d.draw();
+            assert_eq!(d.selected(), Some(at(k)), "one press, one message on");
+            assert!(rows.iter().any(|r| r.contains(&format!("short {}", k - 4))), "it shows");
+            if k < 7 {
+                assert!(!rows.iter().any(|r| r.contains(&format!("short {}", k - 3))), "the one after it does not yet:\n{}", rows.join("\n"));
+            }
+        }
+        // And back up: one press each, the tall one from its end.
+        for k in [6, 5, 4] {
+            let rows = d.step(-1);
+            assert_eq!(d.selected(), Some(at(k)), "↑: one press, one message back");
+            if k == 4 {
+                assert!(rows.iter().any(|r| r.contains("tall 30")), "the tall one entered from its end");
+            }
+        }
+    }
+
+    #[test]
+    fn up_into_tall_enters_from_end() {
+        let mut texts = short("before", 3);
+        texts.push(numbered_lines("tall", 40));
+        texts.extend(short("after", 8));
+        for thread in [false, true] {
+            let (ws, mut t) = conversation(&texts);
+            if thread {
+                for m in &mut t.messages {
+                    m.thread_ts = Some(at(0));
+                }
+            }
+            let mut d = Driver::new(ws, t, thread, 22);
+            d.draw();
+            d.select(&at(4));
+            let rows = d.step(-1);
+            assert_eq!(d.selected(), Some(at(3)), "thread {thread}: onto the tall one");
+            assert!(rows[0].contains("tall 38") && rows.iter().any(|r| r.contains("tall 40")), "thread {thread}: entered from its end:\n{}", rows.join("\n"));
+            assert!(!rows.iter().any(|r| r.contains("tall 01")), "thread {thread}: not its start");
+        }
+    }
+
+    #[test]
+    fn each_cause_is_one_glide() {
+        // Sixty messages of three lines (a header, two of text, a blank row: four rows each) in a view of 20, in the
+        // conversation and in the thread pane.
+        let texts: Vec<String> = (0..60).map(|k| format!("message {k:02}\nits second line {k:02}")).collect();
+        for thread in [false, true] {
+            let (ws, mut t) = conversation(&texts);
+            if thread {
+                for m in &mut t.messages {
+                    m.thread_ts = Some(at(0));
+                }
+            }
+            let mut d = Driver::new(ws, t, thread, 22);
+            d.draw();
+            d.push(Intent::Lines(-100));
+            d.step(-1);
+            // 1: ↑ from the top message, cut by the view's top (a walk), ↓ from the bottom one, cut by its bottom.
+            let top = d.pane.rows.iter().flatten().next().cloned().unwrap();
+            d.pane.push(Intent::Focus(top));
+            d.push(Intent::Lines(2));
+            one_glide(&d.glide(Intent::Step(-1)), true, &format!("thread {thread}, 1: ↑"));
+            let bottom = d.pane.rows.iter().flatten().last().cloned().unwrap();
+            d.pane.push(Intent::Focus(bottom));
+            d.push(Intent::Lines(-2));
+            one_glide(&d.glide(Intent::Step(1)), true, &format!("thread {thread}, 1: ↓"));
+            // 4, 5: Ctrl+U/D and PgUp/PgDn (both half a view).
+            one_glide(&d.glide(Intent::Half(-1)), true, &format!("thread {thread}, 4: Ctrl+U"));
+            one_glide(&d.glide(Intent::Half(1)), true, &format!("thread {thread}, 4: Ctrl+D"));
+            // 3: Home (a long jump: one view short, then the glide), End.
+            one_glide(&d.glide(Intent::Edge(Edge::Top)), true, &format!("thread {thread}, 3: Home"));
+            one_glide(&d.glide(Intent::Newest), true, &format!("thread {thread}, 3: End"));
+            // 16: a search hit far up (`select`); 9: sending (`to_bottom`: back to the newest).
+            one_glide(&d.glide(Intent::Reveal(at(10), Edge::Top)), true, &format!("thread {thread}, 16: a search hit"));
+            assert_eq!(d.selected(), Some(at(10)));
+            one_glide(&d.glide(Intent::Newest), true, &format!("thread {thread}, 9: sending"));
+        }
+        // 10 (the conversation only): opened again with the unread part above the view: to the "— new —" line.
+        let (ws, t) = conversation(&texts);
+        let mut d = Driver::new(ws, t, false, 22);
+        d.draw();
+        d.pane.reset();
+        d.pane.new_since = Some(at(30));
+        d.pane.push(Intent::JumpNew);
+        let rows = d.draw();
+        let tops = std::iter::once(d.at(&rows)).chain((0..12).map(|_| {
+            let rows = d.wait(16);
+            d.at(&rows)
+        })).collect::<Vec<_>>();
+        one_glide(&tops, true, "10: the jump to the new line");
+        assert!(d.draw()[0].contains("new"), "the line at the top");
+    }
+
+    /// What [`glide_with_a_change`] saw: the rows at the end, the line at the top row at each frame from the change on,
+    /// whether the target stayed the same (anchored: the same message and line), where it is after, and whether the glide
+    /// went on through the change.
+    struct Changed {
+        rows: Vec<String>,
+        tops: Vec<usize>,
+        same: bool,
+        target: Pos<String>,
+        went_on: bool,
+    }
+
+    /// `n` messages of three lines (a header, two of text) and a view of 20, scrolled `up` lines from the newest,
+    /// gliding half a view up (`older`: messages 20 on loaded, more to load); 60 ms in, `change` happens: a draw takes it
+    /// up, then the frames to 200 ms.
+    fn glide_with_a_change(n: usize, up: isize, older: bool, change: impl FnOnce(&mut Driver)) -> Changed {
+        let texts: Vec<String> = (0..n).map(|k| format!("message {k:02}\nits second line {k:02}")).collect();
+        let (ws, mut t) = conversation(&texts);
+        if older {
+            t.messages.drain(..20);
+            t.has_more = true;
+        }
+        let mut d = Driver::new(ws, t, false, 22);
+        d.draw();
+        d.push(Intent::Lines(-up));
+        d.push(Intent::Half(-1));
+        let target = d.pane.view.target().clone();
+        for _ in 0..3 {
+            d.wait(16);
+        }
+        d.wait(12);
+        assert!(d.pane.gliding(), "still gliding at 60 ms");
+        change(&mut d);
+        let mut tops = vec![];
+        let mut rows = d.draw();
+        tops.push(d.at(&rows));
+        let (same, went_on) = (d.pane.view.target() == &target, d.pane.gliding());
+        let target = d.pane.view.target().clone();
+        for _ in 0..9 {
+            rows = d.wait(16);
+            tops.push(d.at(&rows));
+        }
+        assert!(!d.pane.gliding(), "over by 160 ms");
+        Changed { rows, tops, same, target, went_on }
+    }
+
+    #[test]
+    fn content_changes_mid_glide_keep_it() {
+        let end = glide_with_a_change(60, 60, false, |_| {}).rows;
+        let picture = File { id: "F1".into(), name: "p.png".into(), mimetype: "image/png".into(), thumb_360: Some("https://x/t.png".into()), original_w: Some(400), original_h: Some(300), ..Default::default() };
+        let changes: [(&str, Box<dyn FnOnce(&mut Driver)>); 4] = [
+            ("a message below", Box::new(|d: &mut Driver| d.t.upsert(msg(&at(60), "U1", "brand new")))),
+            ("a reaction", Box::new(|d: &mut Driver| {
+                let m = d.t.messages.iter_mut().find(|m| m.ts == at(45)).unwrap();
+                m.reactions.push(Reaction { name: "eyes".into(), users: vec!["U2".into()], count: 1 });
+            })),
+            ("a picture's rows", Box::new(move |d: &mut Driver| {
+                let m = d.t.messages.iter_mut().find(|m| m.ts == at(40)).unwrap();
+                m.files.push(picture);
+            })),
+            ("history above", Box::new(|_| {})),
+        ];
+        for (what, change) in changes {
+            let older = what == "history above";
+            let change: Box<dyn FnOnce(&mut Driver)> = if older {
+                Box::new(|d: &mut Driver| {
+                    for k in 0..20 {
+                        d.t.upsert(msg(&at(k), "U1", &format!("message {k:02}\nits second line {k:02}")));
+                    }
+                    d.t.has_more = false;
+                })
+            } else {
+                change
+            };
+            let Changed { rows, tops, same, went_on, .. } = glide_with_a_change(60, 60, older, change);
+            assert!(same && went_on, "{what}: the same target, anchored, and the glide goes on");
+            assert_eq!(rows.last(), end.last(), "{what}: the glide ends on the same message and line (the bottom row)");
+            one_glide(&[&tops[..], &[*tops.last().unwrap(); 2]].concat(), false, what);
+            assert!(tops.windows(2).all(|p| p[0].abs_diff(p[1]) <= 4), "{what}: no jump: {tops:?}");
+        }
+    }
+
+    #[test]
+    fn rewrap_mid_glide_snaps() {
+        for (what, wider) in [("shorter", false), ("narrower", true)] {
+            let Changed { rows, tops, went_on, .. } = glide_with_a_change(60, 60, false, |d| {
+                if wider {
+                    d.w = 50;
+                } else {
+                    d.h = 20;
+                }
+            });
+            assert!(!went_on && tops.iter().all(|t| *t == tops[0]), "{what}: at the target at once, nothing glides on: {tops:?}");
+            assert!(rows.iter().all(|r| r.chars().count() == rows[0].chars().count()), "{what}: no stale rows");
+        }
+    }
+
+    #[test]
+    fn click_mid_glide_hits_drawn_row() {
+        let texts: Vec<String> = (0..60).map(|k| format!("message {k:02}\nits second line {k:02}")).collect();
+        let (ws, t) = conversation(&texts);
+        let mut d = Driver::new(ws, t, false, 22);
+        d.draw();
+        d.push(Intent::Edge(Edge::Top));
+        let rows = d.wait(48);
+        assert!(d.pane.gliding(), "mid-glide");
+        // The row of a message drawn now (not where the view goes).
+        let row = rows.iter().position(|r| r.contains("its second line")).unwrap();
+        let k: usize = rows[row].trim().rsplit(' ').next().unwrap().parse().unwrap();
+        assert!(d.pane.click(5, d.pane.area.y + 1 + row as u16));
+        d.draw();
+        assert_eq!(d.selected(), Some(at(k)), "the message drawn under the pointer: message {k}");
+    }
+
+    #[test]
+    fn a_frame_draws_a_pane_that_does_not_glide_as_built() {
+        // The conversation and a thread both drawn; one glides: a frame (nothing happened but time) builds neither again.
+        let texts: Vec<String> = (0..60).map(|k| format!("message {k:02}\nits second line {k:02}")).collect();
+        let (ws, t) = conversation(&texts);
+        let mut d = Driver::new(ws, t, false, 22);
+        d.draw();
+        let built = d.pane.builds;
+        assert!(!d.pane.gliding());
+        let now = d.pane.clock.unwrap() + Duration::from_millis(16);
+        d.pane.clock = Some(now);
+        d.pane.glide_frame(now);
+        d.draw();
+        assert_eq!(d.pane.builds, built, "not gliding, drawn on a frame: the lines as built");
+        d.draw();
+        assert_eq!(d.pane.builds, built + 1, "an event's draw builds afresh");
+        // A pane that was never drawn has nothing to draw again: it builds.
+        let mut fresh = MessagePane::default();
+        fresh.glide_frame(now);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 22)).unwrap();
+        terminal.draw(|f| fresh.draw(f, f.area(), &Here::alone(&d.ws), "t", Some(&d.t), true, &d.media)).unwrap();
+        assert_eq!(fresh.builds, 1);
+    }
+
+    #[test]
+    fn anchor_deleted_mid_glide() {
+        // The message the view is anchored to (on its bottom row) deleted mid-glide; then the selected one.
+        let mut gone = String::new();
+        // (Far up a long conversation: what is built is the messages around the view, not the newest ones.)
+        let Changed { tops, same, target, went_on, .. } = glide_with_a_change(300, 600, false, |d| {
+            let Pos::At { item, .. } = d.pane.view.target().clone() else { panic!("anchored") };
+            d.t.remove(&item);
+            gone = item;
+        });
+        assert!(!same && went_on, "anchored to a message still there, the glide going on");
+        let k = (0..300).find(|k| at(*k) == gone).unwrap();
+        assert!(matches!(&target, Pos::At { item, .. } if [at(k - 1), at(k + 1)].contains(item)), "the message beside it: {target:?}");
+        one_glide(&[&tops[..], &[*tops.last().unwrap(); 2]].concat(), false, "the anchor deleted: one glide, to its end");
+        assert!(tops.windows(2).all(|p| p[0].abs_diff(p[1]) <= 4), "no jump: {tops:?}");
+        let texts: Vec<String> = (0..60).map(|k| format!("message {k:02}\nits second line {k:02}")).collect();
+        let (ws, t) = conversation(&texts);
+        let mut d = Driver::new(ws, t, false, 22);
+        d.draw();
+        d.step(-1);
+        d.push(Intent::Half(-1));
+        d.wait(48);
+        let selected = d.selected().unwrap();
+        let k = (0..60).find(|k| at(*k) == selected).unwrap();
+        d.t.remove(&selected);
+        d.draw();
+        assert_eq!(d.selected(), Some(at(k - 1)), "the selection falls to the message above ({gone} went first)");
+        d.wait(200);
+        assert!(!d.pane.gliding());
+    }
+
     #[test]
     fn a_message_taller_than_the_view_scrolls_line_by_line() {
-        use super::super::threads::{Act, OnScreen, keys_and_changes_on_tall, rows_text, wheel_through_tall};
+        use super::super::threads::{Act, steps_and_changes_on_tall, wheel_through_tall};
         for thread in [false, true] {
-            let (ws, mut t, tall) = tall_in(thread);
-            let media = Media::with(ratatui_image::picker::Picker::halfblocks());
-            let mut height = 22;
-            let mut act = |pane: &mut MessagePane, act: Act| -> OnScreen {
-                match act {
-                    Act::Draw => {}
-                    Act::Wheel(lines) if lines > 0 => pane.scroll_down(lines as usize),
-                    Act::Wheel(lines) => pane.scroll_up(-lines as usize),
-                    Act::Key(by) => pane.move_selection(&shown_messages(&t, thread).map(|m| m.ts.clone()).collect::<Vec<_>>(), by),
-                    // (The composer grows.)
-                    Act::Rewrap => height = 21,
-                    Act::Arrive => {
-                        let mut arrived = msg("1800000000.000000", "U1", "brand new");
-                        if thread {
-                            arrived.thread_ts = Some("1700000000.000000".into());
-                        }
-                        t.upsert(arrived);
-                    }
-                }
-                let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, height)).unwrap();
-                terminal.draw(|f| pane.draw(f, f.area(), &Here::alone(&ws), "t", Some(&t), true, &media)).unwrap();
-                let inner = pane.area.inner(ratatui::layout::Margin { horizontal: 1, vertical: 1 });
-                let text = rows_text(terminal.backend().buffer(), inner);
-                let shown = |ts: Option<&String>| ts.is_some_and(|ts| pane.rows.iter().flatten().any(|r| r == ts));
-                let (at_top, at_end) = (pane.at_top(), pane.anchor.is_none());
-                OnScreen { text, top: None, at_top, at_end, tall_shown: shown(Some(&tall)), tall_selected: pane.selected.as_ref() == Some(&tall), selection_shown: shown(pane.selected.as_ref()) }
-            };
-            let mut pane = if thread { MessagePane::thread() } else { MessagePane::default() };
-            act(&mut pane, Act::Draw);
-            pane.select(Some(tall.clone()));
-            wheel_through_tall(&mut pane, &mut act);
-            // ↑/↓ onto it; its end on screen (30 lines on, the next message whole): a re-wrap, a message coming in.
-            keys_and_changes_on_tall(&mut pane, &mut act, "tall 01", 30, true);
+            let (ws, t, tall) = tall_in(thread);
+            let mut d = Driver::new(ws, t, thread, 22);
+            let mut act = |d: &mut Driver, act: Act| d.act(act, &tall);
+            act(&mut d, Act::Draw);
+            d.pane.select(Some(tall.clone()));
+            act(&mut d, Act::Draw);
+            act(&mut d, Act::Wait(200));
+            wheel_through_tall(&mut d, &mut act);
+            // Back onto it from its start, by the keys; then its end on screen, a re-wrap and a message coming in.
+            d.pane.select(Some(tall.clone()));
+            act(&mut d, Act::Draw);
+            act(&mut d, Act::Wait(200));
+            steps_and_changes_on_tall(&mut d, &mut act, "tall 01", "tall 40", true);
             // A click on it while only its end shows (the next one selected): the view stays.
-            let before = act(&mut pane, Act::Key(1));
-            let row = pane.rows.iter().position(|r| r.as_ref() == Some(&tall)).expect("its end on screen") as u16;
-            assert!(pane.click(5, pane.area.y + 1 + row));
-            let after = act(&mut pane, Act::Draw);
+            act(&mut d, Act::Key(1));
+            let before = act(&mut d, Act::Wait(200));
+            let row = d.pane.rows.iter().position(|r| r.as_ref() == Some(&tall)).expect("its end on screen") as u16;
+            assert!(d.pane.click(5, d.pane.area.y + 1 + row));
+            let after = act(&mut d, Act::Draw);
             assert_eq!((after.tall_selected, &after.text), (true, &before.text), "thread {thread}: clicked, the view stays");
+            // Shift+↑ one line, at once; Ctrl+D half a view, glided there; the selection stays on screen.
+            let up = act(&mut d, Act::Line(-1));
+            assert_eq!(up.text[1..], after.text[..after.text.len() - 1], "thread {thread}: one line up, at once");
+            let half = act(&mut d, Act::Half(1));
+            assert_eq!(half.text, up.text, "thread {thread}: the glide starts where the view is");
+            let half = act(&mut d, Act::Wait(200));
+            let n = up.text.len() / 2;
+            assert_eq!(half.text[..half.text.len() - n], up.text[n..], "thread {thread}: half a view down");
+            assert!(half.tall_selected && half.selection_shown, "thread {thread}: still on it");
         }
     }
 
     /// A conversation of `n` messages by one person, a second apart ("message 001", …; `text` after each number).
     fn numbered(n: usize, text: &str) -> (Workspace, Timeline) {
         let mut ws = Workspace::default();
+        // (Where each move goes, at once: the glides have tests of their own.)
+        ws.settings.messages.smooth_scrolling = false;
         ws.users.insert("U1".into(), slack_core::types::User { id: "U1".into(), name: "ann".into(), ..Default::default() });
         let mut t = Timeline { loaded: true, ..Default::default() };
         for k in 1..=n {
@@ -2087,44 +2764,44 @@ mod tests {
             v
         };
         draw(&mut pane, &t);
-        pane.move_selection(&order(&t), 0);
+        pane.pick(order(&t).last().unwrap().clone());
         draw(&mut pane, &t);
         // A page up: the selection was below the view, it goes to the bottom message on screen.
-        pane.scroll_up(40);
+        pane.push(Intent::Lines(-40));
         draw(&mut pane, &t);
         let shown = on_screen(&pane);
-        assert_eq!(pane.selected.as_ref(), shown.last(), "the bottom one");
+        assert_eq!(pane.selected(), shown.last(), "the bottom one");
         // The next ↑ moves from there; the view stays.
         let before = pane.rows.clone();
-        pane.move_selection(&order(&t), -1);
+        pane.push(Intent::Step(-1));
         draw(&mut pane, &t);
         assert_eq!(pane.rows, before, "the view does not jump");
-        assert_eq!(pane.selected.as_ref(), shown.get(shown.len() - 2), "the one above it");
+        assert_eq!(pane.selected(), shown.get(shown.len() - 2), "the one above it");
         // A page down: the selection above the view goes to the top message on screen, and ↓ moves from there.
-        pane.scroll_down(30);
+        pane.push(Intent::Lines(30));
         draw(&mut pane, &t);
         let shown = on_screen(&pane);
-        assert_eq!(pane.selected.as_ref(), shown.first(), "the top one");
+        assert_eq!(pane.selected(), shown.first(), "the top one");
         let before = pane.rows.clone();
-        pane.move_selection(&order(&t), 1);
+        pane.push(Intent::Step(1));
         draw(&mut pane, &t);
-        assert_eq!((pane.rows.clone(), pane.selected.as_ref()), (before, shown.get(1)), "↓: the next one, the view stays");
+        assert_eq!((pane.rows.clone(), pane.selected()), (before, shown.get(1)), "↓: the next one, the view stays");
         // A scroll that leaves the selection on screen leaves it where it is.
-        let kept = pane.selected.clone();
-        pane.scroll_up(3);
+        let kept = pane.selected().cloned();
+        pane.push(Intent::Lines(-3));
         draw(&mut pane, &t);
-        assert_eq!(pane.selected, kept, "still on screen: not moved");
+        assert_eq!(pane.selected().cloned(), kept, "still on screen: not moved");
         // Back to the newest (sending does it): a selection left above goes with it, onto the newest.
         pane.to_bottom();
         draw(&mut pane, &t);
-        assert_eq!(pane.selected.as_ref(), order(&t).last(), "the newest");
+        assert_eq!(pane.selected(), order(&t).last(), "the newest");
         // A message arriving is not a scroll: a selection still on screen stays put, the view follows the newest.
-        pane.move_selection(&order(&t), -5);
+        pane.push(Intent::Step(-5));
         draw(&mut pane, &t);
-        let kept = pane.selected.clone();
+        let kept = pane.selected().cloned();
         t.upsert(msg("1700000201.000000", "U1", "message 201"));
         draw(&mut pane, &t);
-        assert_eq!(pane.selected, kept, "the arrival leaves it");
+        assert_eq!(pane.selected().cloned(), kept, "the arrival leaves it");
         assert_eq!(on_screen(&pane).last().map(String::as_str), Some("1700000201.000000"), "and shows");
         assert_eq!(pane.kept_selection(order(&t).last().map(String::as_str)), kept, "on screen: where you are");
         // Enough of them to push it off: left where it is (never moved onto a message nobody picked, nor dropped); the
@@ -2133,14 +2810,15 @@ mod tests {
             t.upsert(msg(&format!("{}.000000", 1_700_000_000 + k), "U1", &format!("message {k}")));
         }
         draw(&mut pane, &t);
-        assert_eq!(pane.selected, kept, "left where it is");
+        assert_eq!(pane.selected().cloned(), kept, "left where it is");
         assert_eq!(pane.kept_selection(order(&t).last().map(String::as_str)), None);
         assert_eq!(on_screen(&pane).last().map(String::as_str), Some("1700000240.000000"), "following the newest");
     }
 
     #[test]
-    fn with_nothing_selected_a_scroll_up_selects_on_screen() {
-        // Nothing selected stands for the newest (↑ / ↓ start there): scrolled off it, the selection is on screen too.
+    fn with_nothing_selected_a_scroll_selects_nothing_until_a_key() {
+        // Nothing selected stands for the newest; scrolled, still nothing (no rule picks one at a draw); ↑ then takes the
+        // bottom message on screen, and the view stays.
         let (ws, t) = numbered(200, "");
         let order: Vec<String> = shown_messages(&t, false).map(|m| m.ts.clone()).collect();
         let media = Media::with(ratatui_image::picker::Picker::halfblocks());
@@ -2151,25 +2829,25 @@ mod tests {
         };
         draw(&mut pane);
         draw(&mut pane);
-        assert_eq!(pane.selected, None, "no scroll: still none");
-        pane.scroll_up(2);
-        pane.scroll_down(2);
+        assert_eq!(pane.selected().cloned(), None, "no scroll: still none");
+        pane.push(Intent::Lines(-2));
+        pane.push(Intent::Lines(2));
         draw(&mut pane);
-        assert_eq!(pane.selected, None, "back where it was: none");
-        pane.scroll_up(40);
+        assert_eq!(pane.selected().cloned(), None, "back where it was: none");
+        pane.push(Intent::Lines(-40));
         draw(&mut pane);
+        assert_eq!(pane.selected().cloned(), None, "scrolled: still none");
         let bottom = pane.rows.last().cloned().flatten();
-        assert_eq!(pane.selected, bottom, "the bottom one");
         let before = pane.rows.clone();
-        pane.move_selection(&order, -1);
+        pane.push(Intent::Step(-1));
         draw(&mut pane);
-        assert_eq!(pane.rows, before, "↑ moves from there");
+        assert_eq!((&pane.rows, pane.selected().cloned()), (&before, bottom), "↑: the bottom one, the view stays");
         // A pane without the focus (the wheel over it, PgUp from the composer) gets no selection from a scroll.
         let mut other = MessagePane::default();
         terminal.draw(|f| other.draw(f, f.area(), &Here::alone(&ws), "t", Some(&t), false, &media)).unwrap();
-        other.scroll_up(3);
+        other.push(Intent::Lines(-3));
         terminal.draw(|f| other.draw(f, f.area(), &Here::alone(&ws), "t", Some(&t), false, &media)).unwrap();
-        assert_eq!((other.selected.clone(), other.kept_selection(order.last().map(String::as_str))), (None, None), "unfocused: none");
+        assert_eq!((other.selected().cloned(), other.kept_selection(order.last().map(String::as_str))), (None, None), "unfocused: none");
     }
 
     #[test]
@@ -2188,10 +2866,10 @@ mod tests {
         draw(&mut pane);
         assert!(pane.rows.contains(&Some(far.clone())), "on screen");
         // And the wheel over it carries the selection along as well.
-        pane.scroll_down(60);
+        pane.push(Intent::Lines(60));
         draw(&mut pane);
-        assert!(pane.rows.contains(&pane.selected.clone()), "followed");
-        assert_ne!(pane.selected, Some(far));
+        assert!(pane.rows.contains(&pane.selected().cloned()), "followed");
+        assert_ne!(pane.selected().cloned(), Some(far));
     }
 
     /// 200 messages that take one row 100 wide and two or three 40 wide.
@@ -2217,44 +2895,58 @@ mod tests {
             let mut shown: Vec<String> = pane.rows.iter().flatten().cloned().collect();
             shown.dedup();
             let top = shown[1].clone();
-            pane.selected = Some(top.clone());
+            pane.pick(top.clone());
             draw(&mut pane, &t, 100, 22, true);
-            assert!(pane.anchor.is_none(), "following before");
+            assert!((pane.view.target() == &Pos::Following), "following before");
             draw(&mut pane, &t, 40, 22, focused);
-            assert!(pane.anchor.is_none(), "focused {focused}: still following");
-            assert_eq!(pane.selected.as_ref(), Some(&top), "the selection left where it was, not moved");
+            assert!((pane.view.target() == &Pos::Following), "focused {focused}: still following");
+            assert_eq!(pane.selected(), Some(&top), "the selection left where it was, not moved");
             assert_eq!(pane.kept_selection(Some("1700000200.000000")), None, "left behind: the history keeps the newest");
             t.upsert(msg("1700000201.000000", "U1", "message 201 arrived"));
             draw(&mut pane, &t, 40, 22, focused);
             assert!(pane.rows.contains(&Some("1700000201.000000".into())), "focused {focused}: the arrival shows");
-            assert_eq!(pane.selected.as_ref(), Some(&top), "and the selection stays left (not dropped)");
+            assert_eq!(pane.selected(), Some(&top), "and the selection stays left (not dropped)");
             draw(&mut pane, &t, 40, 12, focused);
-            assert!(pane.anchor.is_none() && pane.selected.as_ref() == Some(&top), "shorter: the same");
+            assert!((pane.view.target() == &Pos::Following) && pane.selected() == Some(&top), "shorter: the same");
             // Your next scroll carries it along again.
-            pane.scroll_up(3);
+            pane.push(Intent::Lines(-3));
             draw(&mut pane, &t, 40, 12, focused);
-            assert!(pane.rows.contains(&pane.selected.clone()), "a scroll: on screen again");
+            assert!(pane.rows.contains(&pane.selected().cloned()), "a scroll: on screen again");
         }
     }
 
     #[test]
     fn a_rewrap_brings_the_selection_back_into_a_pane_scrolled_up() {
+        // Scrolled up 30 lines, then narrower (a thread opened beside): whichever message on screen was selected, it
+        // stays on screen (it keeps its row, when the bottom edge alone would push it off).
+        // Narrower, and narrower and shorter at once (a resize; a thread opened while the composer is tall).
         let (ws, t) = wrapping();
-        let draw = |pane: &mut MessagePane, t: &Timeline, w: u16, h: u16, focused: bool| draw_at(pane, &ws, t, w, h, focused);
+        let draw = |pane: &mut MessagePane, w: u16, h: u16| draw_at(pane, &ws, &t, w, h, true);
         let mut pane = MessagePane::default();
-        draw(&mut pane, &t, 100, 22, true);
-        pane.scroll_up(30);
-        draw(&mut pane, &t, 100, 22, true);
+        draw(&mut pane, 100, 22);
+        pane.push(Intent::Lines(-30));
+        draw(&mut pane, 100, 22);
         let mut shown: Vec<String> = pane.rows.iter().flatten().cloned().collect();
         shown.dedup();
-        let top = shown[1].clone();
-        pane.selected = Some(top.clone());
-        draw(&mut pane, &t, 100, 22, true);
-        assert!(pane.anchor.is_some(), "not following");
-        for (width, height) in [(40, 22), (40, 12)] {
-            draw(&mut pane, &t, width, height, true);
-            assert_eq!(pane.selected.as_ref(), Some(&top), "{width}×{height}: the same message selected");
-            assert!(pane.rows.contains(&Some(top.clone())), "{width}×{height}: and on screen");
+        assert_eq!(shown.len(), 20);
+        for (w, h) in [(50, 22), (40, 12)] {
+            for ts in &shown {
+                let mut pane = MessagePane::default();
+                draw(&mut pane, 100, 22);
+                pane.push(Intent::Lines(-30));
+                draw(&mut pane, 100, 22);
+                pane.pick(ts.clone());
+                draw(&mut pane, 100, 22);
+                let bottom = pane.rows.last().cloned();
+                draw(&mut pane, w, h);
+                assert_eq!(pane.selected(), Some(ts), "{w}×{h} {ts}: the same message selected");
+                assert!(pane.rows.contains(&Some(ts.clone())), "{w}×{h} {ts}: and on screen");
+                assert!((pane.view.target() != &Pos::Following), "{w}×{h} {ts}: not following");
+                // (One the bottom edge keeps on screen: the bottom row as it was.)
+                if h == 22 && pane.rows.iter().position(|r| r.as_ref() == Some(ts)).is_some_and(|r| r > 12) {
+                    assert_eq!(pane.rows.last().cloned(), bottom, "{w}×{h} {ts}: the bottom row kept");
+                }
+            }
         }
     }
 
@@ -2266,10 +2958,11 @@ mod tests {
         let mut pane = MessagePane::default();
         draw(&mut pane, 22);
         let x = "1700000198.000000".to_string();
-        (pane.selected, pane.editing) = (Some(x.clone()), Some(x.clone()));
+        pane.pick(x.clone());
+        pane.editing = Some(x.clone());
         draw(&mut pane, 22);
         // PgUp from the composer, to look something up; then any redraw (a tick, the next key).
-        pane.scroll_up(40);
+        pane.push(Intent::Lines(-40));
         draw(&mut pane, 22);
         let after = pane.rows.clone();
         draw(&mut pane, 22);
@@ -2287,17 +2980,6 @@ mod tests {
         pane.rows = vec![None, Some("1.0".into()), Some("2.0".into()), Some("2.0".into())];
         assert_eq!(pane.spot("2.0"), (11 + super::GUTTER + 2, 8), "its first row, past the gutter");
         assert_eq!(pane.spot("9.0"), (11 + 38 / 3, 6 + 10 / 3), "not on screen: inside the pane");
-    }
-
-    #[test]
-    fn keeping_lines_in_view() {
-        // 100 lines, a 10-line view at the bottom shows 90..100.
-        assert_eq!(super::keep_in_view(100, 10, 0, 92, 94), 0, "already shown");
-        assert_eq!(super::keep_in_view(100, 10, 0, 80, 82), 10, "above: to the top of the view");
-        assert_eq!(super::keep_in_view(100, 10, 30, 80, 82), 17, "below: to the bottom of the view");
-        assert_eq!(super::keep_in_view(100, 10, 0, 50, 95), 40, "taller, partly shown: from its start");
-        assert_eq!(super::keep_in_view(100, 10, 20, 50, 95), 20, "taller, filling the view: left alone");
-        assert_eq!(super::keep_in_view(100, 10, 40, 50, 95), 40, "taller, its start at the top: left alone");
     }
 
     #[test]
@@ -2573,7 +3255,7 @@ mod tests {
             assert!(!screen(&terminal).iter().any(|r| r.contains(" new ")));
         }
         // Reading further up, the bottom border counts the messages below the view.
-        pane.scroll_up(12);
+        pane.push(Intent::Lines(-12));
         terminal.draw(|f| pane.draw(f, f.area(), &Here::alone(&ws), "t", Some(&t), false, &media)).unwrap();
         let last = pane.rows.iter().flatten().last().cloned().unwrap();
         let below = 29 - (0..30).position(|i| ts(i) == last).unwrap();
@@ -2593,6 +3275,7 @@ mod tests {
     #[test]
     fn unread_starting_above_what_is_loaded_is_a_note_not_a_line() {
         let mut ws = Workspace { self_id: "UME".into(), ..Default::default() };
+        ws.settings.messages.smooth_scrolling = false;
         ws.users.insert("U1".into(), slack_core::types::User { id: "U1".into(), name: "ann".into(), ..Default::default() });
         let ts = |i: usize| format!("{}.000100", 1_700_000_000 + i * 60);
         // Messages 10 to 29 loaded, more before them; read up to message 5.
@@ -2609,12 +3292,13 @@ mod tests {
         let note = super::super::i18n::tr(MORE_NEW_ABOVE).into_owned();
         // Older pages on their way: no line, no note, the view waits at the newest.
         t.loading = true;
-        let mut pane = MessagePane { new_since: Some(ts(5)), new_above: true, jump_to_new: true, ..Default::default() };
+        let mut pane = MessagePane { new_since: Some(ts(5)), new_above: true, ..Default::default() };
+        pane.push(Intent::JumpNew);
         terminal.draw(|f| pane.draw(f, f.area(), &Here::alone(&ws), "t", Some(&t), false, &media)).unwrap();
         let rows = screen(&terminal);
         assert!(!rows.iter().any(|r| r.contains("─ new ─") || r.contains(&note)), "{rows:#?}");
         assert!(rows.iter().any(|r| r.contains("message 29")), "{rows:#?}");
-        assert!(pane.jump_to_new, "the jump waits");
+        assert!(pane.untouched(), "the jump waits");
         // Not paged further: the note at the top, jumped to, the oldest loaded below it.
         t.loading = false;
         terminal.draw(|f| pane.draw(f, f.area(), &Here::alone(&ws), "t", Some(&t), false, &media)).unwrap();
@@ -2622,10 +3306,10 @@ mod tests {
         let at = rows.iter().position(|r| r.contains(&note)).unwrap_or_else(|| panic!("{rows:#?}"));
         assert!(rows[at + 1..].iter().any(|r| r.contains("message 10")), "{rows:#?}");
         assert!(!rows.iter().any(|r| r.contains("─ new ─")), "{rows:#?}");
-        assert!(!pane.jump_to_new);
+        assert!(!pane.untouched());
         // Marked unread here from the oldest loaded message: the line, as ever.
         let mut pane = MessagePane { new_since: Some(format!("{}.000099", 1_700_000_000 + 10 * 60)), ..Default::default() };
-        pane.scroll_up(10_000);
+        pane.push(Intent::Lines(-10_000));
         terminal.draw(|f| pane.draw(f, f.area(), &Here::alone(&ws), "t", Some(&t), false, &media)).unwrap();
         let rows = screen(&terminal);
         assert!(rows.iter().any(|r| r.contains("─ new ─")) && !rows.iter().any(|r| r.contains(&note)), "{rows:#?}");
@@ -2669,6 +3353,7 @@ mod tests {
     #[test]
     fn new_line_repeats_the_header_and_comes_into_view() {
         let mut ws = Workspace { self_id: "UME".into(), ..Default::default() };
+        ws.settings.messages.smooth_scrolling = false;
         ws.users.insert("U1".into(), slack_core::types::User { id: "U1".into(), name: "ann".into(), ..Default::default() });
         let mut t = Timeline { loaded: true, ..Default::default() };
         // One author, a minute apart: a single group without the line.
@@ -2683,17 +3368,18 @@ mod tests {
             (0..buf.area.height).map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()).collect()
         };
         // Read up to 5: 34 unread, far more than a screen. Drawn first while the history loads.
-        let mut pane = MessagePane { new_since: Some(ts(5)), jump_to_new: true, ..Default::default() };
+        let mut pane = MessagePane { new_since: Some(ts(5)), ..Default::default() };
+        pane.push(Intent::JumpNew);
         let loading = Timeline::default();
         terminal.draw(|f| pane.draw(f, f.area(), &Here::alone(&ws), "t", Some(&loading), false, &media)).unwrap();
-        assert!(pane.jump_to_new, "still to do once the history is in");
+        assert!(pane.untouched(), "still to do once the history is in");
         terminal.draw(|f| pane.draw(f, f.area(), &Here::alone(&ws), "t", Some(&t), false, &media)).unwrap();
         let rows = screen(&terminal);
         let line = rows.iter().position(|r| r.contains(" new ")).expect("the line is on screen after opening");
         assert!(line <= 3, "near the top: {rows:#?}");
         assert!(rows[line + 1].contains("ann"), "the author's name again under the line: {rows:#?}");
         assert!(rows[line + 2].contains("message 6"));
-        assert!(!pane.jump_to_new, "only once");
+        assert!(!pane.untouched(), "only once");
         // Without the jump (or once done) the view stays at the newest.
         let mut pane = MessagePane { new_since: Some(ts(5)), ..Default::default() };
         terminal.draw(|f| pane.draw(f, f.area(), &Here::alone(&ws), "t", Some(&t), false, &media)).unwrap();

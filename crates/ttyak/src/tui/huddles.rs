@@ -719,6 +719,7 @@ mod tests {
                 Act::Key(by) => h.move_by(by),
                 Act::Rewrap => width = 50,
                 Act::Arrive => _ = ws.huddles.insert("D1".into(), Huddle { room: "R9".into(), participants: vec!["U2".into()], thread: None, start: NOW - 60 }),
+                Act::Wait(_) | Act::Line(_) | Act::Half(_) => unreachable!("not used here"),
             }
             let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 3)).unwrap();
             terminal.draw(|f| h.draw(f, f.area(), &ws, true, &media, None, NOW)).unwrap();

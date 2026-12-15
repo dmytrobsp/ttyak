@@ -346,6 +346,8 @@ pub enum Action {
     ScrollDown,
     HalfPageUp,
     HalfPageDown,
+    LineUp,
+    LineDown,
     FocusNext,
     FocusPrev,
     Workspace1,
@@ -547,6 +549,8 @@ actions! {
         Bottom "bottom" "last message" "bottom" "🔚" ["end", "G"]
         HalfPageUp "half_page_up" "half a page up" "half page up" "⏫" ["ctrl+u"]
         HalfPageDown "half_page_down" "half a page down" "half page down" "⏬" ["ctrl+d"]
+        LineUp "line_up" "one line up" "line up" "🔼" ["shift+up"]
+        LineDown "line_down" "one line down" "line down" "🔽" ["shift+down"]
         OpenThread "open_thread" "open the message's thread" "thread" "🧵" ["enter", "<leader> t"]
         Back "back" "close the thread (in the messages pane: stop looking for a message)" "back" "🔙" ["esc"]
         Type "type" "type (in a thread: reply)" "type" "💬" ["i"]
@@ -1969,6 +1973,21 @@ mod tests {
         assert_eq!(map.resolve(&[Sidebar, Global], Mode::Normal, &[], k("ctrl+d")), Resolved::Action(Sidebar, Action::HalfPageDown));
         assert_eq!(map.resolve(&[Sidebar, Global], Mode::Normal, &[], k("i")), Resolved::Action(Sidebar, Action::Type));
         assert_eq!(map.resolve(&[Messages, Global], Mode::Normal, &[], k("esc")), Resolved::Action(Messages, Action::Back));
+    }
+
+    #[test]
+    fn line_keys_in_message_panes() {
+        use Context::*;
+        let (map, warnings) = Keymap::load("");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(map.resolve(&[Messages, Global], Mode::Normal, &[], k("shift+up")), Resolved::Action(Messages, Action::LineUp));
+        assert_eq!(map.resolve(&[Messages, Global], Mode::Normal, &[], k("shift+down")), Resolved::Action(Messages, Action::LineDown));
+        let name = |a: Action| ACTIONS.iter().find(|i| i.context == Messages && i.action == a).map(|i| i.name);
+        assert_eq!((name(Action::LineUp), name(Action::LineDown)), (Some("line_up"), Some("line_down")));
+        // Rebound by those names.
+        let (map, warnings) = Keymap::load("[messages]\nline_up = \"ctrl+y\"\n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(map.resolve(&[Messages, Global], Mode::Normal, &[], k("ctrl+y")), Resolved::Action(Messages, Action::LineUp));
     }
 
     #[test]
