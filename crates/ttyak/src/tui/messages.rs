@@ -2162,12 +2162,13 @@ mod tests {
         (ws, t, at(3))
     }
 
-    /// A message pane (the thread pane, `thread`) 60 wide and `h` high over `t`, drawn as the app draws it, on a fake
+    /// A message pane (the thread pane, `thread`) `w` wide (60) and `h` high over `t`, drawn as the app draws it, on a fake
     /// clock (smooth scrolling as `ws`'s settings say: on by default).
     struct Driver {
         ws: Workspace,
         t: Timeline,
         pane: MessagePane,
+        w: u16,
         h: u16,
         media: Media,
     }
@@ -2176,12 +2177,12 @@ mod tests {
         fn new(ws: Workspace, t: Timeline, thread: bool, h: u16) -> Driver {
             let mut pane = if thread { MessagePane::thread() } else { MessagePane::default() };
             pane.clock = Some(Instant::now());
-            Driver { ws, t, pane, h, media: Media::with(ratatui_image::picker::Picker::halfblocks()) }
+            Driver { ws, t, pane, w: 60, h, media: Media::with(ratatui_image::picker::Picker::halfblocks()) }
         }
 
         /// Draw (focused): the pane's rows, as text.
         fn draw(&mut self) -> Vec<String> {
-            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, self.h)).unwrap();
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(self.w, self.h)).unwrap();
             let (pane, ws, t, media) = (&mut self.pane, &self.ws, &self.t, &self.media);
             terminal.draw(|f| pane.draw(f, f.area(), &Here::alone(ws), "t", Some(t), true, media)).unwrap();
             let inner = self.pane.area.inner(ratatui::layout::Margin { horizontal: 1, vertical: 1 });
@@ -2221,7 +2222,7 @@ mod tests {
         fn whole(&self) -> Vec<String> {
             let mut tall = if self.pane.thread { MessagePane::thread() } else { MessagePane::default() };
             (tall.new_since, tall.new_above) = (self.pane.new_since.clone(), self.pane.new_above);
-            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 3000)).unwrap();
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(self.w, 3000)).unwrap();
             terminal.draw(|f| tall.draw(f, f.area(), &Here::alone(&self.ws), "t", Some(&self.t), false, &self.media)).unwrap();
             let inner = tall.area.inner(ratatui::layout::Margin { horizontal: 1, vertical: 1 });
             let rows = super::super::threads::rows_text(terminal.backend().buffer(), inner);
@@ -2516,6 +2517,150 @@ mod tests {
         })).collect::<Vec<_>>();
         one_glide(&tops, true, "10: the jump to the new line");
         assert!(d.draw()[0].contains("new"), "the line at the top");
+    }
+
+    /// What [`glide_with_a_change`] saw: the rows at the end, the line at the top row at each frame from the change on,
+    /// whether the target stayed the same (anchored: the same message and line), where it is after, and whether the glide
+    /// went on through the change.
+    struct Changed {
+        rows: Vec<String>,
+        tops: Vec<usize>,
+        same: bool,
+        target: Pos<String>,
+        went_on: bool,
+    }
+
+    /// `n` messages of three lines (a header, two of text) and a view of 20, scrolled `up` lines from the newest,
+    /// gliding half a view up (`older`: messages 20 on loaded, more to load); 60 ms in, `change` happens: a draw takes it
+    /// up, then the frames to 200 ms.
+    fn glide_with_a_change(n: usize, up: isize, older: bool, change: impl FnOnce(&mut Driver)) -> Changed {
+        let texts: Vec<String> = (0..n).map(|k| format!("message {k:02}\nits second line {k:02}")).collect();
+        let (ws, mut t) = conversation(&texts);
+        if older {
+            t.messages.drain(..20);
+            t.has_more = true;
+        }
+        let mut d = Driver::new(ws, t, false, 22);
+        d.draw();
+        d.push(Intent::Lines(-up));
+        d.push(Intent::Half(-1));
+        let target = d.pane.view.target().clone();
+        for _ in 0..3 {
+            d.wait(16);
+        }
+        d.wait(12);
+        assert!(d.pane.gliding(), "still gliding at 60 ms");
+        change(&mut d);
+        let mut tops = vec![];
+        let mut rows = d.draw();
+        tops.push(d.at(&rows));
+        let (same, went_on) = (d.pane.view.target() == &target, d.pane.gliding());
+        let target = d.pane.view.target().clone();
+        for _ in 0..9 {
+            rows = d.wait(16);
+            tops.push(d.at(&rows));
+        }
+        assert!(!d.pane.gliding(), "over by 160 ms");
+        Changed { rows, tops, same, target, went_on }
+    }
+
+    #[test]
+    fn content_changes_mid_glide_keep_it() {
+        let end = glide_with_a_change(60, 60, false, |_| {}).rows;
+        let picture = File { id: "F1".into(), name: "p.png".into(), mimetype: "image/png".into(), thumb_360: Some("https://x/t.png".into()), original_w: Some(400), original_h: Some(300), ..Default::default() };
+        let changes: [(&str, Box<dyn FnOnce(&mut Driver)>); 4] = [
+            ("a message below", Box::new(|d: &mut Driver| d.t.upsert(msg(&at(60), "U1", "brand new")))),
+            ("a reaction", Box::new(|d: &mut Driver| {
+                let m = d.t.messages.iter_mut().find(|m| m.ts == at(45)).unwrap();
+                m.reactions.push(Reaction { name: "eyes".into(), users: vec!["U2".into()], count: 1 });
+            })),
+            ("a picture's rows", Box::new(move |d: &mut Driver| {
+                let m = d.t.messages.iter_mut().find(|m| m.ts == at(40)).unwrap();
+                m.files.push(picture);
+            })),
+            ("history above", Box::new(|_| {})),
+        ];
+        for (what, change) in changes {
+            let older = what == "history above";
+            let change: Box<dyn FnOnce(&mut Driver)> = if older {
+                Box::new(|d: &mut Driver| {
+                    for k in 0..20 {
+                        d.t.upsert(msg(&at(k), "U1", &format!("message {k:02}\nits second line {k:02}")));
+                    }
+                    d.t.has_more = false;
+                })
+            } else {
+                change
+            };
+            let Changed { rows, tops, same, went_on, .. } = glide_with_a_change(60, 60, older, change);
+            assert!(same && went_on, "{what}: the same target, anchored, and the glide goes on");
+            assert_eq!(rows.last(), end.last(), "{what}: the glide ends on the same message and line (the bottom row)");
+            one_glide(&[&tops[..], &[*tops.last().unwrap(); 2]].concat(), false, what);
+            assert!(tops.windows(2).all(|p| p[0].abs_diff(p[1]) <= 4), "{what}: no jump: {tops:?}");
+        }
+    }
+
+    #[test]
+    fn rewrap_mid_glide_snaps() {
+        for (what, wider) in [("shorter", false), ("narrower", true)] {
+            let Changed { rows, tops, went_on, .. } = glide_with_a_change(60, 60, false, |d| {
+                if wider {
+                    d.w = 50;
+                } else {
+                    d.h = 20;
+                }
+            });
+            assert!(!went_on && tops.iter().all(|t| *t == tops[0]), "{what}: at the target at once, nothing glides on: {tops:?}");
+            assert!(rows.iter().all(|r| r.chars().count() == rows[0].chars().count()), "{what}: no stale rows");
+        }
+    }
+
+    #[test]
+    fn click_mid_glide_hits_drawn_row() {
+        let texts: Vec<String> = (0..60).map(|k| format!("message {k:02}\nits second line {k:02}")).collect();
+        let (ws, t) = conversation(&texts);
+        let mut d = Driver::new(ws, t, false, 22);
+        d.draw();
+        d.push(Intent::Edge(Edge::Top));
+        let rows = d.wait(48);
+        assert!(d.pane.gliding(), "mid-glide");
+        // The row of a message drawn now (not where the view goes).
+        let row = rows.iter().position(|r| r.contains("its second line")).unwrap();
+        let k: usize = rows[row].trim().rsplit(' ').next().unwrap().parse().unwrap();
+        assert!(d.pane.click(5, d.pane.area.y + 1 + row as u16));
+        d.draw();
+        assert_eq!(d.selected(), Some(at(k)), "the message drawn under the pointer: message {k}");
+    }
+
+    #[test]
+    fn anchor_deleted_mid_glide() {
+        // The message the view is anchored to (on its bottom row) deleted mid-glide; then the selected one.
+        let mut gone = String::new();
+        // (Far up a long conversation: what is built is the messages around the view, not the newest ones.)
+        let Changed { tops, same, target, went_on, .. } = glide_with_a_change(300, 600, false, |d| {
+            let Pos::At { item, .. } = d.pane.view.target().clone() else { panic!("anchored") };
+            d.t.remove(&item);
+            gone = item;
+        });
+        assert!(!same && went_on, "anchored to a message still there, the glide going on");
+        let k = (0..300).find(|k| at(*k) == gone).unwrap();
+        assert!(matches!(&target, Pos::At { item, .. } if [at(k - 1), at(k + 1)].contains(item)), "the message beside it: {target:?}");
+        one_glide(&[&tops[..], &[*tops.last().unwrap(); 2]].concat(), false, "the anchor deleted: one glide, to its end");
+        assert!(tops.windows(2).all(|p| p[0].abs_diff(p[1]) <= 4), "no jump: {tops:?}");
+        let texts: Vec<String> = (0..60).map(|k| format!("message {k:02}\nits second line {k:02}")).collect();
+        let (ws, t) = conversation(&texts);
+        let mut d = Driver::new(ws, t, false, 22);
+        d.draw();
+        d.step(-1);
+        d.push(Intent::Half(-1));
+        d.wait(48);
+        let selected = d.selected().unwrap();
+        let k = (0..60).find(|k| at(*k) == selected).unwrap();
+        d.t.remove(&selected);
+        d.draw();
+        assert_eq!(d.selected(), Some(at(k - 1)), "the selection falls to the message above ({gone} went first)");
+        d.wait(200);
+        assert!(!d.pane.gliding());
     }
 
     #[test]
