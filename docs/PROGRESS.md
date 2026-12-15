@@ -31,7 +31,9 @@ Last rewritten: 2026-12-15 (0.13.0 released, without macOS).
 
 ## Outside waits
 
-- **macOS builds** wait for the maintainer to accept Apple's agreement — [#85](https://github.com/dmytrobsp/ttyak/issues/85).
+- **macOS builds** wait for the maintainer to accept Apple's agreement, and that waits on the sign-in: Apple does not
+  send the account holder its two-factor code (2026-12-15) — [#85](https://github.com/dmytrobsp/ttyak/issues/85). Until
+  then every release keeps macOS held back (`packaging/held_back.json`).
 - **Package registries** (winget, Chocolatey): 0.13.0's submissions wait for review — tracked in
   [#40](https://github.com/dmytrobsp/ttyak/issues/40), updated at each release.
 - **The AUR**: publishing waits for its sign-up to reopen — [#4](https://github.com/dmytrobsp/ttyak/issues/4).
