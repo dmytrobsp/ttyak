@@ -13902,11 +13902,10 @@ mod tests {
         }
         assert_eq!(app.composer.text(), "@€ąґ");
         assert_eq!((app.focus, app.status.as_str()), (Focus::Composer, ""));
-        // On Windows a Ctrl+Alt ґ with its key's scan code (u) is no shortcut in NORMAL (AltGr text); elsewhere Ctrl+Alt
-        // with a Cyrillic letter is a real Ctrl+Alt key.
+        // A Ctrl+Alt letter that still comes with Ctrl and Alt is a real Ctrl+Alt key (AltGr text never does).
         app.focus = Focus::Messages;
-        let altgr = KeyEvent::new(KeyCode::Char('ґ'), KeyModifiers::CONTROL | KeyModifiers::ALT).with_base_layout_code(Some(KeyCode::Char('u')), false);
-        assert_eq!(app.candidates(&altgr).len(), if cfg!(windows) { 1 } else { 2 });
+        let ctrl_alt = KeyEvent::new(KeyCode::Char('й'), KeyModifiers::CONTROL | KeyModifiers::ALT).with_base_layout_code(Some(KeyCode::Char('q')), false);
+        assert_eq!(app.candidates(&ctrl_alt).len(), 2);
     }
 
     #[tokio::test]
