@@ -134,8 +134,10 @@ Labels: OBSERVED (seen in code or docs), INFERRED.
 - LIVE (2026-12-15): `users.getPresence` also has `last_activity` (epoch seconds). With ttyak tickling every 60 s it
   advanced by about a minute at each tickle (and at a connection's start); pings do not move it. A manual `away`
   (`manual_away` true) stopped the tickles and `last_activity` stayed put; `/active` (`users.setPresence auto`) made
-  the user active again within seconds (the `presence_change active` came 45 s after `/away`, because `/active` was sent then, and at once after it). Idle for 26 minutes with pings only, a test user stayed active; on a real account, 145 minutes after
-  the last connect, the user was `auto_away` with `last_activity` at that connect: only a connect or a tickle counts.
+  the user active again within seconds (the `presence_change active` came 45 s after `/away`, because `/active` was
+  sent then, and at once after it). Idle for 26 minutes with pings only, a test user stayed active; on a real
+  account, 145 minutes after the last connect, the user was `auto_away` with `last_activity` at that connect: only a
+  connect or a tickle counts.
   A tickle on the `rtm.connect` fallback was sent every 60 s and kept the connection; the effect on `last_activity`
   there was not read.
 

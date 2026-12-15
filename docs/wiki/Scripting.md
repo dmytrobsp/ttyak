@@ -32,7 +32,9 @@ named by their `ts`.
 
 And a few research probes that redact secrets: `api <method> [key=value…]` (any Web API method), `get <url> <out>`
 (a slack.com address downloaded with the session), `huddle-join`, `huddle-signal`, `huddle-leave` (a huddle's steps
-one by one) and `huddles --shape` (only the shape of Slack's answers) and `presence <user> [seconds] [--poll N]` (a person's presence over time, each line timed). A `ctl` connection never keeps you active: only the running ttyak does that.
+one by one), `huddles --shape` (only the shape of Slack's answers) and `presence <user> [seconds] [--poll N]`
+(a person's presence over time, each line timed). A `ctl` connection never keeps you active: only the running ttyak
+does that.
 
 `status`, `check`, `theme-import` and the templates need no Slack session; the others use the profile's.
 
