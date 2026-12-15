@@ -139,6 +139,10 @@ Labels: OBSERVED (seen in code or docs), INFERRED.
   A tickle on the `rtm.connect` fallback was sent every 60 s and kept the connection; the effect on `last_activity`
   there was not read.
 
+- LIVE (2026-12-15, watched by a call that does not tickle): `last_activity` stays at the connect time while only a
+  watcher connection is open; with ttyak tickling it advances by exactly 60 s at each tickle. After `/away` and a
+  restart of ttyak, its new connection sent no tickle and the user stayed `manual_away`.
+
 ## Live check (the plan; run 2026-12-14/15, the results are above)
 
 - A on ttyak (fake home, test profile, settings with sounds off), B on `ttyak ctl` watching presence: B's
