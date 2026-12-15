@@ -11,14 +11,18 @@ class Ttyak < Formula
   license any_of: [{{license_ids}}]
 
   on_macos do
+{{if aarch64-macos}}
     on_arm do
       url {{url_aarch64_macos}}
       sha256 {{sha256_aarch64_macos}}
     end
+{{end}}
+{{if x86_64-macos}}
     on_intel do
       url {{url_x86_64_macos}}
       sha256 {{sha256_x86_64_macos}}
     end
+{{end}}
   end
 
   on_linux do

@@ -7,6 +7,7 @@
 # version 0.0.0-dispatch.<run number> and keeps `dist` 7 days. A tag of dmytrobsp/ttyak signs and notarizes the macOS
 # builds, a manual run only when asked (`sign`); a fork's builds are unsigned (its tag publishes an unsigned release in
 # the fork).
+# A platform in packaging/held_back.json is left out on purpose: not built, and the Homebrew tap is not updated.
 name: Release
 
 on:
@@ -26,20 +27,62 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # The builds of this run: every platform but those packaging/held_back.json leaves out on purpose ({platform: the
+  # newest version that has it}; `{}` for a full release). Only macOS can be held back: the recipes need the others.
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      builds: ${{ steps.plan.outputs.builds }} # the build matrix
+      names: ${{ steps.plan.outputs.names }} # its platforms, space-separated
+      held: ${{ steps.plan.outputs.held }} # the platforms left out, space-separated
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Plan
+        id: plan
+        env:
+          # 22.04: an older glibc, so the binary runs on more distributions (arm64 too: GitHub's arm runner).
+          # Windows on 24.04: 22.04's MinGW (gcc 10) lacks what Opus and the static C runtime need; CI builds on 24.04
+          # too. Only the x86_64 MinGW toolchain (the `mingw-w64` metapackage adds i686's, ~290 MB in all), the list
+          # CI's windows-cross installs, so this build finds the .debs CI caches on master.
+          BUILDS: >-
+            [
+            {"name": "x86_64-linux", "os": "ubuntu-22.04", "target": "x86_64-unknown-linux-gnu", "exe": "ttyak",
+            "apt": "pkg-config cmake libasound2-dev"},
+            {"name": "aarch64-linux", "os": "ubuntu-22.04-arm", "target": "aarch64-unknown-linux-gnu", "exe": "ttyak",
+            "apt": "pkg-config cmake libasound2-dev"},
+            {"name": "aarch64-macos", "os": "macos-15", "target": "aarch64-apple-darwin", "exe": "ttyak"},
+            {"name": "x86_64-macos", "os": "macos-15", "target": "x86_64-apple-darwin", "exe": "ttyak"},
+            {"name": "x86_64-windows", "os": "ubuntu-24.04", "target": "x86_64-pc-windows-gnu", "exe": "ttyak.exe",
+            "apt": "cmake gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64"}
+            ]
+        run: |
+          held=$(jq -r 'keys | join(" ")' packaging/held_back.json)
+          for p in $held; do
+            case $p in
+            *-macos) echo "::notice title=$p held back::no build: it stays at $(jq -r --arg p "$p" '.[$p]' packaging/held_back.json)" ;;
+            *) echo "::error::packaging/held_back.json: $p cannot be held back, only macOS"; exit 1 ;;
+            esac
+          done
+          builds=$(jq -c --slurpfile held packaging/held_back.json \
+            'map(select(.name as $n | $held[0] | has($n) | not))' <<< "$BUILDS")
+          {
+            echo "builds=$builds"
+            echo "names=$(jq -r 'map(.name) | join(" ")' <<< "$builds")"
+            echo "held=$held"
+          } | tee -a "$GITHUB_OUTPUT"
+
   build:
+    needs: plan
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # 22.04: an older glibc, so the binary runs on more distributions (arm64 too: GitHub's arm runner).
-          - { name: x86_64-linux, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, exe: ttyak, apt: pkg-config cmake libasound2-dev }
-          - { name: aarch64-linux, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, exe: ttyak, apt: pkg-config cmake libasound2-dev }
-          - { name: aarch64-macos, os: macos-15, target: aarch64-apple-darwin, exe: ttyak }
-          - { name: x86_64-macos, os: macos-15, target: x86_64-apple-darwin, exe: ttyak }
-          # 22.04's MinGW (gcc 10) lacks what Opus and the static C runtime need; CI builds on 24.04 too. Only the
-          # x86_64 MinGW toolchain (the `mingw-w64` metapackage adds i686's, ~290 MB in all), the list CI's
-          # windows-cross installs, so this build finds the .debs CI caches on master.
-          - { name: x86_64-windows, os: ubuntu-24.04, target: x86_64-pc-windows-gnu, exe: ttyak.exe, apt: cmake gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 }
+        include: ${{ fromJSON(needs.plan.outputs.builds) }}
     runs-on: ${{ matrix.os }}
     # (macOS: notarization is waited for up to 10 minutes. Linux: apt up to 22.)
     timeout-minutes: ${{ startsWith(matrix.os, 'macos') && 45 || 35 }}
@@ -216,7 +259,7 @@ jobs:
 
   # Packages and attests on every run; the job `publish` makes the release from its `dist`.
   release:
-    needs: build
+    needs: [plan, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -230,6 +273,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     env:
       PUBLISH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+      NAMES: ${{ needs.plan.outputs.names }}
       NFPM_VERSION: 2.48.0
       # nfpm_2.48.0_Linux_x86_64.tar.gz in https://github.com/goreleaser/nfpm/releases/download/v2.48.0/checksums.txt
       NFPM_SHA256: 6d7f9a28b2f397934403950fcbba83f598b08d02edbe79a0815b3b4897341750
@@ -260,7 +304,7 @@ jobs:
       - name: Archives
         run: |
           mkdir dist
-          for name in x86_64-linux aarch64-linux x86_64-macos aarch64-macos x86_64-windows; do
+          for name in $NAMES; do
             d=staged/ttyak-$name
             [ -d "$d" ] || { echo "no build for $name"; exit 1; }
             if [ -f "$d/ttyak" ]; then chmod 755 "$d/ttyak"; fi
@@ -281,7 +325,8 @@ jobs:
         run: |
           mkdir build
           (cd dist && sha256sum ttyak-*.zip) > build/zips.sums
-          python3 packaging/render.py --version "$V" --date "$DATE" --sums build/zips.sums --out build/pre
+          python3 packaging/render.py --version "$V" --date "$DATE" --sums build/zips.sums --out build/pre \
+            --held-back packaging/held_back.json
           for p in x86_64-linux:amd64:x86_64 aarch64-linux:arm64:aarch64; do
             IFS=: read -r name deb rpm <<< "$p"
             unzip -q "dist/ttyak-$V-$name.zip" -d "build/$name"
@@ -296,7 +341,8 @@ jobs:
       - name: Checksums and recipes
         run: |
           (cd dist && sha256sum ttyak-* ttyak_* > SHA256SUMS)
-          python3 packaging/render.py --version "$V" --date "$DATE" --sums dist/SHA256SUMS --out build/recipes
+          python3 packaging/render.py --version "$V" --date "$DATE" --sums dist/SHA256SUMS --out build/recipes \
+            --held-back packaging/held_back.json
           cmp build/pre/nfpm.yaml build/recipes/nfpm.yaml
           (cd build/recipes && zip -q -r -X "../../dist/ttyak-$V-recipes.zip" .)
           (cd dist && sha256sum "ttyak-$V-recipes.zip" >> SHA256SUMS && sha256sum -c SHA256SUMS)
@@ -344,7 +390,7 @@ jobs:
   # GitHub Release was published; a version with `-` only to the tap's and the bucket's `rc` branch (Task 22's
   # rehearsal); each only with its secret. winget runs komac's dry run whenever it does not submit.
   registries:
-    needs: [release, publish]
+    needs: [plan, release, publish]
     if: ${{ !cancelled() && needs.release.result == 'success' && github.repository == 'dmytrobsp/ttyak' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -355,6 +401,7 @@ jobs:
     outputs:
       version: ${{ needs.release.outputs.version }}
       git: ${{ steps.plan.outputs.git }} # default | rc: the tap's and the bucket's branch
+      repos: ${{ steps.plan.outputs.repos }} # the tap-bucket matrix
       aur: ${{ steps.plan.outputs.aur }} # go
       chocolatey: ${{ steps.plan.outputs.chocolatey }} # go
       winget: ${{ steps.plan.outputs.winget }} # submit | dry-run
@@ -365,6 +412,7 @@ jobs:
           TAG: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
           RELEASED: ${{ needs.publish.result == 'success' }}
           V: ${{ needs.release.outputs.version }}
+          HELD: ${{ needs.plan.outputs.held }}
           HAVE_PUBLISH_TOKEN: ${{ secrets.PUBLISH_TOKEN != '' }}
           HAVE_AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY != '' }}
           HAVE_CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY != '' }}
@@ -384,6 +432,15 @@ jobs:
           fi
           pre=false
           case $V in *-*) pre=true ;; esac
+          bucket='{"registry":"bucket","repo":"dmytrobsp/scoop-ttyak","from":"scoop/ttyak.json","to":"bucket/ttyak.json"}'
+          tap='{"registry":"tap","repo":"dmytrobsp/homebrew-ttyak","from":"homebrew/ttyak.rb","to":"Formula/ttyak.rb"}'
+          # One formula, one version, for macOS and Linux: without a macOS build the tap keeps the last full release.
+          if [ -n "$HELD" ]; then
+            skip tap "held back: $HELD"
+            out repos "[$bucket]"
+          else
+            out repos "[$tap,$bucket]"
+          fi
           if [ "$HAVE_PUBLISH_TOKEN" != true ]; then
             for r in tap bucket; do skip "$r" "no secret PUBLISH_TOKEN"; done
           elif [ "$pre" = true ]; then
@@ -418,9 +475,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { registry: tap, repo: dmytrobsp/homebrew-ttyak, from: homebrew/ttyak.rb, to: Formula/ttyak.rb }
-          - { registry: bucket, repo: dmytrobsp/scoop-ttyak, from: scoop/ttyak.json, to: bucket/ttyak.json }
+        include: ${{ fromJSON(needs.registries.outputs.repos) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     # (None of these jobs uses GITHUB_TOKEN: download-artifact takes the run's own artifacts with the runner's token.)

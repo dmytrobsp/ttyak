@@ -165,6 +165,14 @@ version_from_feed() {
 	json_version "$tmp/latest.json"
 }
 
+# The newest version with a build for $platform when the latest release left it out, as latest.json's "held_back"
+# names it; nothing when it did not.
+version_held_back() {
+	[ -f "$tmp/latest.json" ] || return 0
+	tr '\r\n\t' '   ' <"$tmp/latest.json" | sed -n 's/^.*"held_back"[ ]*:[ ]*{\([^}]*\)}.*$/\1/p' |
+		tr ',' '\n' | sed -n 's/^[ ]*"'"$platform"'"[ ]*:[ ]*"\([^"]*\)"[ ]*$/\1/p'
+}
+
 # The latest version from where GitHub's /releases/latest redirects (its Location names the tag).
 version_from_github() {
 	releases=${DOWNLOAD_URL%/download}
@@ -189,6 +197,11 @@ choose_version() {
 		return 0
 	fi
 	version=$(version_from_feed)
+	held=$(version_held_back)
+	if is_version "$version" && is_version "$held"; then
+		say "ttyak $version has no build for $platform; installing $held, the newest that has"
+		version=$held
+	fi
 	if ! is_version "$version"; then
 		say "Could not read the latest version from $LATEST_URL; asking GitHub instead"
 		version=$(version_from_github)

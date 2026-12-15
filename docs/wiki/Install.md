@@ -41,6 +41,9 @@ The environment variables `TTYAK_VERSION`, `TTYAK_DIR`, `TTYAK_NO_MODIFY_PATH=1`
 [uninstalling](#uninstall) `TTYAK_UNINSTALL=1` and `TTYAK_KEEP_DATA=1`, do the same (the flags win). Running the script
 again over an installed copy updates it in place.
 
+**0.13.0 has no macOS build.** Until a later release has one, the install line gives 0.12.3 on a Mac, and Homebrew
+stays at 0.12.3, on Linux too.
+
 The macOS builds are signed and notarized by Apple. `ttyak.exe` is **not code-signed** yet (a later release will be),
 so SmartScreen may warn the first time you run it: **More info → Run anyway**.
 

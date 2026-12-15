@@ -395,6 +395,49 @@ class WithoutArmLinux(unittest.TestCase):
         self.assertEqual(list(feed["assets"]), ["x86_64-linux", "x86_64-macos", "aarch64-macos", "x86_64-windows"])
 
 
+class HeldBack(unittest.TestCase):
+    """Platforms a release leaves out on purpose (packaging/held_back.json): the feed names the version they stay at."""
+    HELD = {"aarch64-macos": "0.10.0", "x86_64-macos": "0.10.0"}
+    LEFT = ["x86_64-linux", "aarch64-linux", "x86_64-windows"]
+
+    def setUp(self):
+        self.out = tempfile.mkdtemp(prefix="ttyak-render-")
+        self.addCleanup(shutil.rmtree, self.out)
+
+    def held_file(self, text):
+        path = os.path.join(self.out, "held.json")
+        with open(path, "w") as f:
+            f.write(text)
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        return path
+
+    def test_renders_without_them(self):
+        render.render_all(V, sums(self.LEFT), self.out, DATE, IDENTITY, self.HELD)
+        with open(os.path.join(self.out, "latest.json")) as f:
+            feed = json.load(f)
+        self.assertEqual(list(feed), ["name", "version", "date", "notes", "assets", "held_back"])
+        self.assertEqual(list(feed["assets"]), self.LEFT)
+        self.assertEqual(feed["held_back"], self.HELD)
+        with open(os.path.join(self.out, "homebrew", "ttyak.rb")) as f:
+            self.assertNotIn("macos.zip", f.read())
+
+    def test_not_held_back_is_still_required(self):
+        with self.assertRaisesRegex(render.Refused, "no archive for aarch64-macos"):
+            render.render_all(V, sums(self.LEFT), self.out, DATE, IDENTITY, {"x86_64-macos": "0.10.0"})
+
+    def test_held_back_but_built_is_refused(self):
+        with self.assertRaisesRegex(render.Refused, "held back.*aarch64-macos"):
+            render.render_all(V, sums(), self.out, DATE, IDENTITY, {"aarch64-macos": "0.10.0"})
+
+    def test_the_file(self):
+        self.assertEqual(render.load_held_back(self.held_file("{}")), {})
+        self.assertEqual(render.load_held_back(self.held_file(json.dumps(self.HELD))), self.HELD)
+        for bad in ('[]', '{"riscv-linux":"0.10.0"}', '{"x86_64-macos":"v0.10.0"}', '{"x86_64-macos":3}', "x"):
+            with self.assertRaises((render.Refused, ValueError), msg=bad):
+                render.load_held_back(self.held_file(bad))
+        render.load_held_back(os.path.join(HERE, "held_back.json"))  # the repository's own reads
+
+
 class Refusals(unittest.TestCase):
     def setUp(self):
         self.out = tempfile.mkdtemp(prefix="ttyak-render-")

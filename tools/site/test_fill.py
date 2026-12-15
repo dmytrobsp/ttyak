@@ -476,6 +476,26 @@ class LatestJsonTests(unittest.TestCase):
         self.assertEqual([a for u, a in self.asked if u.startswith("https://api.github.com/")], ["Bearer tok"])
         self.assertEqual([a for u, a in self.asked if not u.startswith("https://api.github.com/")], [None, None])
 
+    def test_a_platform_left_out_links_the_version_it_stays_at(self):
+        held = {"aarch64-macos": "1.1.0", "x86_64-macos": "1.1.0"}
+        feed = json.dumps(dict(json.loads(self.feed("1.2.3")), held_back=held)).encode()
+        code, site, err = self.run_fill(self.serve("1.2.3", self.recipes_zip({"latest.json": feed})), "--strict")
+        self.assertEqual(code, 0, err)
+        release = json.loads((site / "data/release.json").read_text())
+        self.assertEqual(release["held_back"], held)
+        h = F.render_downloads(release, {})
+        base = f"https://github.com/{F.REPO}/releases/download/"
+        self.assertIn(f'href="{base}v1.1.0/ttyak-1.1.0-aarch64-macos.zip"', h)
+        self.assertIn(f'href="{base}v1.1.0/ttyak-1.1.0-x86_64-macos.zip"', h)
+        self.assertIn(f'href="{base}v1.2.3/ttyak-1.2.3-x86_64-linux.zip"', h)
+        self.assertEqual(h.count("<td>v1.1.0</td>"), 2)
+        self.assertIn("1.2.3 has no macOS build: there the install line and the zips give 1.1.0.", F.render_install(release))
+        # a release with every platform says nothing of it
+        code, site, err = self.run_fill(self.serve("1.2.3", self.recipes_zip({"latest.json": self.feed("1.2.3")})), "--strict")
+        release = json.loads((site / "data/release.json").read_text())
+        self.assertNotIn("held_back", release)
+        self.assertNotIn("has no macOS build", F.render_install(release))
+
     def test_a_prerelease_never_becomes_latest_json(self):
         for version, flag in (("1.3.0-rc.1", False), ("1.3.0", True)):
             with self.subTest(version=version, prerelease=flag):

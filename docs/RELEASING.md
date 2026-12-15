@@ -15,6 +15,12 @@ A tag is pushed only with the maintainer's word.
 - Every issue in it is closed, or moved to `later` with a note why. Only release blockers hold a tag up; polish waits
   for the next milestone.
 - Fixes on master are reviewed and CI is green on the commit to be tagged.
+- **macOS left out on purpose?** `packaging/held_back.json` names the platforms this release does not build, each with
+  the newest version that has it: `{}` for a full release, which is the rule. Only macOS can be held back (Apple's
+  notarization can be out of reach: an agreement only the account holder can accept). Then macOS is neither built nor
+  notarized, the Homebrew tap keeps the last full release (one formula for macOS and Linux), `latest.json` passes the
+  list on as `held_back`, and on a Mac install.sh and the site's zips give that version; a Mac's own update check
+  finds nothing new. **Back to `{}` as soon as macOS can be built again.**
 
 ## 2. Bump the version
 

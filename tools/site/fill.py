@@ -109,6 +109,7 @@ def render_install(release):
         f'<div class="way"><h3>Windows</h3>{cmd("&gt;", f"irm {SITE}/install.ps1 | iex")}'
         '<p class="fine"><code>ttyak.exe</code> is not code-signed yet, so SmartScreen may warn the first time: '
         "More info → Run anyway. Signed Windows and Linux builds are coming soon.</p></div></div>\n"
+        f"{render_held_note(release)}"
         f'    <p>Then sign in:</p>\n    {cmd("$", "ttyak auth login")}\n'
         f'    <h3 class="or">Or with a package manager</h3>\n    <ul class="pkgs">\n      {pkgs}\n    </ul>\n'
         '    <p class="fine">Chocolatey reviews each new version: it can list it a few days after the '
@@ -158,13 +159,31 @@ def readme_needs(text):
     return out
 
 
+def held_back(release):
+    """The platforms the release left out, as downloads of the version each stays at (`size` None: not looked up)."""
+    base = f"https://github.com/{REPO}/releases/download"
+    return [{"platform": p, "version": v, "url": f"{base}/v{v}/ttyak-{v}-{p}.zip", "size": None}
+            for p, v in release.get("held_back", {}).items()]
+
+
+def render_held_note(release):
+    """Under the one-liners, when the release has no macOS build: what a Mac gets instead."""
+    versions = sorted({a["version"] for a in held_back(release) if a["platform"].endswith("-macos")})
+    if not versions:
+        return ""
+    v = esc(" or ".join(versions))
+    return (f'    <p class="fine">{esc(release["version"])} has no macOS build: there the install line and the zips give '
+            f'{v}. Homebrew stays at {v} for now.</p>\n')
+
+
 def render_downloads(release, needs):
     rank = lambda a: ORDER.index(a["platform"]) if a["platform"] in ORDER else len(ORDER)
     rows = []
-    for a in sorted(release["assets"], key=rank):  # stable: unknown ones keep release order
+    for a in sorted(release["assets"] + held_back(release), key=rank):  # stable: unknown ones keep release order
         runs, need = needs.get(a["platform"], ("", ""))
         rows.append(f'<tr><th scope="row"><a href="{esc(a["url"])}">{esc(NAMES.get(a["platform"], a["platform"]))}</a>'
-                    f'<code>{esc(a["platform"])}.zip</code></th><td>{fmt_size(a["size"])}</td>'
+                    f'<code>{esc(a["platform"])}.zip</code></th>'
+                    f'<td>{"v" + esc(a["version"]) if a["size"] is None else fmt_size(a["size"])}</td>'
                     f'<td>{esc(runs)}</td><td>{esc(need)}</td></tr>')
     return ('<table class="downloads"><thead><tr><th>Download</th><th>Size</th><th>Runs on</th><th>Needs</th></tr></thead>'
             f'<tbody>{"".join(rows)}</tbody></table>'
@@ -391,6 +410,9 @@ def main(argv, urlopen=urllib.request.urlopen, stderr=sys.stderr, install_page=N
             data = fetch_release(REPO, os.environ.get("GITHUB_TOKEN"), urlopen=urlopen)
             release = release_from_data(data)
             feed, why = latest_feed(data, urlopen=urlopen)
+            held = json.loads(feed.decode()).get("held_back") if feed else None
+            if held:
+                release["held_back"] = held
             (site / "data/release.json").write_text(json.dumps(release, indent=2) + "\n")
             if feed is None:
                 # (A checkout has no site/latest.json: a CI deploy then goes out without one.)

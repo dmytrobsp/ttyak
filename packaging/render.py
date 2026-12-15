@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Renders every package recipe and the site's latest.json from one release's SHA256SUMS.
 
-Usage: python3 packaging/render.py --version V --sums SHA256SUMS --out DIR [--date YYYY-MM-DD]
+Usage: python3 packaging/render.py --version V --sums SHA256SUMS --out DIR [--date YYYY-MM-DD] [--held-back FILE]
 
 Writes DIR/homebrew/ttyak.rb, DIR/scoop/ttyak.json, DIR/chocolatey/{ttyak.nuspec,tools/*.ps1},
 DIR/aur/{PKGBUILD,.SRCINFO}, DIR/winget/manifests/<p>/<Publisher>/<Name>/<V>/*.yaml, DIR/nfpm.yaml and
-DIR/latest.json. A platform missing from SHA256SUMS (only aarch64-linux may be) is left out of every output.
+DIR/latest.json. A platform missing from SHA256SUMS (only aarch64-linux may be, and those FILE holds back) is left
+out of every output. FILE (packaging/held_back.json) is {platform: the newest version that has it} for the platforms
+the release leaves out on purpose; latest.json passes it on as `held_back`, for install.sh and the site.
 The release's other files listed in SHA256SUMS (packages, the recipes zip, signatures) are skipped. Refuses (exit 1,
 nothing written) a V that is not a release version, a malformed or repeated SHA256SUMS line, a path in it, a
 `ttyak-….zip` that is not one of V's archives, a missing required platform, a bad --date, a non-empty --out.
@@ -83,10 +85,11 @@ def check_date(d):
     raise Refused("--date %r is not a YYYY-MM-DD date" % d)
 
 
-def parse_sums(text, version):
+def parse_sums(text, version, held=()):
     """{platform: lower-case sha256} of `version`'s archives from the release's SHA256SUMS. Every line must be
     `<64 hex>  <file name>`, each name once; the release's other files (packages, `ttyak-V-recipes.zip`, signatures)
-    are skipped, but a `ttyak-….zip` that is not one of `version`'s archives is refused."""
+    are skipped, but a `ttyak-….zip` that is not one of `version`'s archives is refused, and so is a platform of
+    `held` (left out of this release on purpose) that has one."""
     out, seen = {}, set()
     prefix, suffix = "ttyak-%s-" % version, ".zip"
     for n, line in enumerate(text.split("\n"), 1):
@@ -106,10 +109,26 @@ def parse_sums(text, version):
         if platform not in PLATFORMS:
             raise Refused("SHA256SUMS line %d names a zip that is not one of ttyak-%s-<platform>.zip: %r" % (n, version, line))
         out[platform] = m.group(1).lower()
+    for p in held:
+        if p in out:
+            raise Refused("held back, but SHA256SUMS has an archive for " + p)
     for p in REQUIRED:
-        if p not in out:
+        if p not in out and p not in held:
             raise Refused("SHA256SUMS has no archive for " + p)
     return out
+
+
+def load_held_back(path):
+    """{platform: the version it stays at} from `path`, in PLATFORMS' order; {} when the release has every platform."""
+    with open(path, encoding="utf-8") as f:
+        held = json.load(f)
+    if not isinstance(held, dict):
+        raise Refused("%s is not an object" % path)
+    for p, v in held.items():
+        if p not in PLATFORMS or not isinstance(v, str):
+            raise Refused("%s: not a platform and a version: %r: %r" % (path, p, v))
+        check_version(v)
+    return {p: held[p] for p in PLATFORMS if p in held}
 
 
 def load_identity(path=IDENTITY_FILE):
@@ -249,8 +268,8 @@ def srcinfo(v, sha):
     return "\n".join(lines) + "\n"
 
 
-def latest_json(version, date, sha):
-    """The site's latest.json, which ttyak's update check reads."""
+def latest_json(version, date, sha, held):
+    """The site's latest.json, which ttyak's update check reads (it skips `held_back`; install.sh and fill.py use it)."""
     feed = {
         "name": "ttyak",
         "version": version,
@@ -258,10 +277,12 @@ def latest_json(version, date, sha):
         "notes": "https://github.com/%s/releases/tag/v%s" % (REPO, version),
         "assets": {p: {"url": asset_url(version, p), "sha256": sha[p]} for p in PLATFORMS if p in sha},
     }
+    if held:
+        feed["held_back"] = held
     return json.dumps(feed, separators=(",", ":")) + "\n"
 
 
-def render_all(version, sums_text, out, date, identity):
+def render_all(version, sums_text, out, date, identity, held=None):
     """Writes every recipe and latest.json under `out`; returns the paths written. Checks everything first, so a
     refusal writes nothing."""
     check_version(version)
@@ -269,7 +290,8 @@ def render_all(version, sums_text, out, date, identity):
     check_identity(identity)
     if os.path.isdir(out) and os.listdir(out):
         raise Refused("--out %s is not empty" % out)
-    sha = parse_sums(sums_text, version)
+    held = held or {}
+    sha = parse_sums(sums_text, version, held)
     v = values_for(version, date, sha, identity)
     publisher, name = identity["winget_id"].split(".", 1)
     winget = "/".join(["winget", "manifests", publisher[0].lower(), publisher, name, version])
@@ -278,7 +300,7 @@ def render_all(version, sums_text, out, date, identity):
         with open(os.path.join(TEMPLATE_DIR, template), encoding="utf-8", newline="") as f:
             files[dest.format(winget=winget, id=identity["winget_id"])] = fill(f.read(), fmt, v, set(sha))
     files["aur/.SRCINFO"] = srcinfo(v, sha)
-    files["latest.json"] = latest_json(version, date, sha)
+    files["latest.json"] = latest_json(version, date, sha, held)
     written = []
     for rel, text in files.items():
         path = os.path.join(out, *rel.split("/"))
@@ -295,12 +317,14 @@ def main(argv=None):
     ap.add_argument("--sums", required=True, help="the release's SHA256SUMS")
     ap.add_argument("--out", required=True, help="the folder to write into")
     ap.add_argument("--date", help="the release date, YYYY-MM-DD (default: today, UTC)")
+    ap.add_argument("--held-back", help="the platforms left out on purpose (packaging/held_back.json)")
     a = ap.parse_args(argv)
     date = a.date or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
     try:
         with open(a.sums, encoding="utf-8") as f:
             text = f.read()
-        written = render_all(a.version, text, a.out, date, load_identity())
+        held = load_held_back(a.held_back) if a.held_back else {}
+        written = render_all(a.version, text, a.out, date, load_identity(), held)
     except (Refused, OSError, UnicodeDecodeError, ValueError) as e:
         print("render.py: %s" % e, file=sys.stderr)
         return 1

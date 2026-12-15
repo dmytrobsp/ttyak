@@ -106,6 +106,13 @@ def build_fixtures(root):
     os.makedirs(os.path.join(root, "feeds-ok"))
     with open(os.path.join(root, "feeds-ok", "crlf.json"), "w", newline="\r\n") as f:
         json.dump(dict(feed, version="0.9.2"), f, indent=2)
+    # 0.11.0-rc.1 as a release that left Apple Silicon out; on one line, as render.py writes it, and indented
+    held = dict(feed, version="0.11.0-rc.1", held_back={"aarch64-macos": "0.9.0"})
+    for name, how in (("held.json", {"separators": (",", ":")}), ("held-indented.json", {"indent": 2})):
+        with open(os.path.join(root, "feeds-ok", name), "w") as f:
+            json.dump(held, f, **how)
+    with open(os.path.join(root, "feeds-ok", "held-bad.json"), "w") as f:
+        json.dump(dict(held, held_back={"aarch64-macos": "0.9.0$(touch pwned)"}), f)
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -730,6 +737,27 @@ class InstallSh:
         for r in self.runs(hide=("sha256sum", "shasum")):
             p = r.fails()
             self.assertIn("needs sha256sum or shasum", p.stderr)
+
+    def test_a_platform_the_latest_release_left_out_gets_its_newest(self):
+        for feed in ("held.json", "held-indented.json"):
+            url = BASE + "/feeds-ok/" + feed
+            for r in self.runs(os_name="Darwin", arch="arm64"):
+                p = r.ok(TTYAK_LATEST_URL=url)
+                self.assertEqual(r.installed(), "ttyak 0.9.0", feed)
+                self.assertRecord(r, "0.9.0")
+                self.assertIn("ttyak 0.11.0-rc.1 has no build for aarch64-macos; installing 0.9.0, the newest that has", p.stdout)
+            # the others get the release, and a version asked for is never swapped
+            for r in self.runs():
+                p = r.ok(TTYAK_LATEST_URL=url)
+                self.assertEqual(r.installed(), "ttyak 0.11.0-rc.1", feed)
+                self.assertNotIn("has no build", p.stdout)
+            for r in self.runs(os_name="Darwin", arch="arm64"):
+                r.ok("--version", "0.10.0", TTYAK_LATEST_URL=url)
+                self.assertEqual(r.installed(), "ttyak 0.10.0", feed)
+        # not a version: ignored, so the release's own archive is taken
+        for r in self.runs(os_name="Darwin", arch="arm64"):
+            r.ok(TTYAK_LATEST_URL=BASE + "/feeds-ok/held-bad.json")
+            self.assertEqual(r.installed(), "ttyak 0.11.0-rc.1")
 
     def test_latest_falls_back_to_github(self):
         fetchers = [("curl", ())] + ([("wget", ("curl",))] if shutil.which("wget") else [])
