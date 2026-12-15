@@ -103,8 +103,9 @@ Labels: OBSERVED (seen in code or docs), INFERRED.
 ## Recommendation for ttyak
 
 1. **Send `{"type":"tickle","reason":"polling","id":n}`** on every live connection (one per signed-in workspace),
-   on a fixed timer, with no keyboard detection. Interval: **every 60 s** is a 10× margin under the 10-minute
-   timeout and much rarer than the desktop app's 20 s; anything up to ~5 min would do. Optionally skip a tick when a
+   on a fixed timer, with no keyboard detection. Interval: **every 60 s** is a 10× margin under the documented
+   10-minute timeout (observed longer: see "What Slack answers to a tickle") and much rarer than the desktop app's
+   20 s; anything up to ~5 min would do. Optionally skip a tick when a
    `typing`/`user_typing` frame went out in the last 19 s, as the client does (cosmetic).
 2. **Once right after Slack's `hello`** (each connect and reconnect), then on the timer — a reconnect after a long
    network drop may have let the user go away.
