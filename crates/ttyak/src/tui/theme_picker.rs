@@ -79,7 +79,7 @@ impl ThemePicker {
     /// one that does not load leaves the screen as it is and says why.
     pub fn preview(&mut self, base: &str) {
         let Some(name) = self.highlighted().map(|n| if n == COLOUR_THEME { base.to_string() } else { n.to_string() }) else { return };
-        self.problem = super::theme::set(&name).err();
+        self.problem = super::theme::set(&name).err().or_else(|| super::theme::dim_warning(&super::theme::p()).map(String::from));
     }
 
     pub fn draw(&mut self, f: &mut Frame, area: Rect, base: &str) {

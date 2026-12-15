@@ -573,18 +573,18 @@ impl MessagePane {
             None if self.selected.is_none() && scrolled && focused && (to < order.len() || end < total) => self.selected = super::threads::view_edge(&owners, start, end, false),
             None => {}
         }
-        let highlight = Style::default().bg(super::theme::p().selection);
+        let pal = super::theme::p();
         if focused {
             if let Some(sel) = &self.selected {
                 for (line, owner) in lines.iter_mut().zip(&owners) {
                     if owner.as_ref() == Some(sel) {
-                        *line = std::mem::take(line).patch_style(highlight);
+                        *line = highlight_line(std::mem::take(line), &pal);
                     }
                 }
             }
         }
         if let Some(ts) = &self.editing {
-            mark_editing(&mut lines, &owners, ts, highlight);
+            mark_editing(&mut lines, &owners, ts, &pal);
         }
         self.top = !partial && start == 0;
         // Anchor the view to the message at its bottom row (or the next one, for a separator
@@ -769,11 +769,27 @@ fn snippet_preview(file: &File, width: usize, open_key: &str) -> Vec<Line<'stati
 }
 
 /// Highlight the lines of message `ts` and tag its first line "✎ editing".
-fn mark_editing(lines: &mut [Line<'static>], owners: &[Option<String>], ts: &str, highlight: Style) {
+/// A line of a selected (or edited) message: on the selection's background, its dim text in the colour that stays
+/// readable there ([`super::theme::dim_on_selection`]).
+fn highlight_line(mut line: Line<'static>, pal: &super::theme::Palette) -> Line<'static> {
+    let dim = Some(pal.dim);
+    let readable = super::theme::dim_on_selection(pal);
+    if line.style.fg == dim {
+        line.style.fg = Some(readable);
+    }
+    for span in &mut line.spans {
+        if span.style.fg == dim {
+            span.style.fg = Some(readable);
+        }
+    }
+    line.patch_style(Style::default().bg(pal.selection))
+}
+
+fn mark_editing(lines: &mut [Line<'static>], owners: &[Option<String>], ts: &str, pal: &super::theme::Palette) {
     let mut first = true;
     for (line, owner) in lines.iter_mut().zip(owners) {
         if owner.as_deref() == Some(ts) {
-            *line = std::mem::take(line).patch_style(highlight);
+            *line = highlight_line(std::mem::take(line), pal);
             if first {
                 line.spans.push(Span::styled("  ✎ editing", Style::default().fg(super::theme::p().accent).add_modifier(Modifier::ITALIC)));
                 first = false;
@@ -1300,8 +1316,9 @@ mod tests {
     fn edited_message_is_marked() {
         let mut lines = vec![Line::raw("Bob 10:00"), Line::raw("first"), Line::raw("second"), Line::raw("other")];
         let owners = vec![Some("1.0".to_string()), Some("2.0".into()), Some("2.0".into()), Some("3.0".into())];
-        let hl = Style::default().bg(ratatui::style::Color::Blue);
-        mark_editing(&mut lines, &owners, "2.0", hl);
+        let pal = crate::tui::theme::Palette { selection: ratatui::style::Color::Blue, ..crate::tui::theme::p() };
+        let hl = Style::default().bg(pal.selection);
+        mark_editing(&mut lines, &owners, "2.0", &pal);
         assert_eq!(plain(&lines), vec!["Bob 10:00", "first  ✎ editing", "second", "other"]);
         assert_eq!((lines[1].style.bg, lines[2].style.bg, lines[0].style.bg, lines[3].style.bg), (hl.bg, hl.bg, None, None));
     }
@@ -1493,6 +1510,41 @@ mod tests {
         pane.scroll_up(6);
         terminal.draw(|f| pane.draw(f, f.area(), &here, "t", Some(&t), true, &media)).unwrap();
         assert_eq!(pane.link_under(x + 3, y), None, "scrolled away: nothing under the pointer any more");
+    }
+
+    #[test]
+    fn dim_text_is_readable_on_the_selected_message() {
+        use ratatui::{buffer::Buffer, widgets::Widget};
+        let mut ws = Workspace::default();
+        let mut bot = slack_core::types::User { id: "U0TEST00001".into(), name: "claude".into(), real_name: Some("Claude".into()), is_bot: true, ..Default::default() };
+        bot.profile.real_name = "Claude".into();
+        bot.profile.api_app_id = Some("A08SF47R6P4".into());
+        ws.users.insert(bot.id.clone(), bot);
+        ws.users.insert("U2".into(), slack_core::types::User { id: "U2".into(), name: "yuriy".into(), ..Default::default() });
+        let mut m: Message = serde_json::from_value(serde_json::json!({"app_id": "A08SF47R6P4", "team": "T1", "text": "a reply", "ts": "1.0", "type": "message", "user": "U2"})).unwrap();
+        m.edited = Some(serde_json::from_value(serde_json::json!({"user": "U2", "ts": "2.0"})).unwrap());
+        // The palette in use (whichever tests run beside this one) and the same with the selection as dim as the
+        // dim text: what the `terminal` theme draws.
+        let current = crate::tui::theme::p();
+        for pal in [current, crate::tui::theme::Palette { selection: current.dim, ..current }] {
+            let mut lines = message_body(&Here::alone(&ws), &m, 40, false, &|_, _| None).0;
+            assert!(lines.iter().any(|l| l.spans.iter().any(|s| s.style.fg == Some(pal.dim)) || l.style.fg == Some(pal.dim)), "{}: there is dim text", pal.name);
+            for line in lines.iter_mut() {
+                *line = highlight_line(std::mem::take(line), &pal);
+            }
+            let area = Rect { x: 0, y: 0, width: 40, height: lines.len() as u16 };
+            let mut buf = Buffer::empty(area);
+            Paragraph::new(lines.clone()).render(area, &mut buf);
+            for (y, line) in lines.iter().enumerate() {
+                for x in 0..line.width() {
+                    let cell = &buf[(x as u16, y as u16)];
+                    if cell.symbol() != " " {
+                        assert_eq!(cell.bg, pal.selection, "{}: row {y} is highlighted", pal.name);
+                        assert_ne!(cell.fg, cell.bg, "{}: row {y} col {x} {:?} is readable", pal.name, cell.symbol());
+                    }
+                }
+            }
+        }
     }
 
     #[test]

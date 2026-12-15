@@ -107,7 +107,7 @@ pub const TERMINAL: Palette = Palette {
     accent: Color::Blue,
     selection: Color::DarkGray,
     hover: Color::Reset,
-    dim: Color::DarkGray,
+    dim: Color::DarkGray, // the same as the selection: dim text on a selected message takes `dim_on_selection`
     strong: Color::Reset,
     read: Color::Reset,
     good: Color::Green,
@@ -126,6 +126,29 @@ pub const TERMINAL: Palette = Palette {
     authors: [Color::Red, Color::Green, Color::Yellow, Color::Blue, Color::Magenta, Color::Cyan, Color::LightRed, Color::LightGreen, Color::LightBlue, Color::LightMagenta],
     syntax: "base16-ocean.dark",
 };
+
+impl Palette {
+    /// `dim` and `selection` are the same colour: dim text would vanish on a selected row.
+    pub fn dim_equals_selection(&self) -> bool {
+        self.dim == self.selection
+    }
+}
+
+/// The colour dim text takes on the selected message's rows: `dim` itself, unless the theme made it the selection's
+/// colour (the `terminal` theme's `DarkGray` on `DarkGray`); then the strong text colour, or `Gray`, or `White`
+/// (`Reset` is the terminal's default, which may be anything, so it never counts).
+pub fn dim_on_selection(p: &Palette) -> Color {
+    if !p.dim_equals_selection() {
+        return p.dim;
+    }
+    [p.strong, Color::Gray, Color::White].into_iter().find(|&c| c != Color::Reset && c != p.selection).unwrap_or(Color::White)
+}
+
+/// What to tell the maker of a custom theme whose `dim` is its `selection`: dim text on a selected message is then
+/// drawn in another colour ([`dim_on_selection`]) instead of the one the theme asked for.
+pub fn dim_warning(p: &Palette) -> Option<&'static str> {
+    (p.dim_equals_selection() && !ALL.iter().any(|t| t.name == p.name)).then_some("dim is the same colour as selection: dim text on a selected message is drawn in another colour")
+}
 
 pub const ALL: [Palette; 3] = [DARK, LIGHT, TERMINAL];
 
@@ -253,7 +276,7 @@ fn color_text(c: Color) -> String {
 /// A complete theme file for `base` (to copy and edit).
 pub fn template(base: &str) -> Result<String, String> {
     let mut p = ALL.into_iter().find(|t| t.name == base).ok_or_else(|| format!("unknown base theme '{base}'"))?;
-    let mut out = format!("# ttyak theme: save as themes/<name>.toml next to settings.toml; omitted entries come from the base.\nbase = \"{base}\"\nsyntax = \"{}\"\n", p.syntax);
+    let mut out = format!("# ttyak theme: save as themes/<name>.toml next to settings.toml; omitted entries come from the base.\n# Keep `dim` different from `selection`: dim text on a selected message would vanish (ttyak then draws it in another colour).\nbase = \"{base}\"\nsyntax = \"{}\"\n", p.syntax);
     for key in FIELDS.iter().chain(&["call_bg"]) {
         let c = *field(&mut p, key).expect("known field");
         out += &format!("{key} = {}\n", color_text(c));
@@ -265,6 +288,41 @@ pub fn template(base: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_builtin_theme_hides_dim_text_on_the_selection() {
+        for t in ALL {
+            assert_ne!(dim_on_selection(&t), t.selection, "{}", t.name);
+        }
+        // `terminal` keeps its look (dim and selection are both the terminal's bright black); the drawing swaps.
+        assert!(TERMINAL.dim_equals_selection() && !DARK.dim_equals_selection() && !LIGHT.dim_equals_selection());
+        assert_eq!(dim_on_selection(&TERMINAL), Color::Gray);
+    }
+
+    #[test]
+    fn selected_dim_is_readable() {
+        for t in ALL {
+            let c = dim_on_selection(&t);
+            assert_ne!(c, t.selection, "{}", t.name);
+            assert_ne!(c, Color::Reset, "{}: Reset is the terminal's default, not a colour to rely on", t.name);
+        }
+        // A custom theme that sets dim equal to selection.
+        let custom = parse("same", "dim = \"#223344\"\nselection = \"#223344\"\n").unwrap();
+        assert_eq!(custom.dim, custom.selection);
+        assert_ne!(dim_on_selection(&custom), custom.selection);
+        assert!(custom.dim_equals_selection());
+        assert!(!DARK.dim_equals_selection());
+        // Dim text stays dim where it already differs.
+        assert_eq!(dim_on_selection(&DARK), DARK.dim);
+    }
+
+    #[test]
+    fn a_custom_theme_with_dim_equal_to_selection_is_warned_about() {
+        let same = parse("same", "dim = \"#223344\"\nselection = \"#223344\"\n").unwrap();
+        assert!(dim_warning(&same).unwrap().contains("dim"), "{:?}", dim_warning(&same));
+        assert_eq!(dim_warning(&parse("fine", "base = \"light\"").unwrap()), None);
+        assert_eq!(dim_warning(&TERMINAL), None, "the built-in terminal theme is handled, not a mistake");
+    }
 
     #[test]
     fn themes_by_name() {
