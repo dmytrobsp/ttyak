@@ -54,6 +54,7 @@ pub mod theme;
 pub mod theme_picker;
 pub mod title;
 pub mod update_view;
+pub mod viewport;
 pub mod video;
 pub mod viewer;
 pub mod which_key;
