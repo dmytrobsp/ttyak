@@ -690,6 +690,12 @@ pub(super) enum Act {
     Rewrap,
     /// Something comes in above the view (or after the newest, in a message pane).
     Arrive,
+    /// Time passes (ms of the test's clock): a glide's frames.
+    Wait(u64),
+    /// Shift+↑/↓, by lines (down: more).
+    Line(isize),
+    /// Ctrl+D/U, PgDn/PgUp, by half views (down: more).
+    Half(isize),
 }
 
 /// The rows of `area` in a drawn buffer, as text.
@@ -771,6 +777,62 @@ pub(super) fn keys_and_changes_on_tall<L>(list: &mut L, mut act: impl FnMut(&mut
     }
     let before = act(list, Act::Wheel(to_end));
     assert!(before.tall_selected && before.tall_shown && !shows_first(&before), "its end on screen\n{}", before.text.join("\n"));
+    let after = act(list, Act::Rewrap);
+    let edge = |seen: &OnScreen| if bottom_anchored { seen.text.last() } else { seen.text.first() }.map(|l| l.trim_end().to_string());
+    assert_eq!((after.tall_selected, edge(&after)), (true, edge(&before)), "a re-wrap leaves the view\n{}", after.text.join("\n"));
+    let again = act(list, Act::Arrive);
+    assert_eq!((again.tall_selected, &again.text), (true, &after.text), "an arrival leaves the view");
+}
+
+/// With the tall item of `list` selected and shown from its start (`act` as in [`wheel_through_tall`]), by the rules of
+/// the viewport (each step given the time to glide to its end): ↓ walks through it, the focus staying on it, until it
+/// moves on to the next item; ↑ from there goes back onto it, entered from its end (`last` on screen, `first` not); ↑
+/// walks up through it to its start, then moves on to the item before; ↓ from there onto it again, from its start
+/// (`first` on screen). Then, wheeled until its start is off screen and its end on, a re-wrap and an arrival leave the
+/// view and the selection: the same row at the edge the list is anchored to (the bottom row, `bottom_anchored`: a
+/// message pane) and the same screen after the arrival.
+#[cfg(test)]
+pub(super) fn steps_and_changes_on_tall<L>(list: &mut L, mut act: impl FnMut(&mut L, Act) -> OnScreen, first: &str, last: &str, bottom_anchored: bool) {
+    let shows = |seen: &OnScreen, s: &str| seen.text.iter().any(|l| l.contains(s));
+    let wait = (super::viewport::GLIDE + super::viewport::FRAME).as_millis() as u64;
+    let mut step = |list: &mut L, by: isize| {
+        act(list, Act::Key(by));
+        act(list, Act::Wait(wait))
+    };
+    let mut walks = 0;
+    let seen = loop {
+        let seen = step(list, 1);
+        if !seen.tall_selected {
+            break seen;
+        }
+        walks += 1;
+        assert!(walks < 100 && seen.selection_shown, "↓ walks through it, on screen\n{}", seen.text.join("\n"));
+    };
+    assert!(walks > 0 && seen.selection_shown, "↓: walked, then the next item\n{}", seen.text.join("\n"));
+    let seen = step(list, -1);
+    assert!(seen.tall_selected && shows(&seen, last) && !shows(&seen, first), "↑ onto it: from its end\n{}", seen.text.join("\n"));
+    let mut walks = 0;
+    let seen = loop {
+        let seen = step(list, -1);
+        if !seen.tall_selected {
+            break seen;
+        }
+        walks += 1;
+        assert!(walks < 100 && seen.selection_shown, "↑ walks up through it, on screen\n{}", seen.text.join("\n"));
+    };
+    assert!(walks > 0 && seen.selection_shown, "↑: walked to its start, then the item before\n{}", seen.text.join("\n"));
+    let seen = step(list, 1);
+    assert!(seen.tall_selected && shows(&seen, first), "↓ onto it: from its start\n{}", seen.text.join("\n"));
+    let mut lines = 0;
+    let before = loop {
+        let seen = act(list, Act::Wheel(1));
+        if !shows(&seen, first) && shows(&seen, last) {
+            break seen;
+        }
+        lines += 1;
+        assert!(lines < 200, "wheeled to its end\n{}", seen.text.join("\n"));
+    };
+    assert!(before.tall_selected, "its end on screen, still selected\n{}", before.text.join("\n"));
     let after = act(list, Act::Rewrap);
     let edge = |seen: &OnScreen| if bottom_anchored { seen.text.last() } else { seen.text.first() }.map(|l| l.trim_end().to_string());
     assert_eq!((after.tall_selected, edge(&after)), (true, edge(&before)), "a re-wrap leaves the view\n{}", after.text.join("\n"));
@@ -1360,6 +1422,7 @@ mod tests {
                 Act::Key(by) => t.move_by(by),
                 Act::Rewrap => height = 10,
                 Act::Arrive => assert!(t.add_reply("C1", &reply(1, 3), true)),
+                Act::Wait(_) | Act::Line(_) | Act::Half(_) => unreachable!("not used here"),
             }
             let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, height)).unwrap();
             terminal.draw(|f| t.draw(f, f.area(), &Here::alone(&ws), true, &media)).unwrap();

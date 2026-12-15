@@ -23,6 +23,7 @@ use super::picker::EmojiPicker;
 use super::sidebar::Sidebar;
 use super::state::Workspace;
 use super::terminal::TerminalGuard;
+use super::viewport::Intent;
 
 /// Results of background API calls.
 enum Net {
@@ -417,6 +418,9 @@ struct App {
 /// describes something still going on (loading, uploading, joining, a dialog open).
 const STATUS_TTL: Duration = Duration::from_secs(8);
 
+/// Lines the wheel scrolls a message pane at once.
+const WHEEL_LINES: isize = 3;
+
 /// What a prefilled command does with a draft in the message box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Wrap {
@@ -525,11 +529,13 @@ impl App {
             }
             // Where the unread part starts, kept while the conversation stays open (it is
             // marked read right away).
+            self.messages.reset();
             self.messages.new_since = selected.as_ref().filter(|id| self.ws.unread.get(*id).is_some_and(|u| u.has_unreads)).and_then(|id| self.ws.conversations.get(id)).and_then(|c| c.last_read.clone());
-            self.messages.jump_to_new = self.messages.new_since.is_some();
             self.messages.new_above = self.messages.new_since.is_some();
-            self.messages.to_bottom();
-            self.messages.selected = None;
+            // With more unread than fits: up to the "— new —" line, once it is there.
+            if self.messages.new_since.is_some() {
+                self.messages.push(super::viewport::Intent::JumpNew);
+            }
             self.close_thread();
             // The last one's paging back to its unread part ends with it.
             if self.seek_unread.take().is_some() && self.seeking.take().is_some() {
@@ -1218,11 +1224,9 @@ impl App {
             (Some((c, ts)), true) => self.ws.threads.get(&super::state::thread_key(c, ts)),
             _ => self.current.as_ref().and_then(|c| self.ws.timelines.get(c)),
         };
-        let order: Vec<String> = timeline.map(|t| super::messages::shown_messages(t, thread).map(|m| m.ts.clone()).collect()).unwrap_or_default();
+        let newest = timeline.and_then(|t| super::messages::shown_messages(t, thread).last()).map(|m| m.ts.clone());
         let pane = if thread { &mut self.thread_pane } else { &mut self.messages };
-        pane.selected = None;
-        pane.move_selection(&order, 0);
-        pane.to_bottom();
+        pane.land(newest);
     }
 
     /// A messages-context action on the message pane or (`in_thread`) the thread pane;
@@ -1232,60 +1236,41 @@ impl App {
             (Some((c, ts)), true) => self.ws.threads.get(&super::state::thread_key(c, ts)),
             _ => self.current.as_ref().and_then(|c| self.ws.timelines.get(c)),
         };
-        let order: Vec<String> = timeline.map(|t| super::messages::shown_messages(t, in_thread).map(|m| m.ts.clone()).collect()).unwrap_or_default();
-                            let pane = if in_thread { &mut self.thread_pane } else { &mut self.messages };
+        let newest = timeline.and_then(|t| super::messages::shown_messages(t, in_thread).last()).map(|m| m.ts.clone());
+        let pane = if in_thread { &mut self.thread_pane } else { &mut self.messages };
         match Some(action) {
-            Some(Action::Up) => {
-                pane.move_selection(&order, -1);
-                // On the oldest loaded message: load older ones (the lines above it, like its
-                // day separator, need not be on screen for that).
-                if !in_thread && order.first() == self.messages.selected.as_ref() {
-                    if let Some(id) = self.current.clone() {
-                        self.load_history(&id, true);
-                    }
-                }
-            }
-            Some(Action::Down) => pane.move_selection(&order, 1),
+            // (On the oldest message loaded, ↑ asks for older ones: see `maybe_load_older`.)
+            Some(Action::Up) => pane.push(Intent::Step(-1)),
+            Some(Action::Down) => pane.push(Intent::Step(1)),
             // The menu of the selected message (with none, the newest), where it is drawn.
             Some(Action::ContextMenu) => {
-                if pane.selected.is_none() {
-                    pane.move_selection(&order, 0);
+                if pane.selected().is_none() {
+                    if let Some(ts) = newest {
+                        pane.pick(ts);
+                    }
                 }
                 if let Some(t) = self.message_target(in_thread) {
                     let at = self.spot(&t);
                     self.message_menu(t, at);
                 }
             }
-            Some(Action::Top) => pane.move_selection(&order, isize::MIN / 2),
-            Some(Action::Bottom) => pane.move_selection(&order, isize::MAX / 2),
-            Some(Action::HalfPageUp | Action::HalfPageDown) => {
-                let up = action == Action::HalfPageUp;
-                let half = (pane.area.height.saturating_sub(2) / 2).max(1) as usize;
-                // The selection goes with the page: half of the messages on screen.
-                let step = (pane.shown_count() / 2).max(1) as isize;
-                if up {
-                    pane.scroll_up(half);
-                    pane.move_selection(&order, -step);
-                    if !in_thread {
-                        self.maybe_load_older();
-                    }
-                } else {
-                    pane.scroll_down(half);
-                    pane.move_selection(&order, step);
-                }
-            }
+            Some(Action::Top) => pane.push(Intent::Edge(super::viewport::Edge::Top)),
+            Some(Action::Bottom) => pane.push(Intent::Newest),
+            // Half a view; the selection stays while it is on screen.
+            Some(Action::HalfPageUp) => pane.push(Intent::Half(-1)),
+            Some(Action::HalfPageDown) => pane.push(Intent::Half(1)),
             // Esc closes a thread; the messages pane has nothing to go back to.
             Some(Action::Back) if in_thread => self.close_thread(),
             Some(Action::Back) => self.stop_seek(),
             Some(Action::Type) if in_thread => self.focus = Focus::ThreadComposer,
             Some(Action::Type) => self.focus = Focus::Composer,
             Some(Action::OpenThread) if !in_thread => {
-                if let Some(ts) = self.messages.selected.clone() {
+                if let Some(ts) = self.messages.selected().cloned() {
                     self.open_thread(&ts);
                 }
             }
             Some(Action::OpenThread) => self.status = "already in the thread".into(),
-            Some(Action::MarkUnread) => self.mark_unread(self.messages.selected.clone(), in_thread),
+            Some(Action::MarkUnread) => self.mark_unread(self.messages.selected().cloned(), in_thread),
             // The others act on the selected message.
             Some(action) => {
                 if let Some(t) = self.message_target(in_thread) {
@@ -1300,7 +1285,7 @@ impl App {
     /// shown, or of the conversation's messages.
     fn message_target(&self, in_thread: bool) -> Option<MessageTarget> {
         let (channel, ts, shown) = match self.view {
-            _ if in_thread => (self.thread.as_ref()?.0.clone(), self.thread_pane.selected.clone()?, Shown::Thread),
+            _ if in_thread => (self.thread.as_ref()?.0.clone(), self.thread_pane.selected().cloned()?, Shown::Thread),
             View::Threads => {
                 let (channel, ts) = self.threads.selected_message()?;
                 (channel, ts, Shown::Feed)
@@ -1309,7 +1294,7 @@ impl App {
                 let (channel, ts) = self.activity.selected_message()?;
                 (channel, ts, Shown::Activity)
             }
-            _ => (self.current.clone()?, self.messages.selected.clone()?, Shown::Messages),
+            _ => (self.current.clone()?, self.messages.selected().cloned()?, Shown::Messages),
         };
         Some(MessageTarget { channel, ts, shown })
     }
@@ -1432,7 +1417,7 @@ impl App {
         let Some(offers) = self.find_message(&t.channel, &t.ts).map(|m| super::menu::Offers::of(m, &self.ws.self_id)) else { return };
         match t.shown {
             Shown::Messages => self.messages.pick(t.ts.clone()),
-            Shown::Thread => self.thread_pane.selected = Some(t.ts.clone()),
+            Shown::Thread => self.thread_pane.pick(t.ts.clone()),
             Shown::Feed => self.threads.selected = Some((t.channel.clone(), t.ts.clone())),
             Shown::Activity => {}
         }
@@ -1563,12 +1548,13 @@ impl App {
         let c = if thread { &mut self.thread_composer } else { &mut self.composer };
         c.load_for_edit(ts, &text, user_name, channel_name);
         match t.shown {
+            // (Brought into view, should it not show.)
             Shown::Thread => {
-                self.thread_pane.selected = Some(ts.to_string());
+                self.thread_pane.select(Some(ts.to_string()));
                 self.focus = Focus::ThreadComposer;
             }
             Shown::Messages => {
-                self.messages.pick(ts.to_string());
+                self.messages.select(Some(ts.to_string()));
                 self.focus = Focus::Composer;
             }
             // (The feed's box keeps the thread it replies in: not aimed again.)
@@ -1746,11 +1732,7 @@ impl App {
         // Out of the views as Slack's own deletion would take it (it comes later, and changes nothing then).
         self.threads.delete_here(&channel, &ts);
         self.activity.apply_live(&serde_json::json!({"type": "message", "subtype": "message_deleted", "channel": channel, "deleted_ts": ts}));
-        for pane in [&mut self.messages, &mut self.thread_pane] {
-            if pane.selected.as_deref() == Some(ts.as_str()) {
-                pane.selected = None;
-            }
-        }
+        // (A selection on it falls to the message above it, at the next draw.)
         for c in [&mut self.composer, &mut self.thread_composer] {
             if c.editing.as_deref() == Some(ts.as_str()) {
                 c.clear();
@@ -1818,8 +1800,7 @@ impl App {
             }
             self.save_drafts();
         }
-        self.thread_pane.to_bottom();
-        self.thread_pane.selected = None;
+        self.thread_pane.reset();
         self.focus = Focus::Thread;
         let tl = self.ws.threads.entry(super::state::thread_key(&channel, &parent)).or_default();
         self.thread = Some((channel.clone(), parent.clone()));
@@ -2486,7 +2467,8 @@ impl App {
         let top = behind.or_else(|| hit.thread_ts.clone()).unwrap_or_else(|| hit.ts.clone());
         // It takes the place of a paging back to the unread part, and of the jump to it: the view goes to the hit's
         // message (the "new" line, or the note, still stands where it is).
-        (self.seeking, self.seek_unread, self.messages.jump_to_new) = (Some((hit.channel.clone(), top)), None, false);
+        (self.seeking, self.seek_unread) = (Some((hit.channel.clone(), top)), None);
+        self.messages.drop_jump();
         if self.seek_back.is_some() {
             // Selected at once; a message no longer there gives way to the nearest one once the seek is done.
             self.select_hit(hit);
@@ -2538,7 +2520,7 @@ impl App {
     /// or opened a thread: the view stays yours; the pane says if more new messages are above).
     fn give_up_unread_seek(&mut self) {
         if self.seek_unread.take().is_some() && self.seeking.take().is_some() {
-            self.messages.jump_to_new = false;
+            self.messages.drop_jump();
             self.clear_seek_note();
         }
     }
@@ -2825,7 +2807,10 @@ impl App {
                 self.messages.pick(t.ts.clone());
                 self.focus = Focus::Messages;
             }
-            Shown::Thread => (self.thread_pane.selected, self.focus) = (Some(t.ts.clone()), Focus::Thread),
+            Shown::Thread => {
+                self.thread_pane.pick(t.ts.clone());
+                self.focus = Focus::Thread;
+            }
             Shown::Feed => (self.threads.selected, self.focus) = (Some((t.channel.clone(), t.ts.clone())), Focus::Messages),
             Shown::Activity => {
                 if let Some(n) = item {
@@ -3812,7 +3797,8 @@ impl App {
         hold_unread(&mut self.ws, &mut self.marked, &channel, &ts);
         if self.current.as_deref() == Some(channel.as_str()) {
             self.messages.new_since = Some(ts.clone());
-            (self.messages.jump_to_new, self.messages.new_above) = (false, false);
+            self.messages.new_above = false;
+            self.messages.drop_jump();
         } else {
             // (Held only while it is open: opening it later marks it read as usual.)
             self.ws.release_unread(&channel);
@@ -4757,12 +4743,21 @@ impl App {
         children
     }
 
-    /// Load older history once the top is visible.
+    /// A view glides: the main loop draws frames (only then: an idle app wakes no more often for it).
+    fn gliding(&self) -> bool {
+        self.messages.gliding() || self.thread_pane.gliding()
+    }
+
+    /// The next draw is a glide's frame at `now`: the views draw what they built again, at where their glide is.
+    fn glide_frame(&mut self, now: std::time::Instant) {
+        self.messages.glide_frame(now);
+        self.thread_pane.glide_frame(now);
+    }
+
+    /// Load older history once the view reached the top of what is loaded (a step, a scroll, Home).
     fn maybe_load_older(&mut self) {
-        if let Some(id) = self.current.clone() {
-            if self.messages.at_top() {
-                self.load_history(&id, true);
-            }
+        if let Some(id) = self.current.clone().filter(|_| self.messages.wants_older()) {
+            self.load_history(&id, true);
         }
     }
 }
@@ -5560,48 +5555,57 @@ async fn run_workspace(
     let mut video_tick = tokio::time::interval(Duration::from_millis(40));
     // Redraws the call bar's level meters.
     let mut call_tick = tokio::time::interval(Duration::from_millis(100));
+    // A glide's frames, while one runs (a frame draws, and does nothing else).
+    let mut glide_tick = tokio::time::interval(super::viewport::FRAME);
+    glide_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut frame = false;
     loop {
-        app.expire_status(std::time::Instant::now());
-        app.follow_profiles(std::time::Instant::now());
-        app.ring_tick();
-        let in_call = app.call.as_ref().is_some_and(|c| c.connected && !c.leaving);
-        app.beat_huddle(in_call, std::time::Instant::now());
-        app.sync_which_key(std::time::Instant::now());
-        app.sync_recording(std::time::Instant::now());
-        // Alone in the huddle for a while: a quiet melody loops until someone joins.
-        let s = &app.ws.settings;
-        let wait = Duration::from_secs(s.huddle.alone_secs.max(1) as u64);
-        let (name, device, volume) = (s.huddle.alone_sound.clone(), super::settings::Settings::device(huddle::devices::OUTPUT_ENV, &s.audio.output), s.notifications.sound_volume * super::prefs::ALONE_VOLUME / 100);
-        if let Some(call) = app.call.as_mut().filter(|c| c.connected) {
-            if call.alone_tick(wait, || super::sound::play_looping(&name, device, volume)) {
-                tracing::debug!("alone in the huddle: reminder loops");
+        if !frame {
+            app.expire_status(std::time::Instant::now());
+            app.follow_profiles(std::time::Instant::now());
+            app.ring_tick();
+            let in_call = app.call.as_ref().is_some_and(|c| c.connected && !c.leaving);
+            app.beat_huddle(in_call, std::time::Instant::now());
+            app.sync_which_key(std::time::Instant::now());
+            app.sync_recording(std::time::Instant::now());
+            // Alone in the huddle for a while: a quiet melody loops until someone joins.
+            let s = &app.ws.settings;
+            let wait = Duration::from_secs(s.huddle.alone_secs.max(1) as u64);
+            let (name, device, volume) = (s.huddle.alone_sound.clone(), super::settings::Settings::device(huddle::devices::OUTPUT_ENV, &s.audio.output), s.notifications.sound_volume * super::prefs::ALONE_VOLUME / 100);
+            if let Some(call) = app.call.as_mut().filter(|c| c.connected) {
+                if call.alone_tick(wait, || super::sound::play_looping(&name, device, volume)) {
+                    tracing::debug!("alone in the huddle: reminder loops");
+                }
             }
         }
         terminal.draw(|f| {
             draw(f, &mut app);
             super::media::reattach_pictures(f.buffer_mut());
         })?;
-        // The tab title follows what is unread, written only when it changes.
-        let badge = super::attention::state(&app.ws, &app.others.lock().unwrap_or_else(|e| e.into_inner()));
-        let _ = title.lock().unwrap_or_else(|e| e.into_inner()).sync(&mut std::io::stdout(), app.ws.settings.notifications.title_mark, badge, &app.client.session.team_name);
-        // So does the status file `ctl status` reads.
-        {
-            let (call, update) = (app.call.as_ref().map(|c| crate::status_file::huddle_place(&app.ws, &c.channel)), app.update_available.as_ref().map(|l| l.version.to_string()));
-            if let Some(profile) = crate::status_file::profile() {
-                crate::status_file::publish(crate::status_file::snapshot(&profile, &app.ws, &app.workspaces, app.workspace, &app.others.lock().unwrap_or_else(|e| e.into_inner()), call, update));
+        if !std::mem::take(&mut frame) {
+            // The tab title follows what is unread, written only when it changes.
+            let badge = super::attention::state(&app.ws, &app.others.lock().unwrap_or_else(|e| e.into_inner()));
+            let _ = title.lock().unwrap_or_else(|e| e.into_inner()).sync(&mut std::io::stdout(), app.ws.settings.notifications.title_mark, badge, &app.client.session.team_name);
+            // So does the status file `ctl status` reads.
+            {
+                let (call, update) = (app.call.as_ref().map(|c| crate::status_file::huddle_place(&app.ws, &c.channel)), app.update_available.as_ref().map(|l| l.version.to_string()));
+                if let Some(profile) = crate::status_file::profile() {
+                    crate::status_file::publish(crate::status_file::snapshot(&profile, &app.ws, &app.workspaces, app.workspace, &app.others.lock().unwrap_or_else(|e| e.into_inner()), call, update));
+                }
             }
-        }
-        write_notifications(&app.notifier, &mut std::io::stdout());
-        ring_bell(&app.notifier, &mut std::io::stdout());
-        app.request_thumbs();
-        app.request_feed_replies();
-        app.request_authors();
-        app.request_activity_messages();
-        app.request_activity_page();
-        app.request_huddles();
-        app.refresh_dnd();
-        if app.prefs.as_ref().is_some_and(|p| p.machine_due()) {
-            app.read_machine();
+            write_notifications(&app.notifier, &mut std::io::stdout());
+            ring_bell(&app.notifier, &mut std::io::stdout());
+            app.request_thumbs();
+            app.maybe_load_older();
+            app.request_feed_replies();
+            app.request_authors();
+            app.request_activity_messages();
+            app.request_activity_page();
+            app.request_huddles();
+            app.refresh_dnd();
+            if app.prefs.as_ref().is_some_and(|p| p.machine_due()) {
+                app.read_machine();
+            }
         }
         let which_key_due = app.which_key_due();
         let recording_due = app.recording_due();
@@ -5682,6 +5686,12 @@ async fn run_workspace(
                 }
             }
             _ = call_tick.tick(), if app.call.is_some() => {}
+            _ = glide_tick.tick(), if app.gliding() => {
+                // Only the frame: the housekeeping before and after waits for the next wake-up.
+                app.glide_frame(std::time::Instant::now());
+                frame = true;
+                continue;
+            }
             _ = video_tick.tick(), if app.player.is_some() => {
                 if let Some(p) = app.player.as_mut() {
                     p.advance();
@@ -6546,13 +6556,11 @@ fn handle_main(app: &mut App, ev: Event) -> bool {
             }
             MouseEventKind::ScrollUp if app.sidebar.area.contains((m.column, m.row).into()) => app.browse_sidebar(-1, false),
             MouseEventKind::ScrollDown if app.sidebar.area.contains((m.column, m.row).into()) => app.browse_sidebar(1, false),
-            MouseEventKind::ScrollUp if app.messages.area.contains((m.column, m.row).into()) => {
-                app.messages.scroll_up(3);
-                app.maybe_load_older();
-            }
-            MouseEventKind::ScrollDown if app.messages.area.contains((m.column, m.row).into()) => app.messages.scroll_down(3),
-            MouseEventKind::ScrollUp if app.thread.is_some() && app.thread_pane.area.contains((m.column, m.row).into()) => app.thread_pane.scroll_up(3),
-            MouseEventKind::ScrollDown if app.thread.is_some() && app.thread_pane.area.contains((m.column, m.row).into()) => app.thread_pane.scroll_down(3),
+            // The wheel scrolls the panes three lines at once (no glide).
+            MouseEventKind::ScrollUp if app.messages.area.contains((m.column, m.row).into()) => app.messages.push(Intent::Lines(-WHEEL_LINES)),
+            MouseEventKind::ScrollDown if app.messages.area.contains((m.column, m.row).into()) => app.messages.push(Intent::Lines(WHEEL_LINES)),
+            MouseEventKind::ScrollUp if app.thread.is_some() && app.thread_pane.area.contains((m.column, m.row).into()) => app.thread_pane.push(Intent::Lines(-WHEEL_LINES)),
+            MouseEventKind::ScrollDown if app.thread.is_some() && app.thread_pane.area.contains((m.column, m.row).into()) => app.thread_pane.push(Intent::Lines(WHEEL_LINES)),
             _ => {}
         },
         _ => {}
@@ -6758,7 +6766,7 @@ fn run_global(app: &mut App, action: Action) -> bool {
         Action::CopyConversationLink => app.copy_conversation_link(),
         Action::MarkUnread => {
             // From the messages pane its selection; from the sidebar or the composer the newest.
-            let selected = app.messages.selected.clone().filter(|_| app.focus == Focus::Messages);
+            let selected = app.messages.selected().cloned().filter(|_| app.focus == Focus::Messages);
             let in_thread = matches!(app.focus, Focus::Thread | Focus::ThreadComposer);
             app.mark_unread(selected, in_thread);
         }
@@ -6829,12 +6837,7 @@ fn run_global(app: &mut App, action: Action) -> bool {
                 Err(note) => app.status = note.into(),
             }
         }
-        Action::ScrollUp | Action::ScrollDown => {
-            let older = scroll_page(app.focus, app.thread.is_some(), &mut app.messages, &mut app.thread_pane, action == Action::ScrollUp);
-            if older {
-                app.maybe_load_older();
-            }
-        }
+        Action::ScrollUp | Action::ScrollDown => scroll_page(app.focus, app.thread.is_some(), &mut app.messages, &mut app.thread_pane, action == Action::ScrollUp),
         Action::FocusNext | Action::FocusPrev => {
             app.focus = step_focus(&app.focus_order(), app.focus, action == Action::FocusNext);
         }
@@ -6853,20 +6856,13 @@ fn unread_jump(open: Option<&str>, found: Option<String>) -> Result<String, &'st
     }
 }
 
-/// PgUp / PgDn: a page of the pane that has focus (the thread and its reply box: the thread;
-/// anything else: the messages). When the thread replaces the messages (a narrow terminal: the
-/// messages pane has no room) the thread pages whatever has focus. True when the messages
-/// scrolled up (older ones may be wanted).
-fn scroll_page(focus: Focus, thread_open: bool, messages: &mut MessagePane, thread: &mut MessagePane, up: bool) -> bool {
+/// PgUp / PgDn: half a view of the pane that has focus, as Ctrl+U/D (the thread and its reply box: the thread;
+/// anything else: the messages). When the thread replaces the messages (a narrow terminal: the messages pane has no
+/// room) the thread pages whatever has focus.
+fn scroll_page(focus: Focus, thread_open: bool, messages: &mut MessagePane, thread: &mut MessagePane, up: bool) {
     let in_thread = thread_open && (matches!(focus, Focus::Thread | Focus::ThreadComposer) || messages.area.height == 0);
     let pane = if in_thread { thread } else { messages };
-    let page = pane.area.height.saturating_sub(3) as usize;
-    if up {
-        pane.scroll_up(page);
-    } else {
-        pane.scroll_down(page);
-    }
-    up && !in_thread
+    pane.push(Intent::Half(if up { -1 } else { 1 }));
 }
 
 fn handle_rtm(app: &mut App, ev: slack_core::rtm::RtmEvent) {
@@ -8594,36 +8590,44 @@ mod tests {
     }
 
     #[test]
-    fn page_keys_scroll_what_has_focus() {
+    fn page_keys_are_half_a_page() {
         use super::{Focus, MessagePane};
+        use super::super::viewport::Intent;
         use ratatui::layout::Rect;
         let panes = || {
             let (mut m, mut t) = (MessagePane::default(), MessagePane::thread());
             (m.area, t.area) = (Rect::new(0, 0, 40, 23), Rect::new(40, 0, 40, 13));
             (m, t)
         };
+        let (up, down) = (vec![Intent::Half(-1)], vec![Intent::Half(1)]);
+        let none: Vec<Intent<String>> = vec![];
         for focus in [Focus::Thread, Focus::ThreadComposer] {
             let (mut m, mut t) = panes();
-            assert!(!super::scroll_page(focus, true, &mut m, &mut t, true));
-            assert_eq!((m.offset(), t.offset()), (0, 10), "{focus:?}: PgUp moves the thread only");
+            super::scroll_page(focus, true, &mut m, &mut t, true);
+            assert_eq!((m.pending(), t.pending()), (&none[..], &up[..]), "{focus:?}: PgUp, half the thread's view");
+            let (mut m, mut t) = panes();
             super::scroll_page(focus, true, &mut m, &mut t, false);
-            assert_eq!((m.offset(), t.offset()), (0, 0), "{focus:?}: PgDn");
+            assert_eq!((m.pending(), t.pending()), (&none[..], &down[..]), "{focus:?}: PgDn");
         }
+        // From the pane and from the composer (the composer is not a view of its own): the messages.
         for focus in [Focus::Messages, Focus::Composer, Focus::Sidebar] {
             let (mut m, mut t) = panes();
-            assert!(super::scroll_page(focus, true, &mut m, &mut t, true));
-            assert_eq!((m.offset(), t.offset()), (20, 0), "{focus:?}: PgUp moves the messages only");
+            super::scroll_page(focus, true, &mut m, &mut t, true);
+            assert_eq!((m.pending(), t.pending()), (&up[..], &none[..]), "{focus:?}: PgUp moves the messages only");
+            let (mut m, mut t) = panes();
+            super::scroll_page(focus, true, &mut m, &mut t, false);
+            assert_eq!((m.pending(), t.pending()), (&down[..], &none[..]), "{focus:?}: PgDn");
         }
         // A narrow terminal: the thread replaces the messages, so it pages whatever has focus.
         for focus in [Focus::Messages, Focus::Composer, Focus::Sidebar] {
             let (mut m, mut t) = panes();
             m.area = Rect::new(0, 0, 0, 0);
-            assert!(!super::scroll_page(focus, true, &mut m, &mut t, true), "{focus:?}: no older-history load for a hidden pane");
-            assert_eq!((m.offset(), t.offset()), (0, 10), "{focus:?}: PgUp pages the thread");
+            super::scroll_page(focus, true, &mut m, &mut t, true);
+            assert_eq!((m.pending(), t.pending()), (&none[..], &up[..]), "{focus:?}: PgUp pages the thread");
         }
         let (mut m, mut t) = panes();
         super::scroll_page(Focus::Thread, false, &mut m, &mut t, true);
-        assert_eq!((m.offset(), t.offset()), (20, 0), "no thread open: the messages");
+        assert_eq!((m.pending(), t.pending()), (&up[..], &none[..]), "no thread open: the messages");
     }
 
     #[test]
@@ -8800,7 +8804,8 @@ mod tests {
         assert!(ws.held_unread.contains("D1"));
         // Drawn with the line above message 2, scrolled to the bottom, drawn again: still not marked.
         let mut pane = MessagePane::default();
-        (pane.new_since, pane.selected) = (Some(ts(1)), Some(ts(2)));
+        pane.new_since = Some(ts(1));
+        pane.pick(ts(2));
         let media = Media::with(ratatui_image::picker::Picker::halfblocks());
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 20)).unwrap();
         for _ in 0..2 {
@@ -9021,6 +9026,8 @@ mod tests {
         let (rtm, _) = tokio::sync::mpsc::unbounded_channel();
         let mut app = super::App::new(super::Client::new(session).unwrap(), net, rtm, super::super::media::Media::with(ratatui_image::picker::Picker::halfblocks()), Default::default(), super::super::notify::Notifier::fake().0);
         app.keys = super::Keymap::load("").0;
+        // (Every view where it goes at once: what a test looks at after a draw. The glides have tests of their own.)
+        app.ws.settings.messages.smooth_scrolling = false;
         (app, rx)
     }
 
@@ -9032,6 +9039,8 @@ mod tests {
         let (rtm, _) = tokio::sync::mpsc::unbounded_channel();
         let mut app = super::App::new(super::Client::new(session).unwrap(), net, rtm, super::super::media::Media::with(ratatui_image::picker::Picker::halfblocks()), Default::default(), super::super::notify::Notifier::fake().0);
         app.keys = super::Keymap::load("").0;
+        // (Every view where it goes at once: what a test looks at after a draw. The glides have tests of their own.)
+        app.ws.settings.messages.smooth_scrolling = false;
         (app, rx)
     }
 
@@ -11721,7 +11730,7 @@ mod tests {
         assert!(matches!(app.focus, super::Focus::Messages));
         assert_eq!(app.mode(), super::Mode::Normal);
         assert_eq!(app.composer.text(), "half typed");
-        assert_eq!(app.messages.selected, Some(top_ts(5)));
+        assert_eq!(app.messages.selected().cloned(), Some(top_ts(5)));
         // A huddle invite (no message) in another conversation, from the thread's composer.
         app.focus = super::Focus::ThreadComposer;
         app.open_target(Target { channel: "C2".into(), ts: None, thread_ts: None });
@@ -11777,7 +11786,7 @@ mod tests {
         assert!(super::handle_event(&mut app, Event::FocusGained));
         assert_eq!(app.notifier.raise_due(), None, "kitty did: nothing more");
         settle(&mut app, true);
-        assert_eq!((app.current.as_deref(), app.messages.selected.clone()), (Some("C1"), Some(top_ts(5))));
+        assert_eq!((app.current.as_deref(), app.messages.selected().cloned()), (Some("C1"), Some(top_ts(5))));
         assert_eq!(app.mode(), super::Mode::Normal);
         app.jump_to("C2");
         settle(&mut app, true);
@@ -11825,7 +11834,7 @@ mod tests {
         assert!(super::take_click(&mut app, click), "the system's bubble: the window is brought forward");
         assert_eq!(app.notifier.raise_due(), None, "at once, nothing waits");
         settle(&mut app, true);
-        assert_eq!((app.current.as_deref(), app.messages.selected.clone()), (Some("C1"), Some(top_ts(5))));
+        assert_eq!((app.current.as_deref(), app.messages.selected().cloned()), (Some("C1"), Some(top_ts(5))));
         // Another workspace's bubble: switched there, and brought forward too.
         app.workspaces = vec!["one".into(), "two".into()];
         app.workspace = 1;
@@ -12198,7 +12207,7 @@ mod tests {
         assert!(app.open_after.lock().unwrap().as_ref().is_some_and(|(i, _)| *i == 0), "kept for the boot");
         super::handle_net(&mut app, Net::Boot { boot: serde_json::json!({}), users: vec![], counts: None });
         settle(&mut app, true);
-        assert_eq!((app.current.as_deref(), app.messages.selected.clone()), (Some("C1"), Some(top_ts(5))), "the click wins over the remembered conversation");
+        assert_eq!((app.current.as_deref(), app.messages.selected().cloned()), (Some("C1"), Some(top_ts(5))), "the click wins over the remembered conversation");
         assert!(app.open_after.lock().unwrap().is_none());
     }
 
@@ -12211,7 +12220,7 @@ mod tests {
         app.composer.set("half typed");
         app.open_target(Target { channel: "C1".into(), ts: Some(reply_ts(3)), thread_ts: Some(top_ts(1)) });
         assert_eq!(app.thread, Some(("C1".into(), top_ts(1))));
-        assert_eq!(app.thread_pane.selected, Some(reply_ts(3)));
+        assert_eq!(app.thread_pane.selected().cloned(), Some(reply_ts(3)));
         assert!(matches!(app.focus, super::Focus::Thread));
         assert_eq!(app.mode(), super::Mode::Normal);
         assert_eq!(app.composer.text(), "half typed");
@@ -12247,16 +12256,16 @@ mod tests {
         drawn(&mut app);
         go(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
         assert_eq!(app.thread, Some(("C1".into(), top_ts(1))));
-        assert_eq!(app.thread_pane.selected, Some(reply_ts(20)), "the same reply selected");
+        assert_eq!(app.thread_pane.selected().cloned(), Some(reply_ts(20)), "the same reply selected");
         let shown = drawn(&mut app);
         assert!(shown.iter().any(|l| l.contains("reply number 020")), "and on screen:\n{}", shown.join("\n"));
         // A thread left at its newest (no reply selected) opens at its newest again, not at its parent.
-        app.thread_pane.selected = None;
+        app.thread_pane.select(None);
         settle(&mut app, false);
         app.jump_to("C2");
         settle(&mut app, true);
         go(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
-        assert_eq!((app.thread.is_some(), app.thread_pane.selected.clone()), (true, None));
+        assert_eq!((app.thread.is_some(), app.thread_pane.selected().cloned()), (true, None));
         assert!(drawn(&mut app).iter().any(|l| l.contains("reply number 060")));
     }
 
@@ -12266,7 +12275,7 @@ mod tests {
         let (mut app, _net) = with_channels(&["C1", "C2"]);
         long_c1(&mut app, 120, 0);
         app.focus = super::Focus::Messages;
-        app.messages.selected = Some(top_ts(10));
+        app.messages.select(Some(top_ts(10)));
         settle(&mut app, false);
         drawn(&mut app);
         app.jump_to("C2");
@@ -12284,7 +12293,7 @@ mod tests {
         settle(&mut app, false);
         super::handle_net(&mut app, super::Net::History { channel: "C1".into(), page: page(1, 20, false), older: true });
         settle(&mut app, false);
-        assert_eq!(app.messages.selected, Some(top_ts(10)), "the message you were on");
+        assert_eq!(app.messages.selected().cloned(), Some(top_ts(10)), "the message you were on");
         let shown = drawn(&mut app);
         assert!(shown.iter().any(|l| l.contains("message number 010")), "on screen:\n{}", shown.join("\n"));
         // Forward and back again at once: still there.
@@ -12292,7 +12301,7 @@ mod tests {
         assert_eq!(app.current.as_deref(), Some("C2"));
         drawn(&mut app);
         go(&mut app, KeyCode::Left, KeyModifiers::ALT);
-        assert_eq!((app.current.as_deref(), app.messages.selected.clone()), (Some("C1"), Some(top_ts(10))));
+        assert_eq!((app.current.as_deref(), app.messages.selected().cloned()), (Some("C1"), Some(top_ts(10))));
     }
 
     #[test]
@@ -12310,14 +12319,14 @@ mod tests {
         let (mut app, _net) = with_channels(&["C1", "C2"]);
         long_c1(&mut app, 30, 40);
         app.focus = super::Focus::Messages;
-        app.messages.selected = Some(top_ts(15));
+        app.messages.select(Some(top_ts(15)));
         settle(&mut app, false);
         drawn(&mut app);
         app.jump_to("C2");
         settle(&mut app, true);
         app.ws.timelines.get_mut("C1").unwrap().messages.retain(|m| m.ts != top_ts(15));
         go(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
-        assert_eq!((app.current.as_deref(), app.messages.selected.clone()), (Some("C1"), Some(top_ts(14))), "the nearest one");
+        assert_eq!((app.current.as_deref(), app.messages.selected().cloned()), (Some("C1"), Some(top_ts(14))), "the nearest one");
         assert_eq!(app.status, super::HISTORY_GONE);
         // A reply deleted meanwhile: the reply before it, said so too.
         app.open_in_app(Target::Message { channel: "C1".into(), ts: reply_ts(30), thread_ts: Some(top_ts(1)) }, true);
@@ -12328,7 +12337,7 @@ mod tests {
         app.status.clear();
         app.ws.threads.get_mut(&super::super::state::thread_key("C1", &top_ts(1))).unwrap().messages.retain(|m| m.ts != reply_ts(30));
         go(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
-        assert_eq!((app.thread.is_some(), app.thread_pane.selected.clone()), (true, Some(reply_ts(29))));
+        assert_eq!((app.thread.is_some(), app.thread_pane.selected().cloned()), (true, Some(reply_ts(29))));
         assert_eq!(app.status, super::HISTORY_GONE);
     }
 
@@ -12404,18 +12413,18 @@ mod tests {
         settle(&mut app, true);
         drawn(&mut app);
         go(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
-        assert_eq!((app.current.as_deref(), app.messages.selected.clone()), (Some("C1"), None), "no stale selection");
+        assert_eq!((app.current.as_deref(), app.messages.selected().cloned()), (Some("C1"), None), "no stale selection");
         let shown = drawn(&mut app);
         assert!(shown.iter().any(|l| l.contains("message number 120")), "back at the newest:\n{}", shown.join("\n"));
         // The newest message selected: back at the newest, following new ones.
         app.focus = super::Focus::Messages;
         go(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
-        assert_eq!(app.messages.selected, Some(top_ts(120)));
         drawn(&mut app);
+        assert_eq!(app.messages.selected().cloned(), Some(top_ts(120)));
         app.jump_to("C2");
         settle(&mut app, true);
         go(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
-        assert_eq!(app.messages.selected, None);
+        assert_eq!(app.messages.selected().cloned(), None);
         // The thread pane: a reply far up selected, then a reply sent there.
         app.open_in_app(super::super::applink::Target::Message { channel: "C1".into(), ts: reply_ts(20), thread_ts: Some(top_ts(1)) }, true);
         settle(&mut app, true);
@@ -12427,7 +12436,7 @@ mod tests {
         settle(&mut app, true);
         drawn(&mut app);
         go(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
-        assert_eq!((app.thread.is_some(), app.thread_pane.selected.clone()), (true, None), "the thread at its newest");
+        assert_eq!((app.thread.is_some(), app.thread_pane.selected().cloned()), (true, None), "the thread at its newest");
         assert!(drawn(&mut app).iter().any(|l| l.contains("reply number 060")));
     }
 
@@ -12445,7 +12454,7 @@ mod tests {
         let all = app.ws.timelines.remove("C1").unwrap().messages;
         app.ws.threads.get_mut(&super::super::state::thread_key("C1", &top_ts(1))).unwrap().messages.retain(|m| m.ts != reply_ts(30));
         go(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
-        assert_eq!(app.thread_pane.selected, Some(reply_ts(29)));
+        assert_eq!(app.thread_pane.selected().cloned(), Some(reply_ts(29)));
         let page = |from: usize, to: usize, has_more: bool| HistoryPage { messages: all[from - 1..to].iter().rev().cloned().collect::<Vec<Message>>(), has_more, ..Default::default() };
         super::handle_net(&mut app, super::Net::History { channel: "C1".into(), page: page(71, 120, true), older: false });
         settle(&mut app, false);
@@ -12686,7 +12695,7 @@ mod tests {
         let (mut app, _net) = with_channels(&["C1", "C2"]);
         long_c1(&mut app, 120, 0);
         app.focus = super::Focus::Messages;
-        app.messages.selected = Some(top_ts(10));
+        app.messages.select(Some(top_ts(10)));
         settle(&mut app, false);
         drawn(&mut app);
         app.jump_to("C2");
@@ -12696,7 +12705,7 @@ mod tests {
         go(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
         go(&mut app, KeyCode::Right, KeyModifiers::ALT);
         go(&mut app, KeyCode::Left, KeyModifiers::ALT);
-        assert_eq!((app.current.as_deref(), app.messages.selected.clone()), (Some("C1"), Some(top_ts(10))));
+        assert_eq!((app.current.as_deref(), app.messages.selected().cloned()), (Some("C1"), Some(top_ts(10))));
         // While its history is still on its way (drawn meanwhile), forward and back: still there.
         app.jump_to("C2");
         settle(&mut app, true);
@@ -12707,7 +12716,7 @@ mod tests {
         go(&mut app, KeyCode::Right, KeyModifiers::ALT);
         drawn(&mut app);
         go(&mut app, KeyCode::Left, KeyModifiers::ALT);
-        assert_eq!((app.current.as_deref(), app.messages.selected.clone()), (Some("C1"), Some(top_ts(10))));
+        assert_eq!((app.current.as_deref(), app.messages.selected().cloned()), (Some("C1"), Some(top_ts(10))));
         // Sending then: at the newest again.
         long_c1(&mut app, 120, 0);
         drawn(&mut app);
@@ -12716,7 +12725,7 @@ mod tests {
         app.jump_to("C2");
         settle(&mut app, true);
         go(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
-        assert_eq!(app.messages.selected, None);
+        assert_eq!(app.messages.selected().cloned(), None);
     }
 
     /// The messages `pane` showed at the last draw, top to bottom.
@@ -12750,23 +12759,27 @@ mod tests {
         go(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
         drawn(&mut app);
         let shown = on_screen(&app.messages);
-        assert_eq!(app.messages.selected.as_ref(), shown.last(), "PgUp: the bottom one");
-        assert_ne!(app.messages.selected, Some(top_ts(200)));
+        assert_eq!(app.messages.selected(), shown.last(), "PgUp: the bottom one");
+        assert_ne!(app.messages.selected().cloned(), Some(top_ts(200)));
         go(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
         drawn(&mut app);
-        assert_eq!((app.messages.selected.as_ref(), on_screen(&app.messages)), (shown.get(shown.len() - 2), shown.clone()), "k: the one above, the view stays");
+        assert_eq!((app.messages.selected(), on_screen(&app.messages)), (shown.get(shown.len() - 2), shown.clone()), "k: the one above, the view stays");
         // Twice up and once down: the top message on screen; j moves from there.
         go(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
         drawn(&mut app);
         go(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
         drawn(&mut app);
+        // (Half a view each: the second takes the selection off the top.)
+        go(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        drawn(&mut app);
+        assert!(on_screen(&app.messages).contains(app.messages.selected().unwrap()), "PgDn: still on screen, it stays");
         go(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
         drawn(&mut app);
         let shown = on_screen(&app.messages);
-        assert_eq!(app.messages.selected.as_ref(), shown.first(), "PgDn: the top one");
+        assert_eq!(app.messages.selected(), shown.first(), "PgDn: the top one");
         go(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
         drawn(&mut app);
-        assert_eq!((app.messages.selected.as_ref(), on_screen(&app.messages)), (shown.get(1), shown.clone()), "j: the next one, the view stays");
+        assert_eq!((app.messages.selected(), on_screen(&app.messages)), (shown.get(1), shown.clone()), "j: the next one, the view stays");
         // The wheel up, then down, over the conversation.
         let (x, y) = (app.messages.area.x + 5, app.messages.area.y + 5);
         for _ in 0..16 {
@@ -12774,23 +12787,23 @@ mod tests {
         }
         drawn(&mut app);
         let shown = on_screen(&app.messages);
-        assert_eq!(app.messages.selected.as_ref(), shown.last(), "the wheel up: the bottom one");
+        assert_eq!(app.messages.selected(), shown.last(), "the wheel up: the bottom one");
         for _ in 0..16 {
             wheel(&mut app, true, x, y);
         }
         drawn(&mut app);
         let shown = on_screen(&app.messages);
-        assert_eq!(app.messages.selected.as_ref(), shown.first(), "the wheel down: the top one");
+        assert_eq!(app.messages.selected(), shown.first(), "the wheel down: the top one");
         go(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
         drawn(&mut app);
-        assert!(on_screen(&app.messages).contains(app.messages.selected.as_ref().unwrap()), "k from there: on screen");
-        // Ctrl+U / Ctrl+D move it too (as before).
+        assert!(on_screen(&app.messages).contains(app.messages.selected().unwrap()), "k from there: on screen");
+        // Ctrl+U / Ctrl+D: half a view, the selection on screen.
         go(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
         drawn(&mut app);
-        assert!(on_screen(&app.messages).contains(app.messages.selected.as_ref().unwrap()), "Ctrl+U");
+        assert!(on_screen(&app.messages).contains(app.messages.selected().unwrap()), "Ctrl+U");
         go(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
         drawn(&mut app);
-        assert!(on_screen(&app.messages).contains(app.messages.selected.as_ref().unwrap()), "Ctrl+D");
+        assert!(on_screen(&app.messages).contains(app.messages.selected().unwrap()), "Ctrl+D");
         // None of that was a step: back is C2, forward C1.
         go(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
         assert_eq!(app.current.as_deref(), Some("C2"), "one step back: where you came from");
@@ -12806,30 +12819,30 @@ mod tests {
         go(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
         drawn(&mut app);
         let shown = on_screen(&app.thread_pane);
-        assert_eq!(app.thread_pane.selected.as_ref(), shown.last(), "the thread, PgUp: the bottom one");
+        assert_eq!(app.thread_pane.selected(), shown.last(), "the thread, PgUp: the bottom one");
         go(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
         drawn(&mut app);
-        assert_eq!((app.thread_pane.selected.as_ref(), on_screen(&app.thread_pane)), (shown.get(shown.len() - 2), shown.clone()), "k from there");
+        assert_eq!((app.thread_pane.selected(), on_screen(&app.thread_pane)), (shown.get(shown.len() - 2), shown.clone()), "k from there");
         let (x, y) = (app.thread_pane.area.x + 5, app.thread_pane.area.y + 5);
         // A little: the selection still on screen stays.
-        let kept = app.thread_pane.selected.clone();
+        let kept = app.thread_pane.selected().cloned();
         wheel(&mut app, true, x, y);
         drawn(&mut app);
-        assert_eq!(app.thread_pane.selected, kept, "the thread, still on screen: kept");
+        assert_eq!(app.thread_pane.selected().cloned(), kept, "the thread, still on screen: kept");
         for _ in 0..15 {
             wheel(&mut app, false, x, y);
         }
         drawn(&mut app);
-        assert_eq!(app.thread_pane.selected.as_ref(), on_screen(&app.thread_pane).last(), "the thread, the wheel up: the bottom one");
+        assert_eq!(app.thread_pane.selected(), on_screen(&app.thread_pane).last(), "the thread, the wheel up: the bottom one");
         for _ in 0..15 {
             wheel(&mut app, true, x, y);
         }
         drawn(&mut app);
         let shown = on_screen(&app.thread_pane);
-        assert_eq!(app.thread_pane.selected.as_ref(), shown.first(), "the thread, the wheel down: the top one");
+        assert_eq!(app.thread_pane.selected(), shown.first(), "the thread, the wheel down: the top one");
         go(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
         drawn(&mut app);
-        assert_eq!(app.thread_pane.selected.as_ref(), shown.get(1), "j from there");
+        assert_eq!(app.thread_pane.selected(), shown.get(1), "j from there");
     }
 
     #[tokio::test]
@@ -12845,7 +12858,7 @@ mod tests {
         settle(&mut app, true);
         drawn(&mut app);
         go(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
-        assert_eq!((app.thread_pane.selected.clone(), app.messages.selected.clone()), (Some(reply_ts(20)), Some(top_ts(1))));
+        assert_eq!((app.thread_pane.selected().cloned(), app.messages.selected().cloned()), (Some(reply_ts(20)), Some(top_ts(1))));
         drawn(&mut app);
         assert!(on_screen(&app.messages).contains(&top_ts(1)), "the parent on screen beside the thread, unfocused");
         assert!(on_screen(&app.thread_pane).contains(&reply_ts(20)));
@@ -12946,7 +12959,7 @@ mod tests {
             go(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
         }
         drawn(&mut app);
-        let parent = app.messages.selected.clone().unwrap();
+        let parent = app.messages.selected().cloned().unwrap();
         let root = messages.iter().find(|x| x.ts == parent).unwrap().clone();
         let reply = Message { ts: format!("{}1", &parent[..parent.len() - 1]), text: "a reply".into(), ..root.clone() };
         app.ws.threads.insert(super::super::state::thread_key("C1", &parent), super::super::state::Timeline { messages: vec![root, reply], loaded: true, ..Default::default() });
@@ -12960,13 +12973,13 @@ mod tests {
             drawn(&mut app);
         }
         assert!(drawn(&mut app).iter().any(|l| l.contains("a brand new arrival 29")), "the new messages show");
-        assert_eq!(app.messages.selected.as_ref(), Some(&parent), "the parent still selected");
+        assert_eq!(app.messages.selected(), Some(&parent), "the parent still selected");
         // The thread closed: still at the newest, the parent still selected.
         go(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         drawn(&mut app);
         arrives(&mut app, "1900000100.000000", "a second arrival");
         assert!(drawn(&mut app).iter().any(|l| l.contains("a second arrival")));
-        assert_eq!(app.messages.selected.as_ref(), Some(&parent));
+        assert_eq!(app.messages.selected(), Some(&parent));
     }
 
     /// C1 at its newest, the top message on screen clicked (the view still following), then a message arriving: the
@@ -12985,7 +12998,7 @@ mod tests {
         click(&mut app, a.x + 3, y);
         settle(&mut app, true);
         drawn(&mut app);
-        assert_eq!(app.messages.selected.as_ref(), Some(&first), "clicked");
+        assert_eq!(app.messages.selected(), Some(&first), "clicked");
         arrives(&mut app, "1900000000.000000", "one arrival");
         drawn(&mut app);
         assert!(!on_screen(&app.messages).contains(&first), "pushed off the top");
@@ -13075,14 +13088,14 @@ mod tests {
         settle(&mut app, true);
         let history = steps(&app);
         // The conversation: the parent's pill adds yours, and selects it as a click on it does.
-        app.messages.selected = Some(top_ts(2));
+        app.messages.select(Some(top_ts(2)));
         let (x, y) = cell_in(&mut app, "👀", |a| a.messages.area);
         click(&mut app, x, y);
         let req = asked_for(&mut asked, "reactions.add").await;
         answered(&mut app, &mut net).await;
         assert!(req.contains("channel=C1") && req.contains(&format!("timestamp={}", top_ts(1))) && req.contains("name=eyes"), "{req}");
         assert_eq!(reacted(&app, &top_ts(1), "eyes"), (vec!["U2".to_string(), "U0".to_string()], 2), "shown at once");
-        assert_eq!((app.messages.selected.clone(), app.focus), (Some(top_ts(1)), Focus::Messages), "the message clicked selected");
+        assert_eq!((app.messages.selected().cloned(), app.focus), (Some(top_ts(1)), Focus::Messages), "the message clicked selected");
         // Again: yours taken off.
         let (x, y) = cell_in(&mut app, "👀", |a| a.messages.area);
         click(&mut app, x + 2, y);
@@ -13111,7 +13124,7 @@ mod tests {
         answered(&mut app, &mut net).await;
         assert!(req.contains(&format!("timestamp={}", reply_ts(1))) && req.contains("name=tada"), "{req}");
         assert_eq!(reacted(&app, &reply_ts(1), "tada"), (vec!["U2".to_string()], 1));
-        assert_eq!((app.thread_pane.selected.clone(), app.focus), (Some(reply_ts(1)), Focus::Thread));
+        assert_eq!((app.thread_pane.selected().cloned(), app.focus), (Some(reply_ts(1)), Focus::Thread));
         click(&mut app, x + 5, y);
         assert_eq!(reacted(&app, &reply_ts(1), "tada"), (vec!["U2".to_string()], 1), "beside a pill in the thread pane");
         let (x, y) = cell_in(&mut app, "🎉", |a| a.thread_pane.area);
@@ -13384,7 +13397,7 @@ mod tests {
         let (mut app, _net) = with_channels(&["C1", "C2"]);
         long_c1(&mut app, 120, 0);
         app.focus = super::Focus::Messages;
-        app.messages.selected = Some(top_ts(10));
+        app.messages.select(Some(top_ts(10)));
         settle(&mut app, false);
         drawn(&mut app);
         app.jump_to("C2");
@@ -13408,13 +13421,13 @@ mod tests {
         go(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
         go(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
         drawn(&mut app);
-        let picked = app.messages.selected.clone();
+        let picked = app.messages.selected().cloned();
         assert!(picked.is_some() && app.seeking.is_none(), "the seek given up");
         // The older page that was on its way comes: the selection stays on what you picked, nothing said.
         super::handle_net(&mut app, super::Net::History { channel: "C1".into(), page: page(1, 70, false), older: true });
         settle(&mut app, false);
         drawn(&mut app);
-        assert_eq!(app.messages.selected, picked);
+        assert_eq!(app.messages.selected().cloned(), picked);
         assert_ne!(app.status, super::super::i18n::tr(super::HISTORY_GONE));
     }
 
@@ -13529,7 +13542,7 @@ mod tests {
         assert!(!app.ws.timelines["C1"].loading);
         new_line_above(&drawn(&mut app), 73);
         new_line_above(&drawn(&mut app), 73);
-        assert_eq!(app.messages.selected, Some(top_ts(73)), "the first new message selected");
+        assert_eq!(app.messages.selected().cloned(), Some(top_ts(73)), "the first new message selected");
     }
 
     #[tokio::test]
@@ -13546,7 +13559,7 @@ mod tests {
         settle(&mut app, false);
         c1_page(&mut app, page(71, 120, true), false);
         drawn(&mut app);
-        assert_eq!(app.messages.selected, Some(top_ts(120)), "landed on the newest");
+        assert_eq!(app.messages.selected().cloned(), Some(top_ts(120)), "landed on the newest");
         // Message 121 comes live while the page before is on its way.
         app.ws.timelines.get_mut("C1").unwrap().upsert(all[120].clone());
         drawn(&mut app);
@@ -13590,9 +13603,10 @@ mod tests {
         app.open_hit_from(Hit { channel: "C1".into(), ts: top_ts(121), ..Default::default() }, true);
         assert!(app.ws.timelines["C1"].loading, "the newest page asked for again");
         c1_page(&mut app, page(72, 121, true), false);
-        assert_eq!(app.messages.selected, Some(top_ts(121)));
+        assert_eq!(app.messages.selected().cloned(), Some(top_ts(121)));
         assert!(!app.ws.timelines["C1"].has_more, "the start is still loaded");
-        app.messages.select(Some(top_ts(1)));
+        // (Home: up to the start of the conversation.)
+        app.messages.push(super::super::viewport::Intent::Edge(super::super::viewport::Edge::Top));
         let shown = drawn(&mut app);
         let note = super::super::i18n::tr(super::super::messages::MORE_NEW_ABOVE).into_owned();
         assert!(!shown.iter().any(|l| l.contains(&note)), "{}", shown.join("\n"));
@@ -13639,7 +13653,7 @@ mod tests {
         settle(&mut app, true);
         assert_eq!(app.current.as_deref(), Some("C1"));
         c1_page(&mut app, page(71, 120, true), false);
-        assert_eq!(app.messages.selected, Some(top_ts(120)));
+        assert_eq!(app.messages.selected().cloned(), Some(top_ts(120)));
         let note = super::super::i18n::tr(super::super::messages::MORE_NEW_ABOVE).into_owned();
         for _ in 0..2 {
             let shown = drawn(&mut app);
@@ -13648,7 +13662,7 @@ mod tests {
         // The note still stands at the top of what is loaded.
         app.messages.select(Some(top_ts(71)));
         drawn(&mut app);
-        app.messages.scroll_up(5);
+        app.messages.push(super::super::viewport::Intent::Lines(-5));
         let shown = drawn(&mut app);
         assert!(shown.iter().any(|l| l.contains(&note)), "{}", shown.join("\n"));
     }
@@ -13664,9 +13678,9 @@ mod tests {
         app.menu = None;
         c1_page(&mut app, page(21, 70, true), true);
         assert!(!app.ws.timelines["C1"].loading, "given up: no further page");
-        assert!(app.seeking.is_none() && !app.messages.jump_to_new);
+        assert!(app.seeking.is_none() && !app.messages.untouched());
         drawn(&mut app);
-        assert_eq!(app.messages.selected, Some(top_ts(118)), "the message picked stays selected");
+        assert_eq!(app.messages.selected().cloned(), Some(top_ts(118)), "the message picked stays selected");
     }
 
     #[tokio::test]
@@ -13681,7 +13695,7 @@ mod tests {
             } else {
                 send(&mut app, "hi");
             }
-            assert!(app.seeking.is_none() && !app.messages.jump_to_new, "thread {thread}: given up at once");
+            assert!(app.seeking.is_none() && !app.messages.untouched(), "thread {thread}: given up at once");
             assert_eq!(app.status, "", "thread {thread}: its note gone");
             c1_page(&mut app, page(21, 70, true), true);
             assert!(!app.ws.timelines["C1"].loading, "thread {thread}: no further page");
@@ -13709,7 +13723,7 @@ mod tests {
         app.load_history("C1", true);
         c1_page(&mut app, page(51, 100, true), true);
         assert!(!app.ws.timelines["C1"].loading);
-        app.messages.scroll_up(10_000);
+        app.messages.push(super::super::viewport::Intent::Lines(-10_000));
         assert!(drawn(&mut app).iter().any(|l| l.contains(&note)));
         app.load_history("C1", true);
         c1_page(&mut app, page(1, 50, false), true);
@@ -13755,17 +13769,19 @@ mod tests {
         app.focus = super::Focus::Messages;
         // (The first `k` lands on the newest, as landing on the messages does; the second moves.)
         go(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        drawn(&mut app);
         go(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
-        let picked = app.messages.selected.clone();
+        drawn(&mut app);
+        let picked = app.messages.selected().cloned();
         assert_ne!(picked, Some(top_ts(120)));
         assert!(picked.is_some());
         c1_page(&mut app, page(21, 70, true), true);
         assert!(!app.ws.timelines["C1"].loading, "given up: no further page");
         assert!(app.seeking.is_none());
         assert_eq!(app.status, "");
-        assert!(!app.messages.jump_to_new, "the view stays yours");
+        assert!(!app.messages.untouched(), "the view stays yours");
         drawn(&mut app);
-        assert_eq!(app.messages.selected, picked);
+        assert_eq!(app.messages.selected().cloned(), picked);
     }
 
     /// `c` (no Ctrl/Alt), as the terminal sends it, through the whole key path (sequences held).

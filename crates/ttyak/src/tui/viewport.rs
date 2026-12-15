@@ -334,7 +334,14 @@ impl<K: Clone + PartialEq> Viewport<K> {
                 Intent::JumpNew => {
                     if let Some(line) = l.new_line() {
                         self.set_top(l, line);
-                        self.follow(l, line as isize - top as isize);
+                        // A focus the jump leaves off the view goes to the first item under the line (the first new
+                        // one: where you read on), not to the item nearest the edge it left by.
+                        let top = self.target_line(l);
+                        let shows = |f: &K| l.span(f).is_some_and(|s| visible(&s, top, l.height()) > 0);
+                        let off = self.focus.as_ref().is_some_and(|f| !shows(f));
+                        if off && let Some(first) = self.on_view(l, top).first() {
+                            self.focus = Some(first.clone());
+                        }
                     }
                 }
                 Intent::Toggle(k) => {
@@ -1005,13 +1012,29 @@ mod tests {
         let mut l = Fake::new(&[5; 10], 12);
         l.new_line = Some(20);
         let mut v = placed(&l, true, 47, Some(9));
-        assert_eq!(press(&mut v, &l, Intent::JumpNew), (20, Some(4)), "the focus follows onto the view");
+        assert_eq!(press(&mut v, &l, Intent::JumpNew), (20, Some(3)), "the focus to the first item that shows enough");
         l.new_line = Some(55);
         let mut v = placed(&l, true, 0, Some(0));
         assert_eq!(press(&mut v, &l, Intent::JumpNew).0, 47, "as far as the view goes");
         l.new_line = None;
         let mut v = placed(&l, true, 0, Some(0));
         assert_eq!(press(&mut v, &l, Intent::JumpNew), (0, Some(0)), "no line: nothing");
+    }
+
+    #[test]
+    fn jump_new_takes_a_focus_it_leaves_to_the_first_item_under_the_line() {
+        // The line in the gap above item 4 (24..29); the view 12 rows, at the end, the newest focused (the message
+        // pane landed on it): the jump leaves it below, and the focus goes to the first new item, where you read on.
+        let mut l = Fake::new(&[5; 10], 12);
+        l.new_line = Some(23);
+        let mut v = placed(&l, true, 47, Some(9));
+        assert_eq!(press(&mut v, &l, Intent::JumpNew), (23, Some(4)), "the first item under the line");
+        // A focus the jump keeps on the view stays.
+        let mut v = placed(&l, true, 21, Some(5));
+        assert_eq!(press(&mut v, &l, Intent::JumpNew), (23, Some(5)), "still on the view: kept");
+        // None stays none.
+        let mut v = placed(&l, true, 47, None);
+        assert_eq!(press(&mut v, &l, Intent::JumpNew), (23, None));
     }
 
     #[test]
