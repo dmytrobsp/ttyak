@@ -531,7 +531,7 @@ actions! {
         Bottom "bottom" "last conversation" "bottom" "🔚" ["end", "G"]
         HalfPageUp "half_page_up" "half a page up" "half page up" "⏫" ["ctrl+u"]
         HalfPageDown "half_page_down" "half a page down" "half page down" "⏬" ["ctrl+d"]
-        Open "open" "type in the conversation; on a header: fold / unfold; Threads / Activity / Huddles: open it" "open" "📂" ["enter"]
+        Open "open" "read the conversation (its messages take the focus); on a header: fold / unfold; Threads / Activity / Huddles: open it" "open" "📂" ["enter"]
         Type "type" "type in the conversation" "type" "💬" ["i"]
         Star "star" "star / unstar" "star" "⭐" ["<leader> s"]
         MoveToSection "move_to_section" "move to a section (or a new one)" "move" "📦" ["<leader> m"]

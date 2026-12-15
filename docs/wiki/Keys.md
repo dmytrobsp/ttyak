@@ -48,7 +48,8 @@ is `Space c x`; typed text stays as typed ([Keyboard layouts](Rebinding-keys#key
 | Alt+1 … Alt+9 · `␣w1` … `␣w9` | the profile's workspace 1 … 9 |
 | Ctrl+Q | quit |
 | Enter (on a message) · `␣t` | open its thread |
-| Enter · `i` (sidebar) | type in the conversation |
+| Enter (sidebar) | read the conversation: its messages take the focus, the newest selected (Enter on a section header folds it) |
+| `i` (sidebar) | type in the conversation |
 | `i` (messages, thread) | type (in a thread: reply) |
 | Esc | leave the composer · close the thread or a dialog · back from the Threads / Activity / Huddles view (also `q` there) |
 | mouse | [below](#the-mouse) |
