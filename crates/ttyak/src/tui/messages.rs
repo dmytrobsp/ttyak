@@ -3904,6 +3904,6 @@ mod tests {
         assert!(d.pane.toggle(at(29)));
         let rows = d.draw();
         assert_eq!(row_of(&rows, "line 01"), Some(top), "the top stays on its row");
-        assert!(row_of(&rows, "line 13").is_some() || d.pane.rows.contains(&Some(at(29))));
+        assert!(row_of(&rows, "line 13").is_some() && row_of(&rows, "more lines").is_none(), "expanded: the hidden lines show, the note is gone");
     }
 }
