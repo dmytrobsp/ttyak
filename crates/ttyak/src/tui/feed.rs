@@ -479,10 +479,20 @@ mod tests {
         assert!(!text.iter().any(|l| l.contains("line 30")));
         assert!(text.iter().any(|l| l.contains("reply 1")), "the reply follows");
         // The note is italic in the accent colour (as the collapse notes), never dim.
-        let note = &lines[*root.last().unwrap()];
-        let pal = crate::tui::theme::p();
-        let span = note.spans.iter().find(|s| s.content.contains("more")).expect("the note");
-        assert!(span.style.fg == Some(pal.accent) && span.style.add_modifier.contains(ratatui::style::Modifier::ITALIC), "{note:?}");
+        // On every built-in theme, as drawn on an unselected row and on the selected one (`on_selection_in`).
+        for pal in crate::tui::theme::ALL {
+            crate::tui::theme::with_palette(pal, || {
+                let mut e = entry(1, 0);
+                e.root.text = (1..=30).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+                let (lines, owners, _) = layout(&Here::alone(&ws), &[e], 60, 3);
+                let at = (0..owners.len()).filter(|&n| owners[n].as_ref().is_some_and(|(_, ts)| ts == "1729440000.000100")).last().unwrap();
+                for row in [lines[at].clone(), crate::tui::theme::on_selection_in(lines[at].clone(), &pal)] {
+                    let span = row.spans.iter().find(|s| s.content.contains("more")).expect("the note");
+                    assert!(span.style.fg == Some(pal.accent) && span.style.add_modifier.contains(ratatui::style::Modifier::ITALIC), "{}: {row:?}", pal.name);
+                    assert_ne!(span.style.fg, row.style.bg, "{}: readable on its row", pal.name);
+                }
+            });
+        }
     }
 
     #[test]

@@ -1485,9 +1485,7 @@ impl App {
             Action::Open => {
                 self.focus = Focus::Messages;
                 let newest = self.current.as_ref().and_then(|c| self.ws.timelines.get(c)).and_then(|t| super::messages::shown_messages(t, false).last()).map(|m| m.ts.clone());
-                if let Some(ts) = newest.filter(|_| self.messages.selected().is_none()) {
-                    self.messages.pick(ts);
-                }
+                self.messages.select_newest_if_following(newest);
             }
             Action::Type => self.focus = Focus::Composer,
             // The selected conversation is the current one.
@@ -14386,6 +14384,50 @@ mod tests {
         new_line_above(&drawn(&mut app), 73);
         new_line_above(&drawn(&mut app), 73);
         assert_eq!(app.messages.selected().cloned(), Some(top_ts(73)), "the first new message selected");
+    }
+
+    #[tokio::test]
+    async fn enter_on_an_unread_conversation_keeps_the_jump_to_new() {
+        let (mut app, _net) = with_channels(&["C2", "C1"]);
+        long_c1(&mut app, 120, 0);
+        let all = app.ws.timelines.remove("C1").unwrap().messages;
+        app.ws.conversations.get_mut("C1").unwrap().last_read = Some(top_ts(72));
+        app.ws.unread.insert("C1".into(), super::super::state::Unread { has_unreads: true, mentions: 0 });
+        let page = |from: usize, to: usize, has_more: bool| slack_core::types::HistoryPage { messages: all[from - 1..to].iter().rev().cloned().collect(), has_more, ..Default::default() };
+        app.start = Some(("C1".into(), None));
+        app.jump_to("C1");
+        app.focus = super::Focus::Sidebar;
+        settle(&mut app, false);
+        c1_page(&mut app, page(71, 120, true), false);
+        // Enter on the conversation (the sidebar had it open): before anything was drawn.
+        go(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.focus, super::Focus::Messages);
+        new_line_above(&drawn(&mut app), 73);
+        assert_ne!(app.messages.selected().cloned(), Some(top_ts(120)), "not the newest, which is off the view");
+        // The first key picks on the view and reads on from the new line.
+        go(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        let screen = drawn(&mut app);
+        let selected = app.messages.selected().cloned().expect("a message selected");
+        assert!(on_screen(&app.messages).contains(&selected), "on screen");
+        assert!(screen.iter().any(|r| r.contains(" new ") || r.contains("— new —")), "the new line stays: {screen:?}");
+    }
+
+    #[tokio::test]
+    async fn enter_while_the_history_is_on_its_way_selects_what_the_jump_lands_on() {
+        let (mut app, _net) = with_channels(&["C2", "C1"]);
+        long_c1(&mut app, 120, 0);
+        let all = app.ws.timelines.remove("C1").unwrap().messages;
+        app.ws.conversations.get_mut("C1").unwrap().last_read = Some(top_ts(72));
+        app.ws.unread.insert("C1".into(), super::super::state::Unread { has_unreads: true, mentions: 0 });
+        let page = |from: usize, to: usize, has_more: bool| slack_core::types::HistoryPage { messages: all[from - 1..to].iter().rev().cloned().collect(), has_more, ..Default::default() };
+        app.start = Some(("C1".into(), None));
+        app.jump_to("C1");
+        app.focus = super::Focus::Sidebar;
+        settle(&mut app, false);
+        go(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        c1_page(&mut app, page(71, 120, true), false);
+        new_line_above(&drawn(&mut app), 73);
+        assert_eq!(app.messages.selected().cloned(), Some(top_ts(73)));
     }
 
     #[tokio::test]

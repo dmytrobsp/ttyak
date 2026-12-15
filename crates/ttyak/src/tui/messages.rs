@@ -349,7 +349,7 @@ fn note_style() -> Style {
     Style::default().fg(super::theme::p().accent).add_modifier(Modifier::ITALIC)
 }
 
-/// The note under a cut message: `hidden` lines left, dim, clipped to `width`.
+/// The note under a cut message: `hidden` lines left, italic in the accent colour, clipped to `width`.
 fn collapse_note(hidden: usize, key: &str, width: usize) -> Line<'static> {
     let word = match (hidden == 1, key.is_empty()) {
         (true, false) => COLLAPSED_ONE,
@@ -496,6 +496,16 @@ impl MessagePane {
                 self.waiting = None;
                 self.view.set_focus(None);
             }
+        }
+    }
+
+    /// The pane takes the focus with no selection yet: the newest message is selected when the view follows it and no
+    /// move waits to be resolved (a jump to the "— new —" line, a message to reveal gives the focus itself, once it
+    /// lands); else nothing, and the first key picks on the view. Never moves the view.
+    pub fn select_newest_if_following(&mut self, newest: Option<String>) {
+        let waits = !self.pending.is_empty() || self.waiting.is_some();
+        if let Some(ts) = newest.filter(|_| self.selected().is_none() && !waits && self.view.target() == &Pos::Following) {
+            self.pick(ts);
         }
     }
 
@@ -997,7 +1007,7 @@ pub fn match_under_cut(here: &Here, m: &Message, pane_width: u16, query: &str) -
 /// The most lines of an expanded snippet shown in place (the viewer shows the rest).
 const SNIPPET_EXPANDED: usize = 500;
 
-/// "+N more lines · ␣o to view" under a snippet's lines, dim, clipped.
+/// "+N more lines · ␣o to view" under a snippet's lines, italic in the accent colour, clipped.
 fn more_lines_note(more: u64, open_key: &str, width: usize) -> Line<'static> {
     let view = if open_key.is_empty() { String::new() } else { format!(" · {open_key} to view") };
     let note = Span::styled(format!("+{more} more line{}{view}", if more == 1 { "" } else { "s" }), note_style());
