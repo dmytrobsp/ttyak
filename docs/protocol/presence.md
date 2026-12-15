@@ -108,12 +108,13 @@ Labels: OBSERVED (seen in code or docs), INFERRED.
    `typing`/`user_typing` frame went out in the last 19 s, as the client does (cosmetic).
 2. **Once right after Slack's `hello`** (each connect and reconnect), then on the timer — a reconnect after a long
    network drop may have let the user go away.
-3. **Not while manually away**: skip when the self user's manual presence is `away` (from `manual_presence_change`,
-   and at start from the self member's `manual_presence` field — the client reads it off the member object; INFERRED
-   that ttyak's boot/`users.info` answer carries it, else `users.getPresence` → `manual_away`). ttyak today folds manual and automatic presence into one bool
-   (`ws.presence`); a separate `manual_away` flag is needed, so that an *auto*-away (`presence_change away` for
-   self) does not stop the tickles — that is exactly the state they must get out of. `/away` must stay away; `/active`
-   (`users.setPresence auto`) clears the flag and the next tick (send one at once) makes the dot green.
+3. **Not while manually away**: skip when the self user's manual presence is `away` (from `manual_presence_change`, and
+   at start from the self member's `manual_presence` field — the client reads it off the member object; INFERRED that
+   ttyak's boot/`users.info` answer carries it, else `users.getPresence` → `manual_away`). ttyak today folds manual and
+   automatic presence into one bool (`ws.presence`); a separate `manual_away` flag is needed, so that an *auto*-away
+   (`presence_change away` for self) does not stop the tickles — that is exactly the state they must get out of.
+   `/away` must stay away; `/active` (`users.setPresence auto`) clears the flag and the next tick (send one at once)
+   makes the dot green.
 4. **DND**: no effect. The client's gate ignores DND; presence and DND are separate.
 5. **No `users.setActive`, no periodic `users.setPresence auto`** (that would clear a manual away the user set
    elsewhere).
