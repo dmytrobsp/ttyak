@@ -4273,7 +4273,10 @@ impl App {
         // Backspace goes back a key, unless the sequence binds it (`^␣ Backspace` clears the box).
         let bound = k.code == crossterm::event::KeyCode::Backspace && k.modifiers.is_empty() && !super::which_key::backspace_goes_back(&self.keys, &self.active_contexts(), mode, self.pending.keys());
         let candidates = self.candidates(k);
-        if !bound && super::which_key::handle_key(&mut self.pending, self.which_key.as_mut(), &candidates) {
+        // The typed key first: a user's own `<leader> ctrl+в` is no page turn.
+        let typed_binds = candidates.len() > 1 && self.keys.press(&self.active_contexts(), mode, self.pending.keys(), typed).0 != Resolved::None;
+        let paging = if typed_binds { &candidates[..1] } else { &candidates[..] };
+        if !bound && super::which_key::handle_key(&mut self.pending, self.which_key.as_mut(), paging) {
             self.clear_note();
             self.pending_since = Some(std::time::Instant::now());
             return true;
@@ -5857,20 +5860,24 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
     }
     match ev {
         Event::Key(k) if k.kind != KeyEventKind::Release && app.menu.is_some() => {
-            let (action, candidates) = (app.action_in(Context::Menu, &k), app.candidates(k));
+            // Each key the press stands for in turn, as typed first (a user's item key `й` before the menu's `q` it is
+            // by position): the menu's own action, else an item's own key (`r` for the `␣r` shown beside it).
+            let Some(m) = app.menu.as_ref() else { return true };
+            let choice = app.candidates(k).into_iter().find_map(|key| match app.keys.resolve(&[Context::Menu], app.mode(), app.pending.keys(), key) {
+                Resolved::Action(_, action) => Some(Ok(action)),
+                _ => m.item_for_key(&[key]).and_then(|item| m.items.iter().position(|i| i.0 == item)).map(Err),
+            });
             let Some(m) = app.menu.as_mut() else { return true };
-            match action {
-                Some(Action::Up) => m.move_by(-1),
-                Some(Action::Down) => m.move_by(1),
-                Some(Action::Open) => app.run_menu(),
-                Some(Action::Close) => app.menu = None,
-                // An item's own key runs it (`r` for the `␣r` shown beside it).
-                _ => {
-                    if let Some(n) = m.item_for_key(&candidates).and_then(|item| m.items.iter().position(|i| i.0 == item)) {
-                        m.selected = n;
-                        app.run_menu();
-                    }
+            match choice {
+                Some(Ok(Action::Up)) => m.move_by(-1),
+                Some(Ok(Action::Down)) => m.move_by(1),
+                Some(Ok(Action::Open)) => app.run_menu(),
+                Some(Ok(Action::Close)) => app.menu = None,
+                Some(Err(n)) => {
+                    m.selected = n;
+                    app.run_menu();
                 }
+                _ => {}
             }
         }
         // The reaction picker: a click on an emoji reacts with it, a click outside closes it.
@@ -13880,5 +13887,42 @@ mod tests {
         app.focus = Focus::Messages;
         let altgr = KeyEvent::new(KeyCode::Char('ґ'), KeyModifiers::CONTROL | KeyModifiers::ALT).with_base_layout_code(Some(KeyCode::Char('u')), false);
         assert_eq!(app.candidates(&altgr).len(), if cfg!(windows) { 1 } else { 2 });
+    }
+
+    #[tokio::test]
+    async fn a_menu_item_on_a_cyrillic_key_beats_the_menus_translated_close() {
+        // The typed key first: a user's item key `й` runs its item, though `й` is `q` (close) by position.
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, _net) = with_channels(&["C1"]);
+        app.keys = super::Keymap::load("[sidebar]\ndetails = \"<leader> й\"\n").0;
+        let all = super::super::menu::Offers { own: false, open: false, save: false, text: false, reply: false };
+        app.menu = Some(super::super::menu::Menu::new(super::super::menu::Target::Conversation, (70, 20), &app.keys, all, true, false, false));
+        assert!(super::handle_event(&mut app, Event::Key(KeyEvent::new(KeyCode::Char('й'), KeyModifiers::NONE))));
+        assert!(app.menu.is_none() && app.details.is_some(), "the details item ran");
+        // Without the user's key, `й` is the menu's `q`: close.
+        app.details = None;
+        app.keys = super::Keymap::load("").0;
+        app.menu = Some(super::super::menu::Menu::new(super::super::menu::Target::Conversation, (70, 20), &app.keys, all, true, false, false));
+        assert!(super::handle_event(&mut app, Event::Key(KeyEvent::new(KeyCode::Char('й'), KeyModifiers::NONE))));
+        assert!(app.menu.is_none() && app.details.is_none(), "closed");
+    }
+
+    #[tokio::test]
+    async fn which_key_pages_on_a_translated_ctrl_d_unless_the_typed_key_is_bound() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let ctrl_v = || Event::Key(KeyEvent::new(KeyCode::Char('в'), KeyModifiers::CONTROL));
+        // Ctrl+в is Ctrl+d: the open panel pages.
+        let (mut app, _net) = with_channels(&["C1"]);
+        type_key(&mut app, ' ');
+        app.which_key = Some(Default::default());
+        assert!(super::handle_terminal(&mut app, ctrl_v()));
+        assert_eq!(app.which_key.as_ref().map(|p| p.page), Some(1));
+        // A user's `<leader> ctrl+в`: the typed key wins, the action runs.
+        let (mut app, _net) = with_channels(&["C1"]);
+        app.keys = super::Keymap::load("[global]\nsearch = \"<leader> ctrl+в\"\n").0;
+        type_key(&mut app, ' ');
+        app.which_key = Some(Default::default());
+        assert!(super::handle_terminal(&mut app, ctrl_v()));
+        assert!(app.search.is_some(), "search opened, no paging");
     }
 }
