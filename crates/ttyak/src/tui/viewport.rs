@@ -114,6 +114,12 @@ pub trait Layout<K> {
     fn new_line(&self) -> Option<usize> {
         None
     }
+    /// Lines just above `item` that go with it (a day's or a section's header, a thread's channel line): a move that
+    /// brings the item's first line to the view's top brings them too. They belong to no item otherwise (a focus never
+    /// rests on them).
+    fn lead(&self, _item: &K) -> usize {
+        0
+    }
     /// Items exist above the first laid out (not built, or not loaded yet).
     fn more_above(&self) -> bool {
         false
@@ -201,9 +207,11 @@ pub struct Viewport<K> {
     lens: Vec<(K, usize)>,
     /// The last resolve reached an end of the build with more beyond it.
     more: Option<Edge>,
-    /// The focus and the row of the view its first line was on, at the last resolve or frame, when any of it showed:
-    /// a re-wrap that would put it off the view keeps that row instead.
+    /// The focus and the row of the view its first line was on, at the last resolve or frame, when any of it showed
+    /// (`keep_focus_row` puts it back there); and the item [`keep_row`](Viewport::keep_row) asks to keep on its row
+    /// through a content change.
     focus_row: Option<(K, isize)>,
+    keep: Option<K>,
 }
 
 impl<K: Clone + PartialEq> Viewport<K> {
@@ -223,6 +231,7 @@ impl<K: Clone + PartialEq> Viewport<K> {
             lens: Vec::new(),
             more: None,
             focus_row: None,
+            keep: None,
         }
     }
 
@@ -267,6 +276,12 @@ impl<K: Clone + PartialEq> Viewport<K> {
         self.more
     }
 
+    /// Keep `item` (the focus) on the row it had, through the layout change resolved next: a list's content changed above
+    /// it while it showed. Resolved once, with the `Relayout` it goes with; nothing when `item` did not show.
+    pub fn keep_row(&mut self, item: K) {
+        self.keep = Some(item);
+    }
+
     /// The target's top line in `l` (where the view will rest). While the target's item is not laid out (a
     /// `Relayout` not resolved yet), the top line of the last resolve or frame.
     pub fn target_line(&self, l: &impl Layout<K>) -> usize {
@@ -295,6 +310,11 @@ impl<K: Clone + PartialEq> Viewport<K> {
         self.more = None;
         if self.intents.iter().any(|i| matches!(i, Intent::Relayout { .. })) {
             self.repair(l);
+        }
+        // The content changed around the focus (a list asked to keep it, `keep_row`): back on its row, before any intent
+        // of this batch moves the view.
+        if self.keep.take().is_some_and(|k| self.focus.as_ref() == Some(&k)) {
+            self.keep_focus_row(l, true);
         }
         // An item toggled since the last draw: the view keeps its top line, by the item and line there (nothing above
         // the item changed), before any intent of this batch moves it.
@@ -360,7 +380,7 @@ impl<K: Clone + PartialEq> Viewport<K> {
                 }
                 Intent::Relayout { rewrap } => {
                     if rewrap {
-                        self.keep_focus_on_view(l);
+                        self.keep_focus_row(l, false);
                         (shown, snapped) = (self.target_line(l) as f64, true);
                     }
                 }
@@ -412,21 +432,27 @@ impl<K: Clone + PartialEq> Viewport<K> {
         }
     }
 
-    /// A re-wrap (the view's width or height changed): the target stays anchored, but a focus that showed and would
-    /// now be off the view keeps the row its first line was on, or the lowest row where enough of it shows on a view
-    /// that got shorter (a thread opened beside a conversation scrolled up leaves the selected message on screen). A
-    /// view at the newest stays there.
-    fn keep_focus_on_view(&mut self, l: &impl Layout<K>) {
+    /// The focus back on the row its first line had at the last resolve or frame (`focus_row`), when any of it showed
+    /// then; a view following the newest stays there. One rule for two causes, which differ only in when it applies:
+    /// - a content change around it, in a list that keeps its selection's row (`always`, from [`keep_row`]): always, and
+    ///   on exactly that row, before the batch's other intents (rows coming in above leave it where you read);
+    /// - a re-wrap (the view's width or height changed: `always` false), when its `Relayout` is taken: only when the
+    ///   target, anchored as it is, would leave the focus off the view, and no lower than lets enough of it show on a
+    ///   view that got shorter (a thread opened beside a conversation scrolled up leaves the selected message on
+    ///   screen).
+    ///
+    /// [`keep_row`]: Viewport::keep_row
+    fn keep_focus_row(&mut self, l: &impl Layout<K>, always: bool) {
         if self.target == Pos::Following {
             return;
         }
         let Some((focus, row)) = self.focus_row.clone().filter(|(k, _)| self.focus.as_ref() == Some(k)) else { return };
         let Some(s) = l.span(&focus) else { return };
-        if visible(&s, self.target_line(l), l.height()) == 0 {
-            // (No lower than lets it show enough on the view as it is now: a shorter one too.)
-            let row = row.min(l.height().saturating_sub(need(&s, l.height())) as isize);
-            self.set_top(l, (s.start as isize - row).max(0) as usize);
+        if !always && visible(&s, self.target_line(l), l.height()) > 0 {
+            return;
         }
+        let row = if always { row } else { row.min(l.height().saturating_sub(need(&s, l.height())) as isize) };
+        self.set_top(l, (s.start as isize - row).max(0) as usize);
     }
 
     /// `item` is now `len` lines, fewer than at the last resolve or frame.
@@ -559,6 +585,8 @@ impl<K: Clone + PartialEq> Viewport<K> {
     /// shorter one) from its `side`. An item not laid out takes the focus; the view stays.
     fn reveal(&mut self, l: &impl Layout<K>, item: K, side: Edge) {
         let span = l.span(&item);
+        // The lines that go with it, when its first line comes to the top.
+        let lead = l.lead(&item);
         // The focus first: it is the place to look for the item at the new edge.
         self.focus = Some(item);
         if let Some(s) = span {
@@ -569,7 +597,9 @@ impl<K: Clone + PartialEq> Viewport<K> {
                 Edge::Bottom => (s.end - need, s.end),
             };
             if from < top {
-                self.set_top(l, from);
+                // (As many as the view has room for beside what it must show of the item.)
+                let lead = if from == s.start { lead.min(h.saturating_sub(to - from)).min(from) } else { 0 };
+                self.set_top(l, from - lead);
             } else if to > top + h {
                 self.set_top(l, to - h);
             }

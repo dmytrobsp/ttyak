@@ -23,7 +23,7 @@ use super::picker::EmojiPicker;
 use super::sidebar::Sidebar;
 use super::state::Workspace;
 use super::terminal::TerminalGuard;
-use super::viewport::Intent;
+use super::viewport::{Edge, Intent};
 
 /// Results of background API calls.
 enum Net {
@@ -2322,13 +2322,13 @@ impl App {
                     Action::Close => self.close_view(),
                     Action::Up => t.move_by(-1),
                     Action::Down => t.move_by(1),
-                    Action::PageUp => t.move_by(-t.page()),
-                    Action::PageDown => t.move_by(t.page()),
-                    Action::Top => t.move_by(isize::MIN / 2),
-                    Action::Bottom => t.move_by(isize::MAX / 2),
-                    // Half of what is on screen, as in the messages.
-                    Action::HalfPageUp => t.move_by(-(t.page() / 2).max(1)),
-                    Action::HalfPageDown => t.move_by((t.page() / 2).max(1)),
+                    // Half a page, the selection staying while it shows, as in the messages.
+                    Action::PageUp | Action::HalfPageUp => t.key(Intent::Half(-1)),
+                    Action::PageDown | Action::HalfPageDown => t.key(Intent::Half(1)),
+                    Action::LineUp => t.key(Intent::Lines(-1)),
+                    Action::LineDown => t.key(Intent::Lines(1)),
+                    Action::Top => t.key(Intent::Edge(Edge::Top)),
+                    Action::Bottom => t.key(Intent::Edge(Edge::Bottom)),
                     Action::Refresh => self.open_view(View::Threads),
                     Action::Open => self.open_thread_item(),
                     // The composer under the feed, replying in the selected message's thread.
@@ -2347,13 +2347,13 @@ impl App {
                     Action::Close => self.close_view(),
                     Action::Up => a.move_by(-1),
                     Action::Down => a.move_by(1),
-                    Action::PageUp => a.move_by(-a.page()),
-                    Action::PageDown => a.move_by(a.page()),
-                    Action::Top => a.move_by(isize::MIN / 2),
-                    Action::Bottom => a.move_by(isize::MAX / 2),
-                    // Half of what is on screen, as in the messages.
-                    Action::HalfPageUp => a.move_by(-(a.page() / 2).max(1)),
-                    Action::HalfPageDown => a.move_by((a.page() / 2).max(1)),
+                    // Half a page, the selection staying while it shows, as in the messages.
+                    Action::PageUp | Action::HalfPageUp => a.key(Intent::Half(-1)),
+                    Action::PageDown | Action::HalfPageDown => a.key(Intent::Half(1)),
+                    Action::LineUp => a.key(Intent::Lines(-1)),
+                    Action::LineDown => a.key(Intent::Lines(1)),
+                    Action::Top => a.key(Intent::Edge(Edge::Top)),
+                    Action::Bottom => a.key(Intent::Edge(Edge::Bottom)),
                     Action::Refresh => self.open_view(View::Activity),
                     Action::Open => self.open_activity_item(),
                     Action::NextTab => {
@@ -2378,13 +2378,13 @@ impl App {
                     Action::Close => self.close_view(),
                     Action::Up => h.move_by(-1),
                     Action::Down => h.move_by(1),
-                    Action::PageUp => h.move_by(-h.page()),
-                    Action::PageDown => h.move_by(h.page()),
-                    Action::Top => h.move_by(isize::MIN / 2),
-                    Action::Bottom => h.move_by(isize::MAX / 2),
-                    // Half of what is on screen, as in the messages.
-                    Action::HalfPageUp => h.move_by(-(h.page() / 2).max(1)),
-                    Action::HalfPageDown => h.move_by((h.page() / 2).max(1)),
+                    // Half a page, the selection staying while it shows, as in the messages.
+                    Action::PageUp | Action::HalfPageUp => h.key(Intent::Half(-1)),
+                    Action::PageDown | Action::HalfPageDown => h.key(Intent::Half(1)),
+                    Action::LineUp => h.key(Intent::Lines(-1)),
+                    Action::LineDown => h.key(Intent::Lines(1)),
+                    Action::Top => h.key(Intent::Edge(Edge::Top)),
+                    Action::Bottom => h.key(Intent::Edge(Edge::Bottom)),
                     Action::Refresh => self.open_view(View::Huddles),
                     Action::Open => self.open_huddle_item(),
                     _ => {}
@@ -3942,8 +3942,9 @@ impl App {
     }
 
     /// The mouse wheel over an open list (Ctrl+K, the section mover, F5, search) moves
-    /// its selection a step, like the keys; in the help and the preferences (one-row entries) it
-    /// goes three rows, as in the message panes. False when none is open.
+    /// its selection a step, like the keys; in the preferences (one-row entries) it goes three rows; the help, the
+    /// snippet view and Details (its lists and About) scroll three lines, as in the message panes. The profile card,
+    /// the picture viewer and the player have nothing to scroll: the wheel does nothing there. False when none is open.
     fn wheel_in_popup(&mut self, down: bool) -> bool {
         let step = if down { 1 } else { -1 };
         // The update screen does not scroll, and nothing under it moves.
@@ -3956,7 +3957,7 @@ impl App {
         } else if let Some(d) = self.save.as_mut() {
             d.move_by(step);
         } else if let Some(help) = self.help.as_mut() {
-            help.scroll_by(3 * step);
+            help.view.push(Intent::Lines(3 * step));
         } else if let Some(p) = self.prefs.as_mut() {
             if let Some(picker) = p.picker.as_mut() {
                 picker.move_by(step);
@@ -3969,11 +3970,19 @@ impl App {
             sw.move_by(step, len);
         } else if let Some(m) = self.mover.as_mut().filter(|m| m.naming.is_none()) {
             m.move_by(step);
+        } else if self.profile.is_some() {
+            // A person's card has nothing to scroll; the next person is too easy to reach by accident (#86).
+        } else if let Some(d) = self.details.as_mut() {
+            d.scroll(3 * step);
         } else if let Some(search) = self.search.as_mut() {
             search.move_by(step);
             if down {
                 self.search_more();
             }
+        } else if let Some(v) = self.snippet.as_mut() {
+            v.view.push(Intent::Lines(3 * step));
+        } else if self.player.is_some() || self.viewer.is_some() {
+            // Nothing to scroll; the next picture is too easy to reach by accident (#86).
         } else {
             return false;
         }
@@ -4748,13 +4757,35 @@ impl App {
 
     /// A view glides: the main loop draws frames (only then: an idle app wakes no more often for it).
     fn gliding(&self) -> bool {
-        self.messages.gliding() || self.thread_pane.gliding()
+        let panes = self.messages.gliding() || self.thread_pane.gliding();
+        let views = self.threads.view.gliding() || self.activity.view.gliding() || self.huddles.view.gliding() || self.sidebar.view.gliding();
+        let popups = self.switcher.as_ref().is_some_and(|s| s.view.gliding())
+            || self.search.as_ref().is_some_and(|s| s.view.gliding())
+            || self.picker.as_ref().is_some_and(|(p, _, _)| p.view.gliding())
+            || self.save.as_ref().is_some_and(|d| d.view.gliding())
+            || self.mover.as_ref().is_some_and(|m| m.view.gliding())
+            || self.menu.as_ref().is_some_and(|m| m.view.gliding())
+            || self.prefs.as_ref().and_then(|p| p.picker.as_ref()).is_some_and(|t| t.view.gliding())
+            || self.prefs.as_ref().is_some_and(|p| p.view.gliding())
+            || self.help.as_ref().is_some_and(|h| h.view.gliding())
+            || self.snippet.as_ref().is_some_and(|v| v.view.gliding())
+            || self.details.as_ref().is_some_and(|d| d.view.gliding() || d.about.gliding());
+        panes || views || popups
     }
 
-    /// The next draw is a glide's frame at `now`: the views draw what they built again, at where their glide is.
+    /// The next draw is a glide's frame at `now`: the panes draw what they built again, at where their glide is; a
+    /// glide in a list or view that is not drawn any more (the main pane shows another, Details another tab) ends
+    /// once its time is up.
     fn glide_frame(&mut self, now: std::time::Instant) {
         self.messages.glide_frame(now);
         self.thread_pane.glide_frame(now);
+        self.threads.view.settle(now);
+        self.activity.view.settle(now);
+        self.huddles.view.settle(now);
+        if let Some(d) = self.details.as_mut() {
+            d.view.settle(now);
+            d.about.settle(now);
+        }
     }
 
     /// Load older history once the view reached the top of what is loaded (a step, a scroll, Home).
@@ -5867,6 +5898,25 @@ fn handle_event(app: &mut App, ev: Event) -> bool {
     keep_going
 }
 
+/// Items half a page moves in a popup's list `rows` rows high (at least one).
+fn half_of(rows: u16) -> isize {
+    (rows as isize / 2).max(1)
+}
+
+/// What a key does in a view of lines with no selection (the help, the snippet view): ↑/↓ and Shift+↑/↓ a line,
+/// Ctrl+D/U and PgUp/PgDn half a view, Home/End to its ends.
+fn line_view_intent(action: Action) -> Option<Intent<usize>> {
+    Some(match action {
+        Action::Up | Action::LineUp => Intent::Lines(-1),
+        Action::Down | Action::LineDown => Intent::Lines(1),
+        Action::PageUp | Action::HalfPageUp => Intent::Half(-1),
+        Action::PageDown | Action::HalfPageDown => Intent::Half(1),
+        Action::Top => Intent::Edge(Edge::Top),
+        Action::Bottom => Intent::Edge(Edge::Bottom),
+        _ => return None,
+    })
+}
+
 /// Input while a dialog is open: the topmost dialog takes every key and click; nothing under
 /// it reacts.
 fn handle_dialog(app: &mut App, ev: &Event) -> bool {
@@ -5902,6 +5952,8 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
             match choice {
                 Some(Ok(Action::Up)) => m.move_by(-1),
                 Some(Ok(Action::Down)) => m.move_by(1),
+                Some(Ok(Action::PageUp)) => m.move_by(-half_of(m.area.height.saturating_sub(2))),
+                Some(Ok(Action::PageDown)) => m.move_by(half_of(m.area.height.saturating_sub(2))),
                 Some(Ok(Action::Open)) => app.run_menu(),
                 Some(Ok(Action::Close)) => app.menu = None,
                 Some(Err(n)) => {
@@ -5960,16 +6012,13 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
             let action = app.action_in(Context::Help, &k);
             let Some(h) = app.help.as_mut() else { return true };
             match action {
-                Some(Action::Up) => h.scroll_by(-1),
-                Some(Action::Down) => h.scroll_by(1),
-                Some(Action::PageUp) => h.scroll_by(-h.page()),
-                Some(Action::PageDown) => h.scroll_by(h.page()),
-                Some(Action::Top) => h.scroll_by(isize::MIN / 2),
-                Some(Action::Bottom) => h.scroll_by(isize::MAX / 2),
-                Some(Action::HalfPageUp) => h.scroll_by(-(h.page() / 2).max(1)),
-                Some(Action::HalfPageDown) => h.scroll_by((h.page() / 2).max(1)),
                 Some(Action::Close) => app.help = None,
-                _ => {}
+                Some(action) => {
+                    if let Some(intent) = line_view_intent(action) {
+                        h.view.push(intent);
+                    }
+                }
+                None => {}
             }
         }
         Event::Key(k) if k.kind != KeyEventKind::Release && app.update_view.is_some() => {
@@ -6035,6 +6084,8 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 Some(Action::Close) => app.prefs = None,
                 Some(Action::Up) => p.move_by(-1, &app.keys),
                 Some(Action::Down) => p.move_by(1, &app.keys),
+                Some(Action::PageUp) => p.move_by(-half_of(p.list.height), &app.keys),
+                Some(Action::PageDown) => p.move_by(half_of(p.list.height), &app.keys),
                 Some(Action::PrevTab) => p.switch_category(-1),
                 Some(Action::NextTab) => p.switch_category(1),
                 Some(Action::Open) => app.change_preference(),
@@ -6105,6 +6156,8 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 (None, Some(Action::Close)) => app.mover = None,
                 (None, Some(Action::Up)) => m.move_by(-1),
                 (None, Some(Action::Down)) => m.move_by(1),
+                (None, Some(Action::PageUp)) => m.move_by(-half_of(m.list.height)),
+                (None, Some(Action::PageDown)) => m.move_by(half_of(m.list.height)),
                 (None, Some(Action::Top)) => m.move_by(isize::MIN / 2),
                 (None, Some(Action::Bottom)) => m.move_by(isize::MAX / 2),
                 (None, Some(Action::Open)) if on_new => m.naming = Some(String::new()),
@@ -6134,6 +6187,8 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 match save {
                     Some(Action::Up) => d.move_by(-1),
                     Some(Action::Down) => d.move_by(1),
+                    Some(Action::PageUp) => d.move_by(-d.half_page()),
+                    Some(Action::PageDown) => d.move_by(d.half_page()),
                     Some(Action::Tick) => d.tick(),
                     Some(Action::TickAll) => d.tick_all(),
                     Some(Action::Folder) => d.editing = true,
@@ -6194,6 +6249,8 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 Some(Action::NextTab) => d.switch_tab(1),
                 Some(Action::Up) => d.move_by(-1),
                 Some(Action::Down) => d.move_by(1),
+                Some(Action::PageUp) => d.half(-1),
+                Some(Action::PageDown) => d.half(1),
                 Some(Action::Open) => app.details_enter(),
                 _ => {}
             }
@@ -6206,6 +6263,12 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 Some(Action::Up) => search.move_by(-1),
                 Some(Action::Down) => {
                     search.move_by(1);
+                    app.search_more();
+                }
+                // (Two rows to a hit.)
+                Some(Action::PageUp) => search.move_by(-half_of(search.list.height / 2)),
+                Some(Action::PageDown) => {
+                    search.move_by(half_of(search.list.height / 2));
                     app.search_more();
                 }
                 Some(Action::Open) => app.search_enter(),
@@ -6235,21 +6298,18 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
             let Some(v) = app.snippet.as_mut() else { return true };
             match action {
                 Some(Action::Close) => app.snippet = None,
-                Some(Action::Up) => v.scroll_by(-1),
-                Some(Action::Down) => v.scroll_by(1),
-                Some(Action::PageUp) => v.scroll_by(-v.page()),
-                Some(Action::PageDown) => v.scroll_by(v.page()),
-                Some(Action::HalfPageUp) => v.scroll_by(-(v.page() / 2).max(1)),
-                Some(Action::HalfPageDown) => v.scroll_by((v.page() / 2).max(1)),
-                Some(Action::Top) => v.scroll_by(isize::MIN / 2),
-                Some(Action::Bottom) => v.scroll_by(isize::MAX / 2),
                 Some(Action::Copy) => {
                     if let Some(Ok(text)) = &v.text {
                         let how = app.clipboard.copy(text);
                         app.status = format!("copied the snippet to the {how}");
                     }
                 }
-                _ => {}
+                Some(action) => {
+                    if let Some(intent) = line_view_intent(action) {
+                        v.view.push(intent);
+                    }
+                }
+                None => {}
             }
         }
         Event::Key(k) if k.kind != KeyEventKind::Release && app.viewer.is_some() => {
@@ -6556,16 +6616,18 @@ fn handle_main(app: &mut App, ev: Event) -> bool {
                     v.scroll += 1;
                 }
             }
-            // The wheel over the Threads feed scrolls it, as in a conversation.
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if app.view == View::Threads && app.threads.area.contains((m.column, m.row).into()) => {
-                app.threads.scroll_by(if m.kind == MouseEventKind::ScrollDown { 3 } else { -3 });
-            }
-            // The wheel over a view moves its selection a step, like the keys.
+            // The wheel over a view scrolls it three lines, as in a conversation: its selection stays while it shows.
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if app.view_area().contains((m.column, m.row).into()) => {
-                app.threads.hover = None;
+                let lines = if m.kind == MouseEventKind::ScrollDown { 3 } else { -3 };
+                match app.view {
+                    View::Threads => app.threads.scroll_by(lines),
+                    View::Activity => app.activity.key(Intent::Lines(lines)),
+                    View::Huddles => app.huddles.key(Intent::Lines(lines)),
+                    View::Conversation => {}
+                }
+                // (What is under the pointer waits for its next move.)
                 app.activity.hover = None;
                 app.huddles.hover = None;
-                app.view_action(if m.kind == MouseEventKind::ScrollDown { Action::Down } else { Action::Up });
             }
             MouseEventKind::ScrollUp if app.sidebar.area.contains((m.column, m.row).into()) => app.browse_sidebar(-1, false),
             MouseEventKind::ScrollDown if app.sidebar.area.contains((m.column, m.row).into()) => app.browse_sidebar(1, false),
@@ -7655,6 +7717,8 @@ fn bottom_rows(area: Rect, call_rows: u16) -> [Rect; 3] {
 
 fn draw(f: &mut ratatui::Frame, app: &mut App) {
     app.screen = f.area();
+    // The time of this frame, for the views that glide.
+    super::listview::start_frame(std::time::Instant::now(), app.ws.settings.messages.smooth_scrolling);
     // A sequence started before a dialog opened (or closed) is over.
     let mode = app.mode();
     app.pending.sync(mode);
@@ -11040,9 +11104,11 @@ mod tests {
         assert!(app.ws.joinable_live(None).is_empty(), "R1 is not live again, the badge is 0");
     }
 
-    /// g / G / Ctrl+D / Ctrl+U in a view: `at` reads the selection as an index into its items, `shown` how many are on screen.
-    fn top_bottom_and_half_pages(app: &mut super::App, count: usize, at: impl Fn(&super::App) -> usize, shown: impl Fn(&super::App) -> usize) {
+    /// g / G / Ctrl+D / Ctrl+U in view `n` of [`long_list`] (`count` items). (Half pages: [`half_page_keeps_focus`].)
+    fn top_bottom_and_half_pages(n: usize, count: usize) {
         use crossterm::event::{KeyCode, KeyModifiers};
+        let (mut app, kit) = long_list(n);
+        let app = &mut app;
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         terminal.draw(|f| super::draw(f, app)).unwrap();
         let mut key = |app: &mut super::App, code: KeyCode, mods: KeyModifiers| {
@@ -11050,86 +11116,621 @@ mod tests {
             press(app, code, mods);
             terminal.draw(|f| super::draw(f, app)).unwrap();
         };
-        let half = shown(app) / 2;
-        assert!(half >= 1 && half * 4 < count, "the test needs a list longer than a page ({half} of {count})");
+        let at = kit.at;
+        let list = (kit.list)(app);
+        let on_screen = |app: &super::App, item: usize| (list.y..list.bottom()).any(|y| (kit.row)(app, y) == Some(item));
         key(app, KeyCode::Char('G'), KeyModifiers::SHIFT);
-        assert_eq!(at(app), count - 1, "G: the last");
+        assert_eq!(at(app), count - 1, "{}: G: the last", kit.name);
         key(app, KeyCode::Char('g'), KeyModifiers::NONE);
-        assert_eq!(at(app), 0, "g: the first");
-        // Half of what is on screen then (the rows on screen differ with the scroll).
-        let half = shown(app) / 2;
+        assert_eq!(at(app), 0, "{}: g: the first", kit.name);
         key(app, KeyCode::Char('d'), KeyModifiers::CONTROL);
-        assert_eq!(at(app), half, "Ctrl+D: half a page down");
-        let (here, half) = (at(app), shown(app) / 2);
         key(app, KeyCode::Char('d'), KeyModifiers::CONTROL);
-        assert_eq!(at(app), here + half, "Ctrl+D again");
-        let (here, half) = (at(app), shown(app) / 2);
-        key(app, KeyCode::Char('u'), KeyModifiers::CONTROL);
-        assert_eq!(at(app), here - half, "Ctrl+U: half a page up");
+        assert!(at(app) > 0 && !on_screen(app, 0), "{}: Ctrl+D twice: the first is off the view, the selection followed", kit.name);
         for _ in 0..count {
             key(app, KeyCode::Char('u'), KeyModifiers::CONTROL);
         }
-        assert_eq!(at(app), 0, "Ctrl+U stops at the first");
+        assert!(on_screen(app, 0) && on_screen(app, at(app)), "{}: Ctrl+U to the top: the first on the view, the selection followed onto it ({})", kit.name, at(app));
     }
 
     #[tokio::test]
     async fn g_g_and_half_pages_move_the_selection_in_threads() {
-        use super::{Action, View};
-        let (mut app, _net) = test_app();
-        super::run_global(&mut app, Action::Threads);
-        assert_eq!(app.view, View::Threads);
-        let entries: Vec<_> = (0..30).map(|n| super::super::threads::Entry { channel: "C1".into(), root: slack_core::types::Message { ts: format!("{}.0", 100 + n), text: "a".into(), ..Default::default() }, ..Default::default() }).collect();
-        app.threads.add_page(entries, false);
-        let index = |app: &super::App| app.threads.selected.as_ref().map_or(0, |(_, ts)| ts[..3].parse::<usize>().unwrap() - 100);
-        top_bottom_and_half_pages(&mut app, 30, index, |app| app.threads.page() as usize);
+        top_bottom_and_half_pages(0, 30);
     }
 
     #[tokio::test]
     async fn g_g_and_half_pages_move_the_selection_in_activity() {
-        use super::{Action, View};
-        let (mut app, _net) = test_app();
-        super::run_global(&mut app, Action::Activity);
-        assert_eq!(app.view, View::Activity);
-        let items: Vec<_> = (0..40)
-            .map(|n| super::super::activity::Item { key: format!("k{n}"), ty: "at_user".into(), kind: super::super::activity::Kind::Mention("at_user".into()), channel: "C1".into(), ts: format!("{}.0", 1000 - n), author: None, unread: false, when: (1000 - n) as f64, ..Default::default() })
-            .collect();
-        app.activity.set_items(super::super::activity::Tab::All, items, None);
-        top_bottom_and_half_pages(&mut app, 40, |app| app.activity.selected, |app| app.activity.page() as usize);
+        top_bottom_and_half_pages(1, 40);
     }
 
     #[tokio::test]
     async fn g_g_and_half_pages_move_the_selection_in_huddles() {
-        use super::{Action, View};
+        top_bottom_and_half_pages(2, 40);
+    }
+
+    /// One of the three views that list what you read (Threads, Activity, Huddles), shown in an app with a long list:
+    /// how to read its selection and the item drawn on a row (both as an index into the list), its list's area, and how
+    /// to select an item.
+    struct ListKit {
+        name: &'static str,
+        at: fn(&super::App) -> usize,
+        row: fn(&super::App, u16) -> Option<usize>,
+        list: fn(&super::App) -> ratatui::layout::Rect,
+        select: fn(&mut super::App, usize),
+    }
+
+    /// The app with view `n` of Threads, Activity and Huddles open, its long list in, and its kit.
+    fn long_list(n: usize) -> (super::App, ListKit) {
+        use super::super::huddles::Row;
+        use super::Action;
         let (mut app, _net) = test_app();
-        super::run_global(&mut app, Action::Huddles);
-        assert_eq!(app.view, View::Huddles);
-        let generation = app.huddles.generation;
-        let past: Vec<_> = (0..40).map(|n| slack_core::types::PastHuddle { id: format!("R{n}"), channel: "C1".into(), ended: true, start: 1000 - n, end: 1001 - n, ..Default::default() }).collect();
-        app.huddles.add_page(generation, false, past, None);
-        let index = |app: &super::App| match app.huddles.selected {
-            Some(super::super::huddles::Row::Past(n)) => n,
-            _ => 0,
-        };
-        top_bottom_and_half_pages(&mut app, 40, index, |app| app.huddles.page() as usize);
+        let ts = |n: usize| format!("{}.0", 100 + n);
+        match n {
+            0 => {
+                super::run_global(&mut app, Action::Threads);
+                let entries: Vec<_> = (0..30).map(|n| super::super::threads::Entry { channel: "C1".into(), root: slack_core::types::Message { ts: ts(n), text: "a".into(), ..Default::default() }, ..Default::default() }).collect();
+                app.threads.add_page(entries, false);
+                let kit = ListKit {
+                    name: "threads",
+                    at: |app| app.threads.selected.as_ref().map_or(0, |(_, ts)| ts[..3].parse::<usize>().unwrap() - 100),
+                    row: |app, y| app.threads.message_at(app.threads.list.x + 5, y).and_then(|(_, ts)| ts[..3].parse::<usize>().ok()).map(|n| n - 100),
+                    list: |app| app.threads.list,
+                    select: |app, n| app.threads.selected = Some(("C1".into(), format!("{}.0", 100 + n))),
+                };
+                (app, kit)
+            }
+            1 => {
+                super::run_global(&mut app, Action::Activity);
+                let items: Vec<_> = (0..40)
+                    .map(|n| super::super::activity::Item { key: format!("k{n}"), ty: "at_user".into(), kind: super::super::activity::Kind::Mention("at_user".into()), channel: "C1".into(), ts: format!("{}.0", 1000 - n), author: None, unread: false, when: (1000 - n) as f64, ..Default::default() })
+                    .collect();
+                app.activity.set_items(super::super::activity::Tab::All, items, None);
+                let kit = ListKit { name: "activity", at: |app| app.activity.selected, row: |app, y| app.activity.row_at(app.activity.list.x + 5, y), list: |app| app.activity.list, select: |app, n| app.activity.selected = n };
+                (app, kit)
+            }
+            _ => {
+                super::run_global(&mut app, Action::Huddles);
+                let generation = app.huddles.generation;
+                let past: Vec<_> = (0..40).map(|n| slack_core::types::PastHuddle { id: format!("R{n}"), channel: "C1".into(), ended: true, start: 1000 - n, end: 1001 - n, ..Default::default() }).collect();
+                app.huddles.add_page(generation, false, past, None);
+                let kit = ListKit {
+                    name: "huddles",
+                    at: |app| match app.huddles.selected {
+                        Some(Row::Past(n)) => n,
+                        _ => 0,
+                    },
+                    row: |app, y| match app.huddles.row_at(app.huddles.list.x + 5, y) {
+                        Some(Row::Past(n)) => Some(n),
+                        _ => None,
+                    },
+                    list: |app| app.huddles.list,
+                    select: |app, n| app.huddles.selected = Some(Row::Past(n)),
+                };
+                (app, kit)
+            }
+        }
+    }
+
+    /// The rows of `area` as drawn last in `terminal`.
+    fn drawn_rows(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>, area: ratatui::layout::Rect) -> Vec<String> {
+        super::super::threads::rows_text(terminal.backend().buffer(), area)
     }
 
     #[tokio::test]
-    async fn g_g_and_half_pages_scroll_the_keys_page() {
+    async fn wheel_scrolls_activity_and_huddles() {
+        // (#49: the wheel over Activity and Huddles stepped their selection; it scrolls them, as over Threads.)
+        for n in 0..3 {
+            let (mut app, kit) = long_list(n);
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let list = (kit.list)(&app);
+            // An item in the middle of the screen selected.
+            let middle = (list.y + list.height / 2..list.bottom()).find_map(|y| (kit.row)(&app, y)).unwrap();
+            (kit.select)(&mut app, middle);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let before = drawn_rows(&terminal, list);
+            wheel(&mut app, true, list.x + 2, list.y + 1);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let after = drawn_rows(&terminal, list);
+            assert_eq!(after[..after.len() - 3], before[3..], "{}: three lines down\n{}", kit.name, after.join("\n"));
+            assert_eq!((kit.at)(&app), middle, "{}: the selection stays while it shows", kit.name);
+            wheel(&mut app, false, list.x + 2, list.y + 1);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            assert_eq!((drawn_rows(&terminal, list), (kit.at)(&app)), (before, middle), "{}: and back up", kit.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn half_page_keeps_focus() {
         use crossterm::event::{KeyCode, KeyModifiers};
+        for n in 0..3 {
+            let (mut app, kit) = long_list(n);
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let list = (kit.list)(&app);
+            let (h, half) = (list.height as usize, (list.height as usize / 2).max(1));
+            // The item on the bottom rows selected: it stays on screen after half a page.
+            let low = (list.y..list.bottom()).rev().find_map(|y| (kit.row)(&app, y)).unwrap();
+            (kit.select)(&mut app, low);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            for (code, mods, what) in [(KeyCode::Char('d'), KeyModifiers::CONTROL, "Ctrl+D"), (KeyCode::PageDown, KeyModifiers::NONE, "PgDn")] {
+                let before = drawn_rows(&terminal, list);
+                press(&mut app, code, mods);
+                terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+                let after = drawn_rows(&terminal, list);
+                assert_eq!(after[..h - half], before[half..], "{}: {what} moves the view half a page\n{}", kit.name, after.join("\n"));
+                if (list.y..list.bottom()).any(|y| (kit.row)(&app, y) == Some(low)) {
+                    assert_eq!((kit.at)(&app), low, "{}: {what} keeps the selection while it shows", kit.name);
+                }
+            }
+            // Pressed on until the selection is off the view: it follows, onto the top item shown.
+            for _ in 0..4 {
+                press(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+                terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            }
+            let top = (list.y..list.bottom()).find_map(|y| (kit.row)(&app, y)).unwrap();
+            let at = (kit.at)(&app);
+            assert!(at > low && (at == top || at == top + 1), "{}: followed onto the top ({at}, top {top})", kit.name);
+            // Up again: PgUp is half a page too.
+            let before = drawn_rows(&terminal, list);
+            press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            assert_eq!(drawn_rows(&terminal, list)[half..], before[..h - half], "{}: PgUp half a page", kit.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn step_reveals_exactly() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        for n in 0..3 {
+            let (mut app, kit) = long_list(n);
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let list = (kit.list)(&app);
+            let rows_of = |app: &super::App, sel: usize| (list.y..list.bottom()).filter(|&y| (kit.row)(app, y) == Some(sel)).collect::<Vec<u16>>();
+            let mut moved = 0;
+            for (code, step) in [(KeyCode::Down, 1isize), (KeyCode::Up, -1)] {
+                for _ in 0..25 {
+                    let (was, before) = ((kit.at)(&app), drawn_rows(&terminal, list));
+                    press(&mut app, code, KeyModifiers::NONE);
+                    terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+                    let (at, after) = ((kit.at)(&app), drawn_rows(&terminal, list));
+                    assert_eq!(at as isize, was as isize + step, "{}: one item per press", kit.name);
+                    let rows = rows_of(&app, at);
+                    assert!(!rows.is_empty(), "{}: the selection shows", kit.name);
+                    if after != before {
+                        moved += 1;
+                        // The least move: the item just shows, at the edge it was entered from.
+                        let edge = if step > 0 { rows.last() == Some(&(list.bottom() - 1)) } else { rows[0] <= list.y + 1 };
+                        assert!(edge, "{}: {step}: only as far as it takes (rows {rows:?})\n{}", kit.name, after.join("\n"));
+                    }
+                }
+            }
+            assert!(moved > 0, "{}: the view moved", kit.name);
+        }
+    }
+
+    /// The screen row of `area` drawn with the selection's background, if any.
+    fn selected_row(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>, area: ratatui::layout::Rect) -> Option<u16> {
+        let buf = terminal.backend().buffer();
+        let sel = super::super::theme::p().selection;
+        (area.y..area.bottom()).find(|&y| (area.x..area.right()).any(|x| buf[(x, y)].bg == sel))
+    }
+
+    #[tokio::test]
+    async fn popup_list_view_follows_selection() {
+        use super::super::listview::fake_clock;
+        use super::super::viewport::GLIDE;
+        use crossterm::event::{KeyCode, KeyModifiers};
+        // The popups' lists: the selection moves by the keys; the view follows it, the least move, in one glide.
+        let ids: Vec<String> = (10..70).map(|n| format!("C{n}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let opens: Vec<(&str, fn(&mut super::App))> = vec![
+            ("jump to", |app| app.switcher = Some(super::super::switcher::Switcher::default())),
+            ("search", |app| {
+                let hits: Vec<serde_json::Value> = (0..40).map(|n| serde_json::json!({"channel": {"id": "C10"}, "ts": format!("{}.0", 1000 + n), "user": "U2", "text": format!("hit {n}")})).collect();
+                let mut s = super::super::search::Search { query: "hit".into(), ..Default::default() };
+                s.add_page("hit".into(), 1, &serde_json::json!({"messages": {"matches": hits, "total": 40, "paging": {"pages": 1}}}));
+                app.search = Some(s);
+            }),
+            ("reaction picker", |app| app.picker = Some((super::super::picker::EmojiPicker::default(), "C10".into(), "1.0".into()))),
+            ("save", |app| {
+                let files = (0..40).map(|n| slack_core::types::File { id: format!("F{n}"), name: format!("file{n}.txt"), ..Default::default() }).collect();
+                app.save = Some(super::super::save::SaveDialog::new(files, std::path::Path::new("/tmp/x")));
+            }),
+            ("section mover", |app| {
+                app.ws.sections = (0..40).map(|n| super::super::state::Section { id: format!("S{n}"), kind: "standard".into(), name: format!("section {n}"), ..Default::default() }).collect();
+                app.mover = Some(super::super::sections::MovePicker::new(&app.ws, "C10".into()));
+            }),
+            ("menu", |app| {
+                // An opener of a message with forty links: taller than the screen.
+                let things: Vec<super::super::open::Thing> = (0..40).map(|n| super::super::open::Thing::Link { url: format!("https://example.com/{n}"), label: None, app: None }).collect();
+                let labels = (0..40).map(|n| format!("https://example.com/{n}")).collect();
+                let target = super::MessageTarget { channel: "C10".into(), ts: "1.0".into(), shown: super::Shown::Messages };
+                app.menu = Some(super::super::menu::Menu::opener(target, things, labels, (2, 2)));
+            }),
+        ];
+        let plain = |r: Vec<String>| r.into_iter().map(|l| l.trim_end().to_string()).collect::<Vec<_>>();
+        for (name, open) in opens {
+            let (mut app, _net) = with_channels(&ids);
+            open(&mut app);
+            // (A screen short enough for the menu to be cut.)
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12)).unwrap();
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let area = app.dialog_area().unwrap();
+            let inner = ratatui::layout::Rect { x: area.x + 1, y: area.y + 1, width: area.width.saturating_sub(2), height: area.height.saturating_sub(2) };
+            let rows = |terminal: &ratatui::Terminal<ratatui::backend::TestBackend>| plain(drawn_rows(terminal, inner));
+            // Down until the view moves: the selection at its edge then.
+            let mut was = selected_row(&terminal, inner).unwrap_or_else(|| panic!("{name}: a selection"));
+            let mut moved = false;
+            for _ in 0..30 {
+                let before = rows(&terminal);
+                press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+                terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+                let at = selected_row(&terminal, inner).unwrap_or_else(|| panic!("{name}: the selection on screen"));
+                if rows(&terminal) != before {
+                    moved = true;
+                    assert!(at >= was, "{name}: the view follows the selection at its edge ({was} → {at})");
+                    break;
+                }
+                assert!(at > was, "{name}: down the view first");
+                was = at;
+            }
+            assert!(moved, "{name}: the view moved");
+            // Up: the selection moves up the view; the view stays.
+            let before = rows(&terminal);
+            press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let at = selected_row(&terminal, inner).unwrap();
+            assert!(at < was, "{name}: ↑ moves the selection up the view ({was} → {at})\n{}", rows(&terminal).join("\n"));
+            assert_eq!(rows(&terminal), before, "{name}: the view stays");
+            // Down past the edge with smooth scrolling: the view glides there (its first frame where it was).
+            let t0 = std::time::Instant::now();
+            let mut glided = false;
+            for n in 0..30 {
+                let at = t0 + GLIDE * (2 * n);
+                fake_clock(at, true);
+                let before = rows(&terminal);
+                press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+                terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+                let first = rows(&terminal);
+                fake_clock(at + GLIDE, true);
+                terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+                if rows(&terminal) != before {
+                    assert_eq!(first, before, "{name}: a glide's first frame shows where it was");
+                    glided = true;
+                    break;
+                }
+            }
+            assert!(glided, "{name}: glided");
+            fake_clock(t0, false);
+        }
+    }
+
+    /// The app with a plain view open over it: the help (`snippet` false) or a snippet of 200 lines; how to read the
+    /// line on its top row and its rows of text.
+    fn plain_view(snippet: bool) -> (super::App, fn(&super::App) -> (usize, usize)) {
         let (mut app, _net) = test_app();
-        app.help = Some(super::super::help::Help::default());
+        if snippet {
+            let mut v = super::super::snippet::SnippetView::new(slack_core::types::File::default());
+            v.set_text(Ok((1..=200).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n")));
+            app.snippet = Some(v);
+            (app, |app| app.snippet.as_ref().map_or((0, 0), |v| (v.scroll, v.height)))
+        } else {
+            app.help = Some(super::super::help::Help::default());
+            (app, |app| app.help.as_ref().map_or((0, 0), |h| (h.scroll, h.height)))
+        }
+    }
+
+    #[tokio::test]
+    async fn help_and_snippet_scroll_by_lines() {
+        use super::super::listview::fake_clock;
+        use super::super::viewport::GLIDE;
+        use crossterm::event::{KeyCode, KeyModifiers};
+        for snippet in [false, true] {
+            let what = if snippet { "the snippet" } else { "the help" };
+            let (mut app, at) = plain_view(snippet);
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            let t0 = std::time::Instant::now();
+            let mut now = t0;
+            let mut key = |app: &mut super::App, code: KeyCode, mods: KeyModifiers, wait: bool| {
+                fake_clock(now, true);
+                press(app, code, mods);
+                terminal.draw(|f| super::draw(f, app)).unwrap();
+                let first = at(app).0;
+                now += GLIDE * 2;
+                if wait {
+                    fake_clock(now, true);
+                    terminal.draw(|f| super::draw(f, app)).unwrap();
+                }
+                first
+            };
+            key(&mut app, KeyCode::Null, KeyModifiers::NONE, true);
+            let half = (at(&app).1 / 2).max(1);
+            // ↑/↓ and Shift+↑/↓: a line, at once.
+            assert_eq!(key(&mut app, KeyCode::Down, KeyModifiers::NONE, false), 1, "{what}: ↓ a line");
+            assert_eq!(key(&mut app, KeyCode::Down, KeyModifiers::SHIFT, false), 2, "{what}: Shift+↓ a line");
+            assert_eq!(key(&mut app, KeyCode::Up, KeyModifiers::SHIFT, false), 1, "{what}: Shift+↑");
+            assert_eq!(key(&mut app, KeyCode::Up, KeyModifiers::NONE, false), 0, "{what}: ↑");
+            // Ctrl+D/U and PgUp/PgDn: half a view, gliding (the first frame where it was).
+            for (code, mods, to) in [(KeyCode::Char('d'), KeyModifiers::CONTROL, half), (KeyCode::PageDown, KeyModifiers::NONE, 2 * half), (KeyCode::PageUp, KeyModifiers::NONE, half), (KeyCode::Char('u'), KeyModifiers::CONTROL, 0)] {
+                let was = at(&app).0;
+                assert_eq!(key(&mut app, code, mods, true), was, "{what}: {code:?} glides from where it was");
+                assert_eq!(at(&app).0, to, "{what}: {code:?}: half a view");
+            }
+            // End, Home.
+            key(&mut app, KeyCode::End, KeyModifiers::NONE, true);
+            assert!(at(&app).0 > 2 * half, "{what}: the end");
+            key(&mut app, KeyCode::Home, KeyModifiers::NONE, true);
+            assert_eq!(at(&app).0, 0, "{what}: the start");
+        }
+    }
+
+    #[tokio::test]
+    async fn wheel_over_details_and_snippet() {
+        use crossterm::event::KeyCode;
+        // (#86: the wheel did nothing over them.)
+        let (mut app, at) = plain_view(true);
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         terminal.draw(|f| super::draw(f, &mut app)).unwrap();
-        let half = app.help.as_ref().unwrap().page() / 2;
-        let at = |app: &super::App| app.help.as_ref().unwrap().scroll;
-        press(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
-        assert_eq!(at(&app) as isize, half, "Ctrl+D: half a page");
-        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
-        assert_eq!(at(&app), 0, "Ctrl+U");
-        press(&mut app, KeyCode::Char('G'), KeyModifiers::SHIFT);
-        assert!(at(&app) as isize > half, "G: the end");
-        press(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
-        assert_eq!(at(&app), 0, "g: the start");
+        let area = app.snippet.as_ref().unwrap().area;
+        wheel(&mut app, true, area.x + 5, area.y + 5);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(at(&app).0, 3, "the snippet: three lines");
+        wheel(&mut app, false, area.x + 5, area.y + 5);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(at(&app).0, 0);
+        // Details: its members, then About.
+        let (mut app, _net) = test_app();
+        let topic = (1..=120).map(|n| format!("topic word {n}")).collect::<Vec<_>>().join(" ");
+        app.ws.conversations.insert("C1".into(), slack_core::types::Conversation { id: "C1".into(), name: "general".into(), is_channel: true, topic: slack_core::types::TextValue { value: topic, ..Default::default() }, ..Default::default() });
+        let mut d = super::super::details::Details::new("C1".into());
+        d.members = Some((0..60).map(|n| format!("U{n}")).collect());
+        d.tab = super::super::details::Tab::Members;
+        app.details = Some(d);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 16)).unwrap();
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let list = app.details.as_ref().unwrap().list;
+        let first = |app: &super::App| app.details.as_ref().unwrap().row_at(list.x + 2, list.y);
+        assert_eq!(first(&app), Some(0));
+        wheel(&mut app, true, list.x + 2, list.y + 1);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(first(&app), Some(3), "the members: three rows");
+        let d = app.details.as_ref().unwrap();
+        assert!(d.selected >= 3, "the selection follows onto the view ({})", d.selected);
+        press(&mut app, KeyCode::Left, crossterm::event::KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(app.details.as_ref().unwrap().tab, super::super::details::Tab::About);
+        let body = |terminal: &ratatui::Terminal<ratatui::backend::TestBackend>| drawn_rows(terminal, list);
+        let before = body(&terminal);
+        wheel(&mut app, true, list.x + 2, list.y + 1);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let after = body(&terminal);
+        assert_eq!(after[..after.len() - 3], before[3..], "About: three lines\n{}", after.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn wheel_inert_over_profile_and_viewer() {
+        // Nothing to scroll: the wheel neither steps them nor reaches what is behind them.
+        for viewer in [false, true] {
+            let (mut app, _net) = with_channels(&["C1"]);
+            if viewer {
+                let files = (0..3).map(|n| slack_core::types::File { id: format!("F{n}"), name: format!("p{n}.png"), mimetype: "image/png".into(), ..Default::default() }).collect();
+                app.viewer = Some(super::super::viewer::Viewer::new(files, 1));
+            } else {
+                app.profile = super::super::profile::ProfileCard::new(vec!["U1".into(), "U2".into(), "U3".into()]);
+                app.profile.as_mut().unwrap().step(1);
+            }
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let index = |app: &super::App| if viewer { app.viewer.as_ref().unwrap().index } else { app.profile.as_ref().unwrap().index };
+            let screen = drawn_rows(&terminal, ratatui::layout::Rect::new(0, 0, 100, 30));
+            let area = app.dialog_area().unwrap();
+            for down in [true, false, true] {
+                wheel(&mut app, down, area.x + area.width / 2, area.y + area.height / 2);
+                terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+                assert_eq!(index(&app), 1, "viewer {viewer}: no step");
+                assert_eq!(drawn_rows(&terminal, ratatui::layout::Rect::new(0, 0, 100, 30)), screen, "viewer {viewer}: nothing moved");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn prefs_is_a_list() {
+        use super::super::listview::fake_clock;
+        use super::super::viewport::GLIDE;
+        use crossterm::event::{KeyCode, KeyModifiers};
+        // F6: a list with a selection; the view follows it (the least move), gliding; the wheel moves the selection.
+        let (mut app, _net) = test_app();
+        let mut p = super::super::prefs::Prefs::default();
+        p.switch_category(-1);
+        assert!(p.keys_shown(), "the long list: Keys");
+        app.prefs = Some(p);
+        // (A fresh screen for each draw: a wide icon's second cell keeps what an earlier frame drew there.)
+        let draw = |app: &mut super::App| {
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| super::draw(f, app)).unwrap();
+            terminal
+        };
+        let t0 = std::time::Instant::now();
+        fake_clock(t0, false);
+        draw(&mut app);
+        let list = app.prefs.as_ref().unwrap().list;
+        let rows = |terminal: &ratatui::Terminal<ratatui::backend::TestBackend>| drawn_rows(terminal, list).into_iter().map(|l| l.trim_end().to_string()).collect::<Vec<_>>();
+        // Down to the last row: the view stays.
+        let room = list.height as usize;
+        for _ in 0..room - 1 {
+            press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        }
+        let mut terminal = draw(&mut app);
+        let before = rows(&terminal);
+        assert_eq!(selected_row(&terminal, list), Some(list.bottom() - 1));
+        // One more, smooth: a glide, its first frame where it was; then one row down.
+        fake_clock(t0, true);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        terminal = draw(&mut app);
+        assert_eq!(rows(&terminal), before, "the first frame");
+        fake_clock(t0 + GLIDE, true);
+        terminal = draw(&mut app);
+        assert_eq!(rows(&terminal)[..room - 1], before[1..], "one row");
+        // Up: the selection up the view, the view stays.
+        let shown = rows(&terminal);
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        terminal = draw(&mut app);
+        assert_eq!((rows(&terminal), selected_row(&terminal, list)), (shown, Some(list.bottom() - 2)));
+        fake_clock(t0, false);
+    }
+
+    #[tokio::test]
+    async fn page_keys_do_not_reach_behind_a_dialog() {
+        use super::Focus;
+        use crossterm::event::{KeyCode, KeyModifiers};
+        // A dialog without page keys of its own takes PgUp/PgDn: the conversation behind it stays where it was.
+        let opens: Vec<(&str, fn(&mut super::App))> = vec![
+            ("profile", |app| app.profile = super::super::profile::ProfileCard::new(vec!["U2".into()])),
+            ("viewer", |app| app.viewer = Some(super::super::viewer::Viewer::new(vec![slack_core::types::File { id: "F1".into(), name: "p.png".into(), mimetype: "image/png".into(), ..Default::default() }], 0))),
+            ("details", |app| app.details = Some(super::super::details::Details::new("C1".into()))),
+            ("search", |app| app.search = Some(super::super::search::Search::default())),
+            ("mover", |app| app.mover = Some(super::super::sections::MovePicker::new(&app.ws, "C1".into()))),
+            ("save", |app| app.save = Some(super::super::save::SaveDialog::new(vec![slack_core::types::File { id: "F1".into(), name: "a.txt".into(), ..Default::default() }], std::path::Path::new("/tmp/x")))),
+            ("menu", |app| {
+                let all = super::super::menu::Offers { own: true, open: true, save: true, text: true, reply: false };
+                app.menu = Some(super::super::menu::Menu::new(super::super::menu::Target::Conversation, (2, 2), &app.keys, all, true, false, false));
+            }),
+            ("preferences", |app| app.prefs = Some(super::super::prefs::Prefs::default())),
+        ];
+        let close = |app: &mut super::App| {
+            (app.profile, app.viewer, app.confirm, app.details, app.search, app.mover, app.save, app.menu, app.prefs) = (None, None, None, None, None, None, None, None, None);
+        };
+        let (mut app, _net) = with_channels(&["C1", "C2"]);
+        long_c1(&mut app, 200, 0);
+        app.jump_to("C1");
+        settle(&mut app, true);
+        app.focus = Focus::Messages;
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        // Up a page or two first: PgDn has somewhere to go.
+        press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+        press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let pane = app.messages.area;
+        let before = drawn_rows(&terminal, pane);
+        for (name, open) in opens {
+            open(&mut app);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            assert!(app.overlay().is_some(), "{name}: open");
+            for code in [KeyCode::PageUp, KeyCode::PageDown, KeyCode::PageDown] {
+                press(&mut app, code, KeyModifiers::NONE);
+                terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            }
+            close(&mut app);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            assert_eq!(drawn_rows(&terminal, pane), before, "{name}: the conversation behind stays");
+        }
+        // A question takes any key as its no: the key closes it and goes no further.
+        app.confirm = Some(super::Confirm::Leave("C1".into()));
+        press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert!(app.confirm.is_none());
+        assert_eq!(drawn_rows(&terminal, pane), before, "confirm: the conversation behind stays");
+        // Their own page keys: half a page of their list.
+        let lists: Vec<(&str, fn(&mut super::App), fn(&super::App) -> (usize, usize))> = vec![
+            ("details", |app| {
+                let mut d = super::super::details::Details::new("C1".into());
+                d.members = Some((0..60).map(|n| format!("U{n}")).collect());
+                d.tab = super::super::details::Tab::Members;
+                app.details = Some(d);
+            }, |app| app.details.as_ref().map_or((0, 0), |d| (d.first, d.list.height as usize / 2))),
+            ("search", |app| {
+                let hits: Vec<serde_json::Value> = (0..40).map(|n| serde_json::json!({"channel": {"id": "C1"}, "ts": format!("{}.0", 1000 + n), "user": "U2", "text": format!("hit {n}")})).collect();
+                let mut s = super::super::search::Search { query: "hit".into(), ..Default::default() };
+                s.add_page("hit".into(), 1, &serde_json::json!({"messages": {"matches": hits, "total": 40, "paging": {"pages": 1}}}));
+                app.search = Some(s);
+            }, |app| app.search.as_ref().map_or((0, 0), |s| (s.selected, (s.list.height as usize / 4).max(1)))),
+            ("save", |app| {
+                let files = (0..40).map(|n| slack_core::types::File { id: format!("F{n}"), name: format!("file{n}.txt"), ..Default::default() }).collect();
+                app.save = Some(super::super::save::SaveDialog::new(files, std::path::Path::new("/tmp/x")));
+            }, |app| app.save.as_ref().map_or((0, 0), |d| (d.selected, d.half_page() as usize))),
+            ("mover", |app| {
+                app.ws.sections = (0..40).map(|n| super::super::state::Section { id: format!("S{n}"), kind: "standard".into(), name: format!("section {n}"), ..Default::default() }).collect();
+                app.mover = Some(super::super::sections::MovePicker::new(&app.ws, "C1".into()));
+            }, |app| app.mover.as_ref().map_or((0, 0), |m| (m.selected, m.list.height as usize / 2))),
+            ("preferences", |app| {
+                // (Keys: the long list.)
+                let mut p = super::super::prefs::Prefs::default();
+                p.switch_category(-1);
+                app.prefs = Some(p);
+            }, |app| app.prefs.as_ref().map_or((0, 0), |p| (p.selected, p.list.height as usize / 2))),
+        ];
+        for (name, open, at) in lists {
+            open(&mut app);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let half = at(&app).1;
+            assert!(half > 0, "{name}");
+            press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            assert_eq!(at(&app).0, half, "{name}: PgDn half a page");
+            press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            assert_eq!(at(&app).0, 0, "{name}: PgUp");
+            close(&mut app);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            assert_eq!(drawn_rows(&terminal, pane), before, "{name}: the conversation behind stays");
+        }
+        // From the composer (no dialog) they still scroll the conversation above it.
+        app.focus = Focus::Composer;
+        press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_ne!(drawn_rows(&terminal, pane), before, "from the composer: the conversation");
+    }
+
+    #[tokio::test]
+    async fn a_glide_in_details_about_ends_after_a_tab_switch() {
+        use super::super::listview::fake_clock;
+        use crossterm::event::{KeyCode, KeyModifiers};
+        // (Review 1: About no longer drawn, its glide never ended, and the frame tick ran on.)
+        let (mut app, _net) = test_app();
+        let topic = (1..=120).map(|n| format!("topic word {n}")).collect::<Vec<_>>().join(" ");
+        app.ws.conversations.insert("C1".into(), slack_core::types::Conversation { id: "C1".into(), name: "general".into(), is_channel: true, topic: slack_core::types::TextValue { value: topic, ..Default::default() }, ..Default::default() });
+        let mut d = super::super::details::Details::new("C1".into());
+        d.members = Some((0..60).map(|n| format!("U{n}")).collect());
+        app.details = Some(d);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 16)).unwrap();
+        let t0 = std::time::Instant::now();
+        fake_clock(t0, true);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert!(app.gliding(), "About glides");
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        let later = t0 + std::time::Duration::from_secs(5);
+        fake_clock(later, true);
+        app.glide_frame(later);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert!(!app.gliding(), "nothing glides: no frame tick");
+        fake_clock(later, false);
+    }
+
+    #[tokio::test]
+    async fn shift_arrows_scroll_a_list_by_a_line() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        for n in 0..3 {
+            let (mut app, kit) = long_list(n);
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let list = (kit.list)(&app);
+            let low = (list.y..list.bottom()).rev().find_map(|y| (kit.row)(&app, y)).unwrap();
+            (kit.select)(&mut app, low);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let before = drawn_rows(&terminal, list);
+            press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let after = drawn_rows(&terminal, list);
+            assert_eq!(after[..after.len() - 1], before[1..], "{}: Shift+↓ one line", kit.name);
+            assert_eq!((kit.at)(&app), low, "{}: the selection stays", kit.name);
+            press(&mut app, KeyCode::Up, KeyModifiers::SHIFT);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            assert_eq!(drawn_rows(&terminal, list), before, "{}: Shift+↑ back", kit.name);
+        }
     }
 
     #[tokio::test]
@@ -13009,7 +13610,7 @@ mod tests {
             wheel(&mut app, false, x, y);
         }
         drawn(&mut app);
-        assert_eq!(app.threads.selected.as_ref(), feed_shown(&app).last(), "the wheel up: the bottom one");
+        assert!(feed_shown(&app).contains(app.threads.selected.as_ref().unwrap()), "the wheel up: still on screen");
         // Activity: forty items; PgDn, the wheel, j.
         go(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
         let dm = |n: usize| serde_json::json!({"feed_ts": format!("{}.0", 1000 - n), "is_unread": false, "key": format!("k{n}"), "item": {"type": "dm", "bundle_info": {"payload": {"dm_entry": {"latest_message": {"channel": "DU2", "ts": format!("{n}.0")}}}}}});

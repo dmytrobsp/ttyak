@@ -120,8 +120,10 @@ and the number of unread replies, when threads you follow get new ones.
 - **Live changes**: a reply that comes meanwhile goes into its block (one of yours posted from another client too, as
   read), and an edit, a deletion or a reaction shows in its block as it happens. As in Slack, the threads keep their
   place: new threads and the order come when the view loads again.
-- **Moving**: ↑/↓ (and a click) select message by message, highlighted across the row. Enter opens the whole thread
-  at the selected message, as does a click on a block's header or its "more replies".
+- **Moving**: ↑/↓ (and a click) select message by message, highlighted across the row; through a message taller than
+  the view they read on a quarter page at a time. The wheel scrolls three lines, Shift+↑/↓ one, PgUp/PgDn and
+  Ctrl+U/D half a page: the selection stays while it shows, and goes to the nearest message on screen once it is off.
+  Enter opens the whole thread at the selected message, as does a click on a block's header or its "more replies".
 - **Replying**: `i` replies in the selected message's thread in the box under the feed ("Reply in #channel thread").
   Its draft is the thread's own; the conversation's comes back when you leave the view. The reply shows in its block.
   However the box gets the focus there, it replies in the selected message's thread (Esc with nothing typed lets go of
@@ -163,6 +165,8 @@ are not in, someone new to welcome, Slack Connect invitations and list items —
   until one shows or the list ends, at most 5 pages by themselves: then "There is more: move down to load it" at the
   end, and moving down, `u`, another tab, `r` or opening the view again goes on. A page that could not be loaded, or
   one with nothing new, is said there and asked for again the same way.
+- **Moving**: as in the Threads view — ↑/↓ an item, the wheel three lines, Shift+↑/↓ one, PgUp/PgDn and Ctrl+U/D
+  half a page; the selection stays while it shows. More items load once the view reaches the end of the list.
 - **Enter goes there**: a DM opens the conversation; a mention or a reaction the message (a reply in its thread); a
   thread item the thread at its first unread reply; a channel item the channel at its newest message; an app's item
   its DM; an "added to" item the channel (one you are not in is previewed). A Slack Connect invitation or a list item
@@ -201,9 +205,10 @@ who is in it, then the recent ones. Huddles themselves are on [Huddles](Huddles)
 - **Recent** lists the ended huddles you were in or missed (from Slack's huddle history, newest first, more loading as
   the end comes on screen): where, "3 h ago · 25 min", who took part, "N replies" when its thread has some, and a
   missed one as "Missed huddle" in the alert colour.
-- ↑/↓ (and a click) select. Enter on a live one opens its conversation, on a recent one its thread; the huddle key
-  (`␣hh`) on a live one joins it. `r` or `␣fh` again loads it again; Esc (or `q`) goes back to the conversation you
-  were in.
+- ↑/↓ (and a click) select; the wheel, Shift+↑/↓, PgUp/PgDn and Ctrl+U/D scroll as in the Threads view (the
+  selection stays while it shows). Enter on a live one opens its conversation, on a recent one its thread; the huddle
+  key (`␣hh`) on a live one joins it. `r` or `␣fh` again loads it again; Esc (or `q`) goes back to the conversation
+  you were in.
 
 A badge on the **Huddles** row counts the live huddles you can join (not the one you are in), kept current from Slack's
 live events and asked for again at start and after each reconnect.

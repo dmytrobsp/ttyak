@@ -610,6 +610,8 @@ actions! {
     Search {
         Up "up" "previous result" "up" "🔼" ["up"]
         Down "down" "next result" "down" "🔽" ["down", "tab"]
+        PageUp "page_up" "half a page up" "page up" "⏫" ["pageup"]
+        PageDown "page_down" "half a page down" "page down" "⏬" ["pagedown"]
         Open "open" "search, or go to the result" "search / go" "🚀" ["enter"]
         Close "close" "close" "close" "❎" ["esc"]
         Erase "erase" "delete a character" "erase" "🧽" ["backspace"]
@@ -629,6 +631,8 @@ actions! {
         NextTab "next_tab" "next tab" "next tab" "⏩" ["right", "l", "tab"]
         Up "up" "previous row" "up" "🔼" ["up", "k"]
         Down "down" "next row" "down" "🔽" ["down", "j"]
+        PageUp "page_up" "half a page up" "page up" "⏫" ["pageup"]
+        PageDown "page_down" "half a page down" "page down" "⏬" ["pagedown"]
         Open "open" "member: profile · pin: go to the message" "open" "📂" ["enter"]
     }
     Profile {
@@ -643,12 +647,14 @@ actions! {
         Close "close" "back to the conversation" "back" "❎" ["esc", "q"]
         Up "up" "previous item" "up" "🔼" ["up", "k"]
         Down "down" "next item" "down" "🔽" ["down", "j"]
-        PageUp "page_up" "page up" "page up" "⏫" ["pageup"]
-        PageDown "page_down" "page down" "page down" "⏬" ["pagedown"]
+        PageUp "page_up" "half a page up" "page up" "⏫" ["pageup"]
+        PageDown "page_down" "half a page down" "page down" "⏬" ["pagedown"]
         Top "top" "first item" "top" "🔝" ["home", "g"]
         Bottom "bottom" "last item" "bottom" "🔚" ["end", "G"]
         HalfPageUp "half_page_up" "half a page up" "half page up" "⏫" ["ctrl+u"]
         HalfPageDown "half_page_down" "half a page down" "half page down" "⏬" ["ctrl+d"]
+        LineUp "line_up" "a line up" "line up" "🔼" ["shift+up"]
+        LineDown "line_down" "a line down" "line down" "🔽" ["shift+down"]
         NextTab "next_tab" "next tab (All, DMs, Mentions, Threads)" "next tab" "⏩" ["]"]
         PrevTab "previous_tab" "previous tab" "previous tab" "⏪" ["["]
         Tab1 "tab_all" "the All tab" "all" "🔔" ["1"]
@@ -664,12 +670,14 @@ actions! {
         Close "close" "back to the conversation" "back" "❎" ["esc", "q"]
         Up "up" "previous message" "up" "🔼" ["up", "k"]
         Down "down" "next message" "down" "🔽" ["down", "j"]
-        PageUp "page_up" "page up" "page up" "⏫" ["pageup"]
-        PageDown "page_down" "page down" "page down" "⏬" ["pagedown"]
+        PageUp "page_up" "half a page up" "page up" "⏫" ["pageup"]
+        PageDown "page_down" "half a page down" "page down" "⏬" ["pagedown"]
         Top "top" "first message" "top" "🔝" ["home", "g"]
         Bottom "bottom" "last message" "bottom" "🔚" ["end", "G"]
         HalfPageUp "half_page_up" "half a page up" "half page up" "⏫" ["ctrl+u"]
         HalfPageDown "half_page_down" "half a page down" "half page down" "⏬" ["ctrl+d"]
+        LineUp "line_up" "a line up" "line up" "🔼" ["shift+up"]
+        LineDown "line_down" "a line down" "line down" "🔽" ["shift+down"]
         Refresh "refresh" "load again" "refresh" "🔄" ["r"]
         Open "open" "open the whole thread at the selected message" "open" "🧵" ["enter"]
         Type "type" "reply in the selected message's thread (the box under the feed)" "reply" "💬" ["i"]
@@ -679,12 +687,14 @@ actions! {
         Close "close" "back to the conversation" "back" "❎" ["esc", "q"]
         Up "up" "previous huddle" "up" "🔼" ["up", "k"]
         Down "down" "next huddle" "down" "🔽" ["down", "j"]
-        PageUp "page_up" "page up" "page up" "⏫" ["pageup"]
-        PageDown "page_down" "page down" "page down" "⏬" ["pagedown"]
+        PageUp "page_up" "half a page up" "page up" "⏫" ["pageup"]
+        PageDown "page_down" "half a page down" "page down" "⏬" ["pagedown"]
         Top "top" "first huddle" "top" "🔝" ["home", "g"]
         Bottom "bottom" "last huddle" "bottom" "🔚" ["end", "G"]
         HalfPageUp "half_page_up" "half a page up" "half page up" "⏫" ["ctrl+u"]
         HalfPageDown "half_page_down" "half a page down" "half page down" "⏬" ["ctrl+d"]
+        LineUp "line_up" "a line up" "line up" "🔼" ["shift+up"]
+        LineDown "line_down" "a line down" "line down" "🔽" ["shift+down"]
         Refresh "refresh" "load again" "refresh" "🔄" ["r"]
         Open "open" "go there: a live huddle's conversation (the huddle key joins it), a recent one's thread" "go" "🚀" ["enter"]
         Help "help" "this help" "help" "❓" ["?"]
@@ -693,6 +703,8 @@ actions! {
         Close "close" "close" "close" "❎" ["esc", "q"]
         Up "up" "previous choice" "up" "🔼" ["up", "k"]
         Down "down" "next choice" "down" "🔽" ["down", "j"]
+        PageUp "page_up" "half a page up" "page up" "⏫" ["pageup"]
+        PageDown "page_down" "half a page down" "page down" "⏬" ["pagedown"]
         Top "top" "first choice" "top" "🔝" ["home", "g"]
         Bottom "bottom" "last choice" "bottom" "🔚" ["end", "G"]
         Open "choose" "move there (New section…: name it)" "move" "📦" ["enter"]
@@ -706,12 +718,14 @@ actions! {
         Close "close" "close" "close" "❎" ["esc", "q"]
         Up "up" "line up" "up" "🔼" ["up", "k"]
         Down "down" "line down" "down" "🔽" ["down", "j"]
-        PageUp "page_up" "page up" "page up" "⏫" ["pageup"]
-        PageDown "page_down" "page down" "page down" "⏬" ["pagedown", "space"]
+        PageUp "page_up" "half a page up" "page up" "⏫" ["pageup"]
+        PageDown "page_down" "half a page down" "page down" "⏬" ["pagedown", "space"]
         Top "top" "start" "top" "🔝" ["home", "g"]
         Bottom "bottom" "end" "bottom" "🔚" ["end", "G"]
         HalfPageUp "half_page_up" "half a page up" "half page up" "⏫" ["ctrl+u"]
         HalfPageDown "half_page_down" "half a page down" "half page down" "⏬" ["ctrl+d"]
+        LineUp "line_up" "a line up" "line up" "🔼" ["shift+up"]
+        LineDown "line_down" "a line down" "line down" "🔽" ["shift+down"]
         Copy "copy" "copy the whole snippet" "copy" "📄" ["y"]
     }
     Viewer {
@@ -740,6 +754,8 @@ actions! {
     Preferences {
         Up "up" "previous setting" "up" "🔼" ["up", "k"]
         Down "down" "next setting" "down" "🔽" ["down", "j"]
+        PageUp "page_up" "half a page up" "page up" "⏫" ["pageup"]
+        PageDown "page_down" "half a page down" "page down" "⏬" ["pagedown"]
         PrevTab "previous_category" "previous category" "previous category" "⏪" ["left", "h", "shift+tab"]
         NextTab "next_category" "next category" "next category" "⏩" ["right", "l", "tab"]
         Open "change" "change the setting (Keys: record the new keys; on a group: rename it)" "change" "🔀" ["enter", "space"]
@@ -754,12 +770,16 @@ actions! {
     Menu {
         Up "up" "previous item" "up" "🔼" ["up", "k"]
         Down "down" "next item" "down" "🔽" ["down", "j"]
+        PageUp "page_up" "half a page up" "page up" "⏫" ["pageup"]
+        PageDown "page_down" "half a page down" "page down" "⏬" ["pagedown"]
         Open "choose" "do it" "do it" "✅" ["enter", "space"]
         Close "close" "close" "close" "❎" ["esc", "q"]
     }
     Save {
         Up "up" "previous file" "up" "🔼" ["up", "k"]
         Down "down" "next file" "down" "🔽" ["down", "j"]
+        PageUp "page_up" "half a page up" "page up" "⏫" ["pageup"]
+        PageDown "page_down" "half a page down" "page down" "⏬" ["pagedown"]
         Tick "tick" "tick / untick the file" "tick" "✅" ["space"]
         TickAll "tick_all" "tick all / none" "tick all" "💯" ["a"]
         Folder "folder" "edit the folder (Tab there completes it)" "folder" "📁" ["tab"]
@@ -769,12 +789,14 @@ actions! {
     Help {
         Up "up" "scroll up" "up" "🔼" ["up", "k"]
         Down "down" "scroll down" "down" "🔽" ["down", "j"]
-        PageUp "page_up" "page up" "page up" "⏫" ["pageup"]
-        PageDown "page_down" "page down" "page down" "⏬" ["pagedown", "space"]
+        PageUp "page_up" "half a page up" "page up" "⏫" ["pageup"]
+        PageDown "page_down" "half a page down" "page down" "⏬" ["pagedown", "space"]
         Top "top" "start" "top" "🔝" ["home", "g"]
         Bottom "bottom" "end" "bottom" "🔚" ["end", "G"]
         HalfPageUp "half_page_up" "half a page up" "half page up" "⏫" ["ctrl+u"]
         HalfPageDown "half_page_down" "half a page down" "half page down" "⏬" ["ctrl+d"]
+        LineUp "line_up" "a line up" "line up" "🔼" ["shift+up"]
+        LineDown "line_down" "a line down" "line down" "🔽" ["shift+down"]
         Close "close" "close" "close" "❎" ["esc", "q", "f1", "?"]
     }
     Update {
@@ -1727,6 +1749,17 @@ mod tests {
         assert_eq!(Key::parse(&alt.spec()), Ok(alt));
         // A capital alone (Shift folded in) stays as it was.
         assert_eq!((Key::parse("G").unwrap().label(), Key::parse("G").unwrap().spec()), ("G".to_string(), "G".to_string()));
+    }
+
+    #[test]
+    fn line_keys_in_lists() {
+        let (map, _) = Keymap::load("");
+        for ctx in [Context::Threads, Context::Activity, Context::Huddles] {
+            let at = |key: &str| map.resolve(&[ctx, Context::Global], Mode::Normal, &[], k(key));
+            assert_eq!((at("shift+up"), at("shift+down")), (Resolved::Action(ctx, Action::LineUp), Resolved::Action(ctx, Action::LineDown)), "{ctx:?}");
+        }
+        let names: Vec<&str> = ACTIONS.iter().filter(|a| matches!(a.action, Action::LineUp | Action::LineDown)).map(|a| a.name).collect();
+        assert!(names.iter().all(|n| ["line_up", "line_down"].contains(n)) && !names.is_empty(), "{names:?}");
     }
 
     #[test]

@@ -26,8 +26,10 @@ pub struct Sidebar {
     pub items: Vec<Item>,
     /// Index into `items` (always a conversation when any exist).
     pub selected: usize,
-    /// First visible row.
+    /// The first row drawn at the last draw.
     pub offset: usize,
+    /// Its view, following the selection.
+    pub view: super::listview::Follow,
     /// Last drawn area, for mouse hit-testing.
     pub area: Rect,
     /// Item under the mouse pointer.
@@ -337,13 +339,14 @@ impl Sidebar {
     pub fn draw(&mut self, f: &mut Frame, area: Rect, ws: &Workspace, focused: bool) {
         self.area = area;
         let height = area.height.saturating_sub(2) as usize;
-        if self.selected < self.offset {
-            // With the section's header (and the gap above it) when it is the first.
-            let above = self.items[..self.selected].iter().rev().take_while(|i| !matches!(i, Item::Conversation(_))).count();
-            self.offset = self.selected.saturating_sub(above.max(1));
-        } else if height > 0 && self.selected >= self.offset + height {
-            self.offset = self.selected + 1 - height;
+        // The rows the selection stops at, each with the rows above it that it cannot stop at (a section's header and
+        // the gap above it): shown with it. The view follows the selection.
+        let mut stops = Vec::new();
+        for (n, _) in self.items.iter().enumerate().filter(|(_, i)| self.is_stop(i)) {
+            let from = stops.last().map_or(0, |(_, s): &(usize, std::ops::Range<usize>)| s.end);
+            stops.push((n, from..n + 1));
         }
+        self.offset = self.view.top(super::listview::ListLayout::new(stops, self.items.len(), height), self.selected);
         let width = area.width.saturating_sub(2) as usize;
         let lines: Vec<Line> = self
             .items
@@ -757,13 +760,71 @@ mod tests {
         // Scrolling up to a section's first conversation shows its header and the gap above.
         s.rebuild(&ws());
         s.select_id(&ws(), "D1");
-        s.offset = 10;
         let backend = ratatui::backend::TestBackend::new(30, 5);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal.draw(|f| s.draw(f, f.area(), &ws(), false)).unwrap();
         assert_eq!(s.offset, 7);
         assert_eq!(s.on_screen(), 7..10, "the rows drawn (three, to the end)");
         assert_eq!(Sidebar::default().on_screen(), 0..0, "none before the first draw");
+    }
+
+    #[test]
+    fn sidebar_selection_drives_view() {
+        use crate::tui::listview::fake_clock;
+        use crate::tui::viewport::GLIDE;
+        use std::time::{Duration, Instant};
+        let mut w = ws();
+        for n in 10..50 {
+            let id = format!("C{n}");
+            w.conversations.insert(id.clone(), Conversation { id, name: format!("chan{n}"), is_channel: true, is_member: true, ..Default::default() });
+        }
+        let mut s = Sidebar::default();
+        s.rebuild(&w);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 10)).unwrap();
+        let mut at = Instant::now();
+        let mut draw = |s: &mut Sidebar, at: Instant| {
+            fake_clock(at, true);
+            terminal.draw(|f| s.draw(f, f.area(), &w, true)).unwrap();
+        };
+        draw(&mut s, at);
+        let height = 8;
+        // ↓ to the last row shown: the view stays.
+        while s.selected + 1 < s.offset + height {
+            s.move_by(1);
+            draw(&mut s, at);
+            assert_eq!(s.offset, 0, "the selection moves on the view; the view stays");
+        }
+        // One more: the view glides one row, as the selection moved (no frame before it moves, then there).
+        s.move_by(1);
+        draw(&mut s, at);
+        assert_eq!(s.offset, 0, "a glide's first frame: where it was");
+        at += GLIDE;
+        draw(&mut s, at);
+        assert_eq!((s.offset, s.selected), (1, height), "the selection on the last row");
+        // Half a page (Ctrl+D): the selection as before; the view the least that shows it, in one glide.
+        let was = s.selected;
+        s.move_by(height as isize / 2);
+        at += GLIDE;
+        draw(&mut s, at);
+        at += GLIDE;
+        draw(&mut s, at);
+        assert_eq!(s.selected, was + height / 2);
+        assert_eq!(s.offset + height - 1, s.selected, "on the last row");
+        // Up to a section's first conversation: its header and the gap above it come into view too.
+        s.select_id(&w, "D1");
+        at += GLIDE;
+        draw(&mut s, at);
+        at += GLIDE;
+        draw(&mut s, at);
+        assert!(s.offset > 20, "at the end");
+        let first = s.items.iter().position(|i| matches!(i, Item::Conversation(_))).unwrap();
+        let Item::Conversation(id) = s.items[first].clone() else { unreachable!() };
+        s.select_row_of(&id);
+        assert_eq!(s.selected, first);
+        draw(&mut s, at);
+        at += GLIDE + Duration::from_millis(1);
+        draw(&mut s, at);
+        assert_eq!(s.offset, first - 2, "the gap and the header above it");
     }
 
     #[test]

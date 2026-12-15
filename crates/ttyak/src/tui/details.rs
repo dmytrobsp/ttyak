@@ -4,11 +4,13 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Tabs, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph, Tabs};
 use slack_core::types::{Conversation, Message};
 
+use super::listview::{FocusList, LineView, ListLayout};
 use super::state::Workspace;
 use super::text;
+use super::viewport::Intent;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -38,11 +40,14 @@ pub struct Details {
     /// The row and tab under the pointer.
     pub hover: Option<usize>,
     pub hover_tab: Option<usize>,
+    /// The list's view (the selection its focus) and About's (lines).
+    pub view: FocusList<usize>,
+    pub about: LineView,
 }
 
 impl Details {
     pub fn new(channel: String) -> Details {
-        Details { channel, tab: Tab::About, info: None, members: None, pins: None, selected: 0, area: Rect::default(), tab_spans: [(0, 0); 3], tab_row: 0, list: Rect::default(), first: 0, shown: 0, hover: None, hover_tab: None }
+        Details { channel, tab: Tab::About, info: None, members: None, pins: None, selected: 0, area: Rect::default(), tab_spans: [(0, 0); 3], tab_row: 0, list: Rect::default(), first: 0, shown: 0, hover: None, hover_tab: None, view: FocusList::default(), about: LineView::default() }
     }
 
     /// Which of the tabs is open.
@@ -54,6 +59,7 @@ impl Details {
         let i = TABS.iter().position(|t| *t == self.tab).unwrap_or(0) as isize;
         self.tab = TABS[(i + delta).rem_euclid(TABS.len() as isize) as usize];
         self.selected = 0;
+        self.view = FocusList::default();
     }
 
     /// Rows in the current list tab.
@@ -65,9 +71,37 @@ impl Details {
         }
     }
 
+    /// ↑/↓: the next row of a list (through the view's rules), a line of About.
     pub fn move_by(&mut self, delta: isize) {
-        let len = self.len();
-        self.selected = if len == 0 { 0 } else { (self.selected as isize + delta).clamp(0, len as isize - 1) as usize };
+        if self.tab == Tab::About {
+            self.about.push(Intent::Lines(delta));
+        } else {
+            self.key(Intent::Step(delta));
+        }
+    }
+
+    /// The wheel: `lines` lines of the tab shown (a list's selection follows once it is off the view).
+    pub fn scroll(&mut self, lines: isize) {
+        if self.tab == Tab::About {
+            self.about.push(Intent::Lines(lines));
+        } else {
+            self.key(Intent::Lines(lines));
+        }
+    }
+
+    /// PgUp/PgDn: half a view of the tab shown.
+    pub fn half(&mut self, dir: isize) {
+        if self.tab == Tab::About {
+            self.about.push(Intent::Half(dir));
+        } else {
+            self.key(Intent::Half(dir));
+        }
+    }
+
+    fn key(&mut self, intent: Intent<usize>) {
+        let mut sel = Some(self.selected);
+        self.view.key(intent, &mut sel);
+        self.selected = sel.unwrap_or(0);
     }
 
     /// The tab drawn at a terminal position.
@@ -112,24 +146,39 @@ impl Details {
             x = span.1 + 1;
         }
         self.tab_row = tabs.y;
-        (self.list, self.first) = (body, self.selected.saturating_sub((body.height as usize).saturating_sub(1)));
+        // A list's view (its selection the focus), or About's lines.
+        let height = body.height as usize;
+        let about = (self.tab == Tab::About).then(|| about(ws, conv).into_iter().flat_map(|l| text::wrap(l.spans, body.width as usize, vec![], vec![])).collect::<Vec<_>>());
+        self.first = match &about {
+            Some(lines) => self.about.top(lines.len(), body.width as usize, height),
+            None => {
+                let mut sel = Some(self.selected);
+                let first = self.view.top(ListLayout::rows(self.len(), 1, height), body.width as usize, &mut sel);
+                self.selected = sel.unwrap_or(0);
+                first
+            }
+        };
+        self.list = body;
         self.shown = match self.tab {
             Tab::About => 0,
-            _ => self.len().saturating_sub(self.first).min(body.height as usize),
+            _ => self.len().saturating_sub(self.first).min(height),
         };
         let index = TABS.iter().position(|t| *t == self.tab).unwrap_or(0);
         let hover_tab = self.hover_tab;
         let titles: Vec<Line> = titles.into_iter().enumerate().map(|(n, t)| if hover_tab == Some(n) && n != index { Line::styled(t, super::theme::hover_style()) } else { Line::from(t) }).collect();
         f.render_widget(Tabs::new(titles).select(index).highlight_style(Style::default().fg(super::theme::p().accent).add_modifier(Modifier::BOLD)), tabs);
-        let lines = match self.tab {
-            Tab::About => about(ws, conv),
-            Tab::Members => self.list(body.height as usize, self.members.as_deref().map(|m| m.iter().map(|u| member_line(ws, u)).collect())),
-            Tab::Pins => self.list(body.height as usize, self.pins.as_deref().map(|p| p.iter().map(|m| pin_line(ws, m, body.width as usize)).collect())),
+        let lines = match (self.tab, about) {
+            (_, Some(lines)) => {
+                let all = lines.len();
+                super::scroll::indicator_beside(f, popup, body, self.first, height, all, Style::default().fg(super::theme::p().accent));
+                lines.into_iter().skip(self.first).take(height).collect()
+            }
+            (Tab::Members, None) => self.list(height, self.members.as_deref().map(|m| m.iter().map(|u| member_line(ws, u)).collect())),
+            (_, None) => self.list(height, self.pins.as_deref().map(|p| p.iter().map(|m| pin_line(ws, m, body.width as usize)).collect())),
         };
-        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
+        f.render_widget(Paragraph::new(lines), body);
         if self.tab != Tab::About {
-            let height = body.height as usize;
-            super::scroll::indicator_beside(f, popup, body, self.selected.saturating_sub(height.saturating_sub(1)), height, self.len(), Style::default().fg(super::theme::p().accent));
+            super::scroll::indicator_beside(f, popup, body, self.first, height, self.len(), Style::default().fg(super::theme::p().accent));
         }
     }
 
@@ -139,10 +188,9 @@ impl Details {
         if rows.is_empty() {
             return vec![Line::styled("Nothing here.", Style::default().fg(super::theme::p().dim))];
         }
-        let start = self.selected.saturating_sub(height.saturating_sub(1));
         rows.into_iter()
             .enumerate()
-            .skip(start)
+            .skip(self.first)
             .take(height)
             .map(|(n, l)| if n == self.selected { super::theme::on_selection(l) } else if self.hover == Some(n) { l.style(super::theme::hover_style()) } else { l })
             .collect()
@@ -222,6 +270,8 @@ mod tests {
         d.members = Some(vec!["U1".into(), "U2".into()]);
         d.switch_tab(1);
         assert_eq!(d.tab, Tab::Members);
+        // (The keys move by the list as drawn.)
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 30)).unwrap().draw(|f| d.draw(f, f.area(), &Workspace::default())).unwrap();
         d.move_by(5);
         assert_eq!(d.selected, 1);
         d.switch_tab(-2);

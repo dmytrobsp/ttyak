@@ -947,8 +947,10 @@ pub struct Prefs {
     pub filter: String,
     /// Keys go to the filter (after `/`) until Enter or Esc.
     pub filter_focused: bool,
-    /// First row shown in the settings list.
+    /// The first row drawn in the settings list at the last draw.
     scroll: usize,
+    /// The list's view, following the selection.
+    pub view: super::listview::Follow,
     pub category: usize,
     pub selected: usize,
     /// The row a click selected (a second click on it acts); keys, another category or filter
@@ -1260,7 +1262,6 @@ impl Prefs {
         self.filter = filter;
         self.selected = 0;
         self.clicked = None;
-        self.scroll = 0;
     }
 
     /// A key while the filter has the focus: text goes into it (Space and letters too), the
@@ -1530,14 +1531,10 @@ impl Prefs {
         // The bindings' keys line up after their (short) labels, the settings' values after theirs.
         let width_of = |bindings: bool| (fields.iter().filter(|f| matches!(f, Field::Binding(_)) == bindings && !matches!(f, Field::GroupHeader(_))).map(|f| label_of(f).width()).max().unwrap_or(0) + 2).min(right.width as usize / 2 + 8);
         let (settings_w, bindings_w) = (width_of(false), width_of(true));
-        // Keep the selection in view (the Keys list is long).
+        // The view follows the selection (the Keys list is long).
         // Room is left under the rows for the help box, after a blank row.
         let room = super::prefs_help::list_rows(list_area.height) as usize;
-        if self.selected < self.scroll {
-            self.scroll = self.selected;
-        } else if self.selected >= self.scroll + room {
-            self.scroll = self.selected + 1 - room;
-        }
+        self.scroll = self.view.top(super::listview::ListLayout::rows(fields.len(), 1, room), self.selected);
         for (n, field) in fields.iter().enumerate().skip(self.scroll).take(room) {
             let selected = n == self.selected;
             let label_w = if matches!(field, Field::Binding(_)) && keys_shown { bindings_w } else { settings_w };
