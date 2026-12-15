@@ -54,6 +54,8 @@ pub struct Picker {
     /// First shown position of the last `visible` window (what a click's row number counts from).
     scroll: Cell<usize>,
     outcome: Option<Outcome>,
+    /// Keys by position in a Russian or Ukrainian layout (`о` is `j`; keys.toml's switch).
+    by_position: bool,
 }
 
 impl Picker {
@@ -64,7 +66,7 @@ impl Picker {
     /// A picker whose rows `marked` start marked (multi-choice only); indices that are not items that can be picked are
     /// left out.
     pub fn with_marks(rows: Vec<Row>, multi: bool, marked: &[usize]) -> Picker {
-        let mut p = Picker { rows, multi, cursor: None, marks: BTreeSet::new(), filter: String::new(), filtering: false, scroll: Cell::new(0), outcome: None };
+        let mut p = Picker { rows, multi, cursor: None, marks: BTreeSet::new(), filter: String::new(), filtering: false, scroll: Cell::new(0), outcome: None, by_position: true };
         if multi {
             p.marks = marked.iter().copied().filter(|&i| i < p.rows.len() && p.selectable(i)).collect();
         }
@@ -144,6 +146,9 @@ impl Picker {
     }
 
     pub fn key(&mut self, k: KeyEvent) -> Option<Outcome> {
+        // By position in a Cyrillic layout (`о` moves as `j`, Ctrl+С cancels); typed into the filter as it is.
+        let typed = k.code;
+        let k = crate::tui::layout::as_us(&k, self.by_position, self.filtering);
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
             return Some(Outcome::Cancelled);
         }
@@ -162,8 +167,11 @@ impl Picker {
                 self.filter.pop();
                 self.fix_cursor();
             }
-            KeyCode::Char(c) if self.filtering && !k.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.filter.push(c);
+            KeyCode::Char(_) if self.filtering && !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                // The character as typed (Alt+ф is `ф` here, never Alt+a's `a`).
+                if let KeyCode::Char(c) = typed {
+                    self.filter.push(c);
+                }
                 self.fix_cursor();
             }
             KeyCode::Char('/') => self.filtering = true,
@@ -324,6 +332,7 @@ pub fn choose_marked(question: &str, rows: Vec<Row>, marked: &[usize]) -> Result
 
 /// The driver of [`choose`] and [`choose_marked`].
 fn run(question: &str, mut picker: Picker) -> Result<Outcome> {
+    picker.by_position = crate::tui::keymap::user_by_position();
     let term_h = terminal::size()?.1 as usize;
     let list_h = picker.rows.len().min(term_h.saturating_sub(2)).max(1);
     let mut session = Session::start((list_h + 2) as u16)?;
@@ -449,6 +458,7 @@ fn read_line(line: &dyn Fn(&str) -> (String, String, String), initial: &str, kee
     let (w, h) = terminal::size()?;
     resized(w, h)?;
     let mut typed = initial.to_string();
+    let by_position = crate::tui::keymap::user_by_position();
     loop {
         draw_prompt(line(&typed))?;
         let ev = event::read()?;
@@ -457,21 +467,23 @@ fn read_line(line: &dyn Fn(&str) -> (String, String, String), initial: &str, kee
             resized(w, h)?;
             continue;
         }
-        if let Some(enter) = apply(&mut typed, &ev, keep) {
+        if let Some(enter) = apply(&mut typed, &ev, keep, by_position) {
             return Ok(enter.then_some(typed));
         }
     }
 }
 
 /// What a key or a paste does to the prompt's text `typed` (`keep` says what is kept of it): `Some(true)` for Enter,
-/// `Some(false)` for Esc and Ctrl+C, `None` to go on asking.
-fn apply(typed: &mut String, ev: &Event, keep: &dyn Fn(&str) -> String) -> Option<bool> {
+/// `Some(false)` for Esc and Ctrl+C (Ctrl+С too with `by_position`, keys.toml's switch), `None` to go on asking.
+fn apply(typed: &mut String, ev: &Event, keep: &dyn Fn(&str) -> String, by_position: bool) -> Option<bool> {
     match ev {
         Event::Paste(text) => {
             typed.push_str(text);
             *typed = keep(typed);
         }
         Event::Key(k) if k.kind != KeyEventKind::Release => {
+            // Ctrl+С is Ctrl+C in a Cyrillic layout with shortcuts by position on (letters are typed as they are).
+            let k = &crate::tui::layout::as_us(k, by_position, true);
             let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
             match k.code {
                 KeyCode::Char('c') if ctrl => return Some(false),
@@ -673,7 +685,7 @@ mod tests {
     fn code_after(events: &[Event]) -> String {
         let mut typed = String::new();
         for e in events {
-            assert!(apply(&mut typed, e, &code_chars).is_none());
+            assert!(apply(&mut typed, e, &code_chars, true).is_none());
         }
         typed
     }
@@ -703,10 +715,10 @@ mod tests {
         assert_eq!(code_after(&[Event::Paste("rep-oeu-extra".into())]), "REPOEU");
         // Backspace takes the last letter: the hyphen is only drawn, so it is stepped over.
         let mut typed = code_after(&keys("repo"));
-        assert!(apply(&mut typed, &Event::Key(k(KeyCode::Backspace)), &code_chars).is_none());
+        assert!(apply(&mut typed, &Event::Key(k(KeyCode::Backspace)), &code_chars, true).is_none());
         assert_eq!(code_mask(&typed), ("REP-".to_string(), "___".to_string()));
-        assert_eq!(apply(&mut typed, &Event::Key(k(KeyCode::Enter)), &code_chars), Some(true));
-        assert_eq!(apply(&mut typed, &Event::Key(k(KeyCode::Esc)), &code_chars), Some(false));
+        assert_eq!(apply(&mut typed, &Event::Key(k(KeyCode::Enter)), &code_chars, true), Some(true));
+        assert_eq!(apply(&mut typed, &Event::Key(k(KeyCode::Esc)), &code_chars, true), Some(false));
     }
 
     #[test]
@@ -714,9 +726,9 @@ mod tests {
         let same = |t: &str| t.to_string();
         let mut typed = String::new();
         for e in keys("a-b c") {
-            apply(&mut typed, &e, &same);
+            apply(&mut typed, &e, &same, true);
         }
-        apply(&mut typed, &Event::Paste("1!".into()), &same);
+        apply(&mut typed, &Event::Paste("1!".into()), &same, true);
         assert_eq!(typed, "a-b c1!");
     }
 
@@ -726,5 +738,47 @@ mod tests {
         assert_eq!(prompt_line("Workspace: ", "", &ph), ("Workspace: ".to_string(), String::new(), ".slack.com".to_string()));
         assert_eq!(prompt_line("Workspace: ", "acme", &ph).2, ".slack.com");
         assert_eq!(prompt_line("Workspace: ", "acme.example.com", &ph).2, "");
+    }
+
+    #[test]
+    fn the_chooser_by_key_position() {
+        let rows = || vec![item("one", true), item("two", true), item("three", true)];
+        let mut p = Picker::new(rows(), false);
+        // о is j, л is k.
+        p.key(ch('о'));
+        assert_eq!(p.cursor, Some(1));
+        p.key(ch('л'));
+        assert_eq!(p.cursor, Some(0));
+        // `/` (Shift+\ in Russian) filters; Cyrillic typed there is text.
+        p.key(ch('/'));
+        assert!(p.filtering);
+        p.key(ch('о'));
+        assert_eq!(p.filter, "о");
+        // Ctrl+С cancels, filtering or not.
+        assert!(matches!(p.key(KeyEvent::new(KeyCode::Char('с'), KeyModifiers::CONTROL)), Some(Outcome::Cancelled)));
+        // Off (keys.toml), letters are only themselves.
+        let mut off = Picker::new(rows(), false);
+        off.by_position = false;
+        off.key(ch('о'));
+        assert_eq!(off.cursor, Some(0));
+        assert!(off.key(KeyEvent::new(KeyCode::Char('с'), KeyModifiers::CONTROL)).is_none());
+        // A prompt: Ctrl+С cancels it, letters are typed.
+        let mut typed = String::new();
+        assert_eq!(apply(&mut typed, &Event::Key(ch('с')), &|s| s.to_string(), true), None);
+        assert_eq!(apply(&mut typed, &Event::Key(KeyEvent::new(KeyCode::Char('с'), KeyModifiers::CONTROL)), &|s| s.to_string(), true), Some(false));
+        assert_eq!(typed, "с");
+        // Off: Ctrl+С is itself, not Ctrl+C, in a prompt too.
+        assert_eq!(apply(&mut typed, &Event::Key(KeyEvent::new(KeyCode::Char('с'), KeyModifiers::CONTROL)), &|s| s.to_string(), false), None);
+    }
+
+    #[test]
+    fn the_choosers_filter_keeps_what_is_typed_with_alt() {
+        // Alt+ф while filtering is not Alt+a: the filter is text.
+        let mut p = Picker::new(vec![item("one", true), item("two", true)], false);
+        p.key(ch('/'));
+        p.key(KeyEvent::new(KeyCode::Char('ф'), KeyModifiers::ALT));
+        assert_eq!(p.filter, "ф");
+        // Ctrl+С still cancels there.
+        assert!(matches!(p.key(KeyEvent::new(KeyCode::Char('с'), KeyModifiers::CONTROL)), Some(Outcome::Cancelled)));
     }
 }

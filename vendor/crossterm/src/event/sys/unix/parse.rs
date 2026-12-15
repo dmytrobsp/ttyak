@@ -697,9 +697,13 @@ pub(crate) fn parse_csi_u_encoded_key_code(buffer: &[u8]) -> io::Result<Option<I
     // and the terminal sends a keyboard event containing shift, the sequence will
     // contain an additional codepoint separated by a ':' character which contains
     // the shifted character according to the keyboard layout.
+    // ttyak: the alternate keys are `code[:shifted[:base]]`, by position: the shifted field may be empty
+    // (`1081::113`) and is read (and skipped) whether or not Shift is down, so the base key that follows is kept.
+    let shifted_field = codepoints.next(); // ttyak:
+    let base_field = codepoints.next(); // ttyak:
+    let shift_held = modifiers.contains(KeyModifiers::SHIFT); // ttyak:
     if modifiers.contains(KeyModifiers::SHIFT) {
-        if let Some(shifted_c) = codepoints
-            .next()
+        if let Some(shifted_c) = shifted_field // ttyak: was `codepoints.next()`
             .and_then(|codepoint| codepoint.parse::<u32>().ok())
             .and_then(char::from_u32)
         {
@@ -707,13 +711,24 @@ pub(crate) fn parse_csi_u_encoded_key_code(buffer: &[u8]) -> io::Result<Option<I
             modifiers.set(KeyModifiers::SHIFT, false);
         }
     }
+    // ttyak: the base-layout key: the PC-101 key at the same position (a functional key or a character).
+    let base_layout_code = base_field
+        .and_then(|codepoint| codepoint.parse::<u32>().ok())
+        .and_then(|codepoint| {
+            translate_functional_key_code(codepoint)
+                .map(|(code, _)| code)
+                .or_else(|| char::from_u32(codepoint).map(KeyCode::Char))
+        });
 
-    let input_event = Event::Key(KeyEvent::new_with_kind_and_state(
-        keycode,
-        modifiers,
-        kind,
-        state_from_keycode | state_from_modifiers,
-    ));
+    let input_event = Event::Key(
+        KeyEvent::new_with_kind_and_state(
+            keycode,
+            modifiers,
+            kind,
+            state_from_keycode | state_from_modifiers,
+        )
+        .with_base_layout_code(base_layout_code, shift_held), // ttyak:
+    );
 
     Ok(Some(InternalEvent::Event(input_event)))
 }
@@ -1761,6 +1776,52 @@ mod tests {
                 KeyModifiers::ALT,
             )))),
         );
+    }
+
+    // ttyak: the base-layout key (kitty flag 4, `code[:shifted[:base]]`) is kept, with "Shift was down".
+    fn key_of(seq: &[u8]) -> KeyEvent {
+        match parse_event(seq, false).unwrap() {
+            Some(InternalEvent::Event(Event::Key(k))) => k,
+            other => panic!("not a key: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_parse_csi_u_keeps_the_base_layout_key() {
+        // Ctrl+й in a Cyrillic layout: an empty shifted field, base `q`.
+        let k = key_of(b"\x1B[1081::113;5u");
+        assert_eq!(k, KeyEvent::new(KeyCode::Char('й'), KeyModifiers::CONTROL));
+        assert_eq!(k.base_layout_code, Some(KeyCode::Char('q')));
+        assert!(!k.base_layout_shift);
+        // Ctrl+Shift+й: the shifted key replaces the code, crossterm drops SHIFT, the base stays.
+        let k = key_of(b"\x1B[1081:1049:113;6u");
+        assert_eq!(k, KeyEvent::new(KeyCode::Char('Й'), KeyModifiers::CONTROL));
+        assert_eq!(k.base_layout_code, Some(KeyCode::Char('q')));
+        assert!(k.base_layout_shift);
+        // Alt+й.
+        let k = key_of(b"\x1B[1081::113;3u");
+        assert_eq!(k, KeyEvent::new(KeyCode::Char('й'), KeyModifiers::ALT));
+        assert_eq!(k.base_layout_code, Some(KeyCode::Char('q')));
+        assert!(!k.base_layout_shift);
+    }
+
+    #[test]
+    fn test_parse_csi_u_without_a_base_layout_key() {
+        // Ctrl+a in a Latin layout: no base sent.
+        let k = key_of(b"\x1B[97;5u");
+        assert_eq!(k, KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(k.base_layout_code, None);
+        // Alacritty: Ctrl+й with no alternate keys at all.
+        let k = key_of(b"\x1B[1081;5u");
+        assert_eq!(k, KeyEvent::new(KeyCode::Char('й'), KeyModifiers::CONTROL));
+        assert_eq!(k.base_layout_code, None);
+        // Ctrl+Shift+a under flag 4: the shifted key, no base.
+        let k = key_of(b"\x1B[97:65;6u");
+        assert_eq!(k, KeyEvent::new(KeyCode::Char('A'), KeyModifiers::CONTROL));
+        assert_eq!(k.base_layout_code, None);
+        // KeyEvent::new never has one, and the base key takes no part in equality.
+        assert_eq!(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE).base_layout_code, None);
+        assert!(!KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE).base_layout_shift);
     }
 
     #[test]

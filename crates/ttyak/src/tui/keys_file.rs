@@ -3,7 +3,7 @@
 
 use toml_edit::{DocumentMut, Item, Table, Value};
 
-use super::keymap::{Context, Key, Keymap, ACTIONS, GROUPS};
+use super::keymap::{Context, Key, Keymap, ACTIONS, BY_POSITION, GROUPS};
 
 /// One change to `keys.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +16,8 @@ pub enum Change {
     InsertLeader(Option<String>),
     /// A prefix's name and icon in `[groups]`; both `None` removes the entry.
     Group { prefix: String, name: Option<String>, icon: Option<String> },
+    /// Shortcuts by key position (`shortcuts_by_position`); `None` removes the entry (back to the default, on).
+    ByPosition(Option<bool>),
 }
 
 /// The file text with `change` applied and nothing else touched; Err when the text does not parse.
@@ -25,6 +27,10 @@ pub fn apply(text: &str, change: &Change) -> Result<String, String> {
         Change::Binding { context, name, seqs } => set(&mut doc, context.name(), name, seqs.as_ref().map(|s| Value::Array(s.iter().map(|s| Value::from(s.as_str())).collect())))?,
         Change::Leader(key) => set_root(&mut doc, "leader", key.as_deref()),
         Change::InsertLeader(key) => set_root(&mut doc, "insert_leader", key.as_deref()),
+        Change::ByPosition(Some(on)) => set_value(doc.as_table_mut(), BY_POSITION, Value::from(*on)),
+        Change::ByPosition(None) => {
+            doc.remove(BY_POSITION);
+        }
         Change::Group { prefix, name, icon } => {
             let value = match (name, icon) {
                 (None, None) => None,
@@ -76,6 +82,7 @@ pub fn saved_note(path: &str, warnings: &[String], change: &Change) -> String {
         Change::Binding { name, .. } => name.to_string(),
         Change::Leader(_) => "leader".into(),
         Change::InsertLeader(_) => "insert_leader".into(),
+        Change::ByPosition(_) => BY_POSITION.into(),
         Change::Group { prefix, .. } => prefix.clone(),
     };
     // Whole words only: `copy` is not in `copy_link`.
@@ -143,6 +150,7 @@ pub fn template(keys: &Keymap) -> String {
     let mut out = String::from("# ttyak key bindings. Everything here is the default; change or remove a line.\n# An action is a key or a list of keys (\"ctrl+k\", \"<leader> s\", [\"G\", \"end\"]); [] unbinds it.\n# A line that is left out keeps its default. F6 > Keys edits this file without touching your comments.\n\n");
     let leader = |key: Option<Key>| quote(&key.map(|k| k.spec()).unwrap_or_default());
     out += &format!("# The leader of the panes, and of typing and dialogs (\"\" for none).\nleader = {}\ninsert_leader = {}\n\n", leader(keys.leader), leader(keys.insert_leader));
+    out += &format!("# In Russian and Ukrainian layouts, shortcuts follow the key's position as in EN (й is q, Ctrl+в is Ctrl+d);\n# typed text is not affected. false: keys match by the character only.\n{BY_POSITION} = {}\n\n", keys.by_position);
     out += "# Names (and icons) of the prefixes in the which-key popup.\n[groups]\n";
     for (seq, name, icon) in GROUPS {
         out += &format!("{} = {{ name = {}, icon = {} }}\n", quote(seq), quote(name), quote(icon));
@@ -364,5 +372,30 @@ mod tests {
         }
         assert!(text.contains("react = ") && text.contains("  # "), "{text}");
         assert_eq!(map.group(&[LEADER, Key::parse("h").unwrap()]).map(|g| g.1), Some("🎧".to_string()));
+    }
+
+    #[test]
+    fn the_switch_is_one_line_and_the_rest_stays() {
+        let text = "# my keys\nleader = \"space\"  # the leader\n\n[messages]\n# mine\nreact = \"r\"\n";
+        let out = apply(text, &Change::ByPosition(Some(false))).unwrap();
+        assert_eq!(out.lines().count(), text.lines().count() + 1, "{out}");
+        assert!(out.contains("shortcuts_by_position = false\n"), "{out}");
+        assert!(out.contains("# my keys\n") && out.contains("leader = \"space\"  # the leader\n") && out.contains("[messages]\n# mine\nreact = \"r\"\n"), "{out}");
+        let (map, warnings) = Keymap::load(&out);
+        assert!(warnings.is_empty() && !map.by_position, "{warnings:?}");
+        let on = apply(&out, &Change::ByPosition(Some(true))).unwrap();
+        assert_eq!(on, out.replace("shortcuts_by_position = false", "shortcuts_by_position = true"), "the same line");
+        assert!(Keymap::load(&on).0.by_position);
+        assert_eq!(apply(&out, &Change::ByPosition(None)).unwrap(), text, "reset: the line goes");
+        assert_eq!(saved_note("/k.toml", &[], &Change::ByPosition(Some(false))), "/k.toml");
+    }
+
+    #[test]
+    fn the_template_has_the_switch() {
+        let text = template(&Keymap::load("").0);
+        assert!(text.contains("\nshortcuts_by_position = true\n"), "{text}");
+        assert!(Keymap::load(&text).0.by_position);
+        let off = template(&Keymap::load("shortcuts_by_position = false\n").0);
+        assert!(off.contains("\nshortcuts_by_position = false\n") && !Keymap::load(&off).0.by_position);
     }
 }

@@ -23,6 +23,9 @@ on a conversation the conversation's. Whether it shows, its corner, delay, heigh
 Ctrl+Space is also what macOS uses to switch input sources, and Windows input methods may take it. If ttyak never sees
 it, rebind `insert_leader` in F6 → Keys.
 
+In a Russian or Ukrainian layout the keys work by their position, as in EN: `й` is `q`, Ctrl+в is Ctrl+d, `Space с x`
+is `Space c x`; typed text stays as typed ([Keyboard layouts](Rebinding-keys#keyboard-layouts)).
+
 ## Everywhere
 
 | Key | |

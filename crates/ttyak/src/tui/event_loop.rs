@@ -3374,6 +3374,13 @@ impl App {
         self.save_keys(&change);
     }
 
+    /// The key a press records in F6 → Keys: the US key at its position in a Russian or Ukrainian layout (`й` records
+    /// `q`, so the binding works in both layouts), else as typed.
+    fn record_as(&self, k: &crossterm::event::KeyEvent) -> Key {
+        let candidates = super::layout::candidates(k, self.keys.by_position, false);
+        candidates.last().copied().unwrap_or_else(|| Key::from_event(k))
+    }
+
     /// End a recording once its pause is over (at the top of the loop).
     fn sync_recording(&mut self, now: std::time::Instant) {
         if let Some(r) = self.prefs.as_mut().and_then(|p| p.recording.as_mut()) {
@@ -3551,6 +3558,12 @@ impl App {
         let Some(p) = self.prefs.as_mut() else { return };
         (p.saved, p.clicked) = (None, None);
         let field = p.selected_field(&self.keys);
+        // Shortcuts by key position: written to keys.toml, read on the next key.
+        if field == Some(super::prefs::Field::ByPosition) {
+            let change = super::prefs::by_position_change(&self.keys);
+            self.save_keys(&change);
+            return;
+        }
         // A group's name: written to keys.toml.
         if let Some(super::prefs::Field::GroupHeader(_)) = field {
             if let Some(change) = p.group_edit(&self.keys) {
@@ -4223,7 +4236,19 @@ impl App {
 
     /// What a key press means now (after any pending keys).
     fn resolve(&self, k: &crossterm::event::KeyEvent) -> Resolved {
-        self.keys.resolve(&self.active_contexts(), self.mode(), self.pending.keys(), Key::from_event(k))
+        self.keys.press_any(&self.active_contexts(), self.mode(), self.pending.keys(), &self.candidates(k)).0
+    }
+
+    /// The keys a press stands for: as typed, then the US key at its position in a Russian or Ukrainian layout
+    /// (unless keys.toml turns that off); a plain letter that starts nothing while typing is only itself.
+    fn candidates(&self, k: &crossterm::event::KeyEvent) -> Vec<Key> {
+        super::layout::candidates(k, self.keys.by_position, self.typing() && self.pending.keys().is_empty())
+    }
+
+    /// Whether keys type text where they go now: the composer, a dialog's text field, the switcher, search, the
+    /// pickers, the key list's filter, the save dialog's folder, the mover's new name.
+    fn typing(&self) -> bool {
+        self.mode() == Mode::Insert || self.overlay().is_some_and(Context::types_text) || self.prefs.as_ref().is_some_and(|p| p.filter_focused) || self.save.as_ref().is_some_and(|d| d.editing) || self.mover.as_ref().is_some_and(|m| m.naming.is_some())
     }
 
     /// Drop the status bar's message (a command key was pressed), unless work it names goes on.
@@ -4247,12 +4272,16 @@ impl App {
         let typed = Key::from_event(k);
         // Backspace goes back a key, unless the sequence binds it (`^␣ Backspace` clears the box).
         let bound = k.code == crossterm::event::KeyCode::Backspace && k.modifiers.is_empty() && !super::which_key::backspace_goes_back(&self.keys, &self.active_contexts(), mode, self.pending.keys());
-        if !bound && super::which_key::handle_key(&mut self.pending, self.which_key.as_mut(), typed) {
+        let candidates = self.candidates(k);
+        // The typed key first: a user's own `<leader> ctrl+в` is no page turn.
+        let typed_binds = candidates.len() > 1 && self.keys.press(&self.active_contexts(), mode, self.pending.keys(), typed).0 != Resolved::None;
+        let paging = if typed_binds { &candidates[..1] } else { &candidates[..] };
+        if !bound && super::which_key::handle_key(&mut self.pending, self.which_key.as_mut(), paging) {
             self.clear_note();
             self.pending_since = Some(std::time::Instant::now());
             return true;
         }
-        let (resolved, key) = self.keys.press(&self.active_contexts(), mode, self.pending.keys(), typed);
+        let (resolved, key) = self.keys.press_any(&self.active_contexts(), mode, self.pending.keys(), &candidates);
         if clears_note(&resolved, !self.pending.keys().is_empty()) {
             self.clear_note();
         }
@@ -4266,8 +4295,14 @@ impl App {
             Resolved::None if !self.pending.keys().is_empty() => {
                 let mut seq = self.pending.typed().to_vec();
                 seq.push(typed);
+                // The key had a translation: the sequence as looked up too (`␣ с ч (c x)`).
+                let looked_up = candidates.get(1).map(|us| {
+                    let mut seq: Vec<Key> = self.pending.keys().iter().copied().filter(|k| *k != super::keymap::LEADER).collect();
+                    seq.push(*us);
+                    format!(" ({})", self.keys.show(&seq))
+                });
                 self.pending.clear();
-                self.status = format!("{} is not bound here", self.keys.show(&seq));
+                self.status = format!("{}{} is not bound here", self.keys.show(&seq), looked_up.unwrap_or_default());
                 true
             }
             Resolved::None => false,
@@ -4293,7 +4328,7 @@ impl App {
 
     /// The action of a key press in `context` alone (after any pending keys), if any.
     fn action_in(&self, context: Context, k: &crossterm::event::KeyEvent) -> Option<Action> {
-        match self.keys.resolve(&[context], self.mode(), self.pending.keys(), Key::from_event(k)) {
+        match self.keys.press_any(&[context], self.mode(), self.pending.keys(), &self.candidates(k)).0 {
             Resolved::Action(_, a) => Some(a),
             Resolved::Pending | Resolved::None => None,
         }
@@ -5732,6 +5767,10 @@ fn place_gone(ws: &Workspace, place: &Place) -> bool {
 /// Returns false to quit.
 fn handle_terminal(app: &mut App, ev: Event) -> bool {
     if let Event::Key(k) = &ev {
+        // What the terminal reported for a key with Ctrl/Alt (never a plain key: typed text stays out of the log).
+        if k.modifiers.intersects(crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT) {
+            tracing::debug!(code = ?k.code, modifiers = ?k.modifiers, kind = ?k.kind, base = ?k.base_layout_code, shift = k.base_layout_shift, "key");
+        }
         if k.kind != KeyEventKind::Release && app.hold_sequence(k) {
             return true;
         }
@@ -5821,20 +5860,24 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
     }
     match ev {
         Event::Key(k) if k.kind != KeyEventKind::Release && app.menu.is_some() => {
-            let action = app.action_in(Context::Menu, &k);
+            // Each key the press stands for in turn, as typed first (a user's item key `й` before the menu's `q` it is
+            // by position): the menu's own action, else an item's own key (`r` for the `␣r` shown beside it).
+            let Some(m) = app.menu.as_ref() else { return true };
+            let choice = app.candidates(k).into_iter().find_map(|key| match app.keys.resolve(&[Context::Menu], app.mode(), app.pending.keys(), key) {
+                Resolved::Action(_, action) => Some(Ok(action)),
+                _ => m.item_for_key(&[key]).and_then(|item| m.items.iter().position(|i| i.0 == item)).map(Err),
+            });
             let Some(m) = app.menu.as_mut() else { return true };
-            match action {
-                Some(Action::Up) => m.move_by(-1),
-                Some(Action::Down) => m.move_by(1),
-                Some(Action::Open) => app.run_menu(),
-                Some(Action::Close) => app.menu = None,
-                // An item's own key runs it (`r` for the `␣r` shown beside it).
-                _ => {
-                    if let Some(n) = m.item_for_key(Key::from_event(k)).and_then(|item| m.items.iter().position(|i| i.0 == item)) {
-                        m.selected = n;
-                        app.run_menu();
-                    }
+            match choice {
+                Some(Ok(Action::Up)) => m.move_by(-1),
+                Some(Ok(Action::Down)) => m.move_by(1),
+                Some(Ok(Action::Open)) => app.run_menu(),
+                Some(Ok(Action::Close)) => app.menu = None,
+                Some(Err(n)) => {
+                    m.selected = n;
+                    app.run_menu();
                 }
+                _ => {}
             }
         }
         // The reaction picker: a click on an emoji reacts with it, a click outside closes it.
@@ -5921,7 +5964,10 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 _ => {}
             }
         }
-        Event::Key(k) if k.kind != KeyEventKind::Release && app.prefs.as_ref().is_some_and(|p| p.recording.is_some()) => app.record_key(Key::from_event(&k)),
+        Event::Key(k) if k.kind != KeyEventKind::Release && app.prefs.as_ref().is_some_and(|p| p.recording.is_some()) => {
+            let key = app.record_as(&k);
+            app.record_key(key);
+        }
         Event::Key(k) if k.kind != KeyEventKind::Release && app.prefs.as_ref().is_some_and(|p| p.picker.is_some()) => app.theme_picker_key(&k),
         Event::Key(k) if k.kind != KeyEventKind::Release && app.prefs.as_ref().is_some_and(|p| p.editing.is_some()) => {
             let action = app.action_in(Context::TextField, &k);
@@ -5980,6 +6026,7 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                     }
                     Some(Field::Leader) => app.save_keys(&Change::Leader(None)),
                     Some(Field::InsertLeader) => app.save_keys(&Change::InsertLeader(None)),
+                    Some(Field::ByPosition) => app.save_keys(&Change::ByPosition(None)),
                     _ => {}
                 },
                 _ => {}
@@ -7854,7 +7901,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
         note,
         update: app.update_available.as_ref().filter(|_| app.update_pill).map(|l| l.version.to_string()),
     };
-    let showcmd = app.keys.show(app.pending.typed());
+    let showcmd = app.keys.show(&app.pending.shown());
     let line = super::status::line(pill, &info, &showcmd, &hints, status.width);
     // The update pill ends the line when it is shown.
     app.update_pill_area = match line.spans.last().filter(|s| info.update.is_some() && s.content.contains('⬆')) {
@@ -13697,5 +13744,185 @@ mod tests {
         assert!(!app.messages.jump_to_new, "the view stays yours");
         drawn(&mut app);
         assert_eq!(app.messages.selected, picked);
+    }
+
+    /// `c` (no Ctrl/Alt), as the terminal sends it, through the whole key path (sequences held).
+    fn type_key(app: &mut super::App, c: char) {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let mods = if c.is_uppercase() { KeyModifiers::SHIFT } else { KeyModifiers::NONE };
+        assert!(super::handle_terminal(app, Event::Key(KeyEvent::new(KeyCode::Char(c), mods))));
+    }
+
+    #[tokio::test]
+    async fn cyrillic_letters_typed_into_each_text_field_stay_letters_and_fire_nothing() {
+        use super::super::sections::MovePicker;
+        use super::Focus;
+        // (target, open it, what was typed into it)
+        type Open = fn(&mut super::App);
+        type Text = fn(&super::App) -> String;
+        let targets: [(&str, Open, Text); 7] = [
+            ("composer", |a| a.focus = Focus::Composer, |a| a.composer.text()),
+            ("switcher", |a| a.switcher = Some(Default::default()), |a| a.switcher.as_ref().unwrap().query.clone()),
+            ("search", |a| a.search = Some(Default::default()), |a| a.search.as_ref().unwrap().query.clone()),
+            ("picker", |a| a.picker = Some((Default::default(), "C1".into(), "1.0".into())), |a| a.picker.as_ref().unwrap().0.query.clone()),
+            ("the key list's filter", |a| {
+                let mut p = super::super::prefs::Prefs::default();
+                p.filter_focused = true;
+                a.prefs = Some(p);
+            }, |a| a.prefs.as_ref().unwrap().filter.clone()),
+            ("the save folder", |a| {
+                let mut d = super::super::save::SaveDialog::new(vec![slack_core::types::File { id: "F1".into(), name: "a.txt".into(), ..Default::default() }], std::path::Path::new("/tmp/x"));
+                (d.editing, d.folder) = (true, String::new());
+                a.save = Some(d);
+            }, |a| a.save.as_ref().unwrap().folder.clone()),
+            ("the mover's new name", |a| {
+                let mut m = MovePicker::new(&a.ws, "C1".into());
+                m.naming = Some(String::new());
+                a.mover = Some(m);
+            }, |a| a.mover.as_ref().unwrap().naming.clone().unwrap()),
+        ];
+        // Each translates to a default key somewhere (q close, j/k move, a tick all, / filter, G bottom, y yes).
+        let typed = "йоліфП.н";
+        for (name, open, text) in targets {
+            let (mut app, _net) = with_channels(&["C1"]);
+            open(&mut app);
+            let (focus, overlay, current) = (app.focus, app.overlay(), app.current.clone());
+            for c in typed.chars() {
+                type_key(&mut app, c);
+            }
+            assert_eq!(text(&app), typed, "{name}");
+            assert_eq!((app.focus, app.overlay(), app.current.clone(), app.status.as_str()), (focus, overlay, current, ""), "{name}: nothing fired");
+            assert!(app.pending.keys().is_empty(), "{name}: no sequence");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_save_binding_on_a_letter_never_takes_the_folder_fields_text() {
+        // The folder field also looks at the save dialog's keys (Tab completes): a user's `folder = "a"` must not
+        // turn a typed `ф` into a completion.
+        let (mut app, _net) = with_channels(&["C1"]);
+        app.keys = super::Keymap::load("[save]\nfolder = \"a\"\n").0;
+        let mut d = super::super::save::SaveDialog::new(vec![slack_core::types::File { id: "F1".into(), name: "a.txt".into(), ..Default::default() }], std::path::Path::new("/tmp/x"));
+        (d.editing, d.folder) = (true, "/tmp/".into());
+        app.save = Some(d);
+        type_key(&mut app, 'ф');
+        assert_eq!(app.save.as_ref().unwrap().folder, "/tmp/ф");
+        // In the list (not editing) `ф` is the user's `a`: the folder field opens.
+        app.save.as_mut().unwrap().editing = false;
+        type_key(&mut app, 'ф');
+        assert!(app.save.as_ref().unwrap().editing);
+    }
+
+    #[tokio::test]
+    async fn the_save_list_ticks_all_on_a_cyrillic_a() {
+        let (mut app, _net) = with_channels(&["C1"]);
+        let files = vec![slack_core::types::File { id: "F1".into(), name: "a.txt".into(), ..Default::default() }, slack_core::types::File { id: "F2".into(), name: "b.txt".into(), ..Default::default() }];
+        app.save = Some(super::super::save::SaveDialog::new(files, std::path::Path::new("/tmp/x")));
+        let before = format!("{:?}", app.save.as_ref().unwrap().ticked);
+        type_key(&mut app, 'ф');
+        assert_ne!(format!("{:?}", app.save.as_ref().unwrap().ticked), before, "ф is a: tick all / none");
+    }
+
+    #[tokio::test]
+    async fn a_sequence_shows_the_keys_looked_up_and_tells_both_when_unbound() {
+        let (mut app, _net) = with_channels(&["C1"]);
+        type_key(&mut app, ' ');
+        type_key(&mut app, 'с');
+        assert_eq!(app.pending.keys(), [super::super::keymap::LEADER, super::Key::parse("c").unwrap()], "the US key is held");
+        assert_eq!(app.keys.show(&app.pending.shown()), app.keys.show(&[super::Key::parse("space").unwrap(), super::Key::parse("c").unwrap()]), "showcmd: as looked up");
+        let title = super::super::which_key::title(&app.keys, &app.active_contexts(), &app.pending);
+        assert!(title.starts_with(&app.keys.show(&[super::Key::parse("space").unwrap(), super::Key::parse("c").unwrap()])), "{title}");
+        type_key(&mut app, 'ж');
+        assert_eq!(app.status, "␣сж (c;) is not bound here");
+        assert!(app.pending.keys().is_empty());
+        // Without a translation, as before.
+        type_key(&mut app, ' ');
+        type_key(&mut app, 'c');
+        type_key(&mut app, '1');
+        assert_eq!(app.status, "␣c1 is not bound here");
+    }
+
+    #[tokio::test]
+    async fn recording_a_cyrillic_key_records_the_us_key() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, _net) = test_app();
+        let key = |s: &str| super::Key::parse(s).unwrap();
+        // So the binding works in both layouts (to bind `й` itself, keys.toml).
+        assert_eq!(app.record_as(&KeyEvent::new(KeyCode::Char('й'), KeyModifiers::NONE)), key("q"));
+        assert_eq!(app.record_as(&KeyEvent::new(KeyCode::Char('в'), KeyModifiers::CONTROL)), key("ctrl+d"));
+        assert_eq!(app.record_as(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)), key("x"));
+        app.keys.by_position = false;
+        assert_eq!(app.record_as(&KeyEvent::new(KeyCode::Char('й'), KeyModifiers::NONE)), key("й"), "off: as typed");
+    }
+
+    #[tokio::test]
+    async fn the_switch_off_leaves_every_key_as_typed() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, _net) = with_channels(&["C1"]);
+        app.keys = super::Keymap::load("shortcuts_by_position = false\n").0;
+        let ctrl = KeyEvent::new(KeyCode::Char('й'), KeyModifiers::CONTROL).with_base_layout_code(Some(KeyCode::Char('q')), false);
+        assert_eq!(app.candidates(&ctrl), [super::Key::parse("ctrl+й").unwrap()]);
+        assert_eq!(app.resolve(&ctrl), super::Resolved::None, "no quit");
+        // F6's switch applies to the next press: no restart.
+        app.keys.by_position = true;
+        assert_eq!(app.resolve(&ctrl), super::Resolved::Action(super::Context::Global, super::Action::Quit));
+    }
+
+    #[tokio::test]
+    async fn altgr_text_reaches_the_composer_and_is_never_translated() {
+        // #76: AltGr characters as the patched crossterm reports them on Windows (no Ctrl/Alt; no base key, as the
+        // scan code's US key is not what AltGr typed), and as Ctrl+Alt (the report before the patch, and Linux's
+        // Ctrl+Alt): German @ and €, Polish ą, Ukrainian (enhanced) ґ on the г key.
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use super::Focus;
+        let (mut app, _net) = with_channels(&["C1"]);
+        app.focus = Focus::Composer;
+        for c in ['@', '€', 'ą', 'ґ'] {
+            assert!(super::handle_terminal(&mut app, Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))));
+        }
+        assert_eq!(app.composer.text(), "@€ąґ");
+        assert_eq!((app.focus, app.status.as_str()), (Focus::Composer, ""));
+        // On Windows a Ctrl+Alt ґ with its key's scan code (u) is no shortcut in NORMAL (AltGr text); elsewhere Ctrl+Alt
+        // with a Cyrillic letter is a real Ctrl+Alt key.
+        app.focus = Focus::Messages;
+        let altgr = KeyEvent::new(KeyCode::Char('ґ'), KeyModifiers::CONTROL | KeyModifiers::ALT).with_base_layout_code(Some(KeyCode::Char('u')), false);
+        assert_eq!(app.candidates(&altgr).len(), if cfg!(windows) { 1 } else { 2 });
+    }
+
+    #[tokio::test]
+    async fn a_menu_item_on_a_cyrillic_key_beats_the_menus_translated_close() {
+        // The typed key first: a user's item key `й` runs its item, though `й` is `q` (close) by position.
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, _net) = with_channels(&["C1"]);
+        app.keys = super::Keymap::load("[sidebar]\ndetails = \"<leader> й\"\n").0;
+        let all = super::super::menu::Offers { own: false, open: false, save: false, text: false, reply: false };
+        app.menu = Some(super::super::menu::Menu::new(super::super::menu::Target::Conversation, (70, 20), &app.keys, all, true, false, false));
+        assert!(super::handle_event(&mut app, Event::Key(KeyEvent::new(KeyCode::Char('й'), KeyModifiers::NONE))));
+        assert!(app.menu.is_none() && app.details.is_some(), "the details item ran");
+        // Without the user's key, `й` is the menu's `q`: close.
+        app.details = None;
+        app.keys = super::Keymap::load("").0;
+        app.menu = Some(super::super::menu::Menu::new(super::super::menu::Target::Conversation, (70, 20), &app.keys, all, true, false, false));
+        assert!(super::handle_event(&mut app, Event::Key(KeyEvent::new(KeyCode::Char('й'), KeyModifiers::NONE))));
+        assert!(app.menu.is_none() && app.details.is_none(), "closed");
+    }
+
+    #[tokio::test]
+    async fn which_key_pages_on_a_translated_ctrl_d_unless_the_typed_key_is_bound() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let ctrl_v = || Event::Key(KeyEvent::new(KeyCode::Char('в'), KeyModifiers::CONTROL));
+        // Ctrl+в is Ctrl+d: the open panel pages.
+        let (mut app, _net) = with_channels(&["C1"]);
+        type_key(&mut app, ' ');
+        app.which_key = Some(Default::default());
+        assert!(super::handle_terminal(&mut app, ctrl_v()));
+        assert_eq!(app.which_key.as_ref().map(|p| p.page), Some(1));
+        // A user's `<leader> ctrl+в`: the typed key wins, the action runs.
+        let (mut app, _net) = with_channels(&["C1"]);
+        app.keys = super::Keymap::load("[global]\nsearch = \"<leader> ctrl+в\"\n").0;
+        type_key(&mut app, ' ');
+        app.which_key = Some(Default::default());
+        assert!(super::handle_terminal(&mut app, ctrl_v()));
+        assert!(app.search.is_some(), "search opened, no paging");
     }
 }
