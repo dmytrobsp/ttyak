@@ -15190,4 +15190,25 @@ mod tests {
         press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
         assert_eq!(app.picker.as_ref().unwrap().0.selected, half as usize, "the picker: half the list's height");
     }
+
+    #[tokio::test]
+    async fn z_on_a_following_snippet_keeps_its_top() {
+        use slack_core::types::{File, Message};
+        let (mut app, _net) = with_channels(&["C1"]);
+        let mut messages: Vec<Message> = (1..=80).map(|k| Message { ts: top_ts(k), user: Some("U2".into()), text: format!("message number {k:03}"), ..Default::default() }).collect();
+        messages[79].files = vec![File { id: "FN".into(), name: "newest.rs".into(), title: "newest.rs".into(), mode: "snippet".into(), filetype: "text".into(), preview: Some("p1\np2\np3\np4\np5".into()), lines: Some(80), url_private_download: Some("http://127.0.0.1:9/f".into()), ..Default::default() }];
+        app.ws.timelines.insert("C1".into(), super::super::state::Timeline { messages, loaded: true, ..Default::default() });
+        app.focus = super::Focus::Messages;
+        app.messages.pick(top_ts(80));
+        let top = |app: &mut super::App| drawn(app).iter().position(|r| r.contains("newest.rs"));
+        let before = top(&mut app);
+        assert!(before.is_some());
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert!(shown(&mut app, "loading…"));
+        assert_eq!(top(&mut app), before, "the loading row: the message's top stays on its row");
+        let text: String = (1..=80).map(|n| format!("text {n}")).collect::<Vec<_>>().join("\n");
+        super::handle_net(&mut app, super::Net::SnippetText { id: "FN".into(), result: Ok(text) });
+        assert_eq!(top(&mut app), before, "and when the text arrives");
+        assert!(shown(&mut app, "text 3"));
+    }
 }

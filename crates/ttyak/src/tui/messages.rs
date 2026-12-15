@@ -1002,12 +1002,19 @@ fn more_lines_note(more: u64, open_key: &str, width: usize) -> Line<'static> {
 /// preview, then what is left of it for the viewer; a row for the time the text comes, or for why it did not.
 fn snippet_expanded(file: &File, text: Option<&Result<String, String>>, width: usize, open_key: &str) -> Vec<Line<'static>> {
     let dim = Style::default().fg(super::theme::p().dim);
+    // The row for the wait (or the failure) fills the rows the preview had: the message does not shrink under a view that
+    // follows the newest, so what you read stays on its rows until the text comes.
+    let held = |row: Line<'static>| {
+        let mut rows = vec![row];
+        rows.resize(snippet_preview(file, width, open_key).len().max(1), Line::raw(""));
+        text::shaded(rows, width)
+    };
     let text = match text {
-        None => return text::shaded(vec![Line::styled(super::i18n::tr(SNIPPET_LOADING).into_owned(), dim)], width),
+        None => return held(Line::styled(super::i18n::tr(SNIPPET_LOADING).into_owned(), dim)),
         Some(Err(e)) => {
             let name = if file.title.is_empty() { &file.name } else { &file.title };
             let row = super::i18n::tr(SNIPPET_FAILED).replace("{name}", name).replace("{error}", e);
-            return text::shaded(vec![Line::from(super::highlight::clip_spans(vec![Span::styled(row, dim)], width.saturating_sub(2)))], width);
+            return held(Line::from(super::highlight::clip_spans(vec![Span::styled(row, dim)], width.saturating_sub(2))));
         }
         Some(Ok(text)) => text,
     };
@@ -3883,5 +3890,20 @@ mod tests {
         assert!(rows[..12].iter().all(|r| r.contains("quoted")), "twelve quoted rows, each with its bar: {rows:?}");
         assert_eq!(rows[11].trim_start_matches(|c: char| !c.is_alphanumeric()).trim(), "quoted 12");
         assert_eq!(rows[12], "+8 more lines", "the note stands outside the quote");
+    }
+
+    #[test]
+    fn z_on_a_following_long_newest_keeps_its_top() {
+        let texts: Vec<String> = (0..30).map(|k| if k == 29 { numbered_lines("line", 30) } else { format!("message {k:02}") }).collect();
+        let (ws, t) = conversation(&texts);
+        let mut d = Driver::new(ws, t, false, 20);
+        d.ws.settings.messages.collapse_lines = 12;
+        d.pane.pick(at(29));
+        let rows = d.draw();
+        let top = row_of(&rows, "line 01").expect("drawn");
+        assert!(d.pane.toggle(at(29)));
+        let rows = d.draw();
+        assert_eq!(row_of(&rows, "line 01"), Some(top), "the top stays on its row");
+        assert!(row_of(&rows, "line 13").is_some() || d.pane.rows.contains(&Some(at(29))));
     }
 }
