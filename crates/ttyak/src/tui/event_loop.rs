@@ -354,6 +354,8 @@ struct App {
     snippet_texts: super::applink::SnippetTexts,
     /// The snippets whose text was asked for (`z`): asked once, until a fetch fails.
     snippet_asked: std::collections::HashSet<String>,
+    /// The message a search hit went to, to be shown whole once loaded when its match is under the cut.
+    match_wanted: Option<MatchWanted>,
     media: super::media::Media,
     /// The terminal window has focus (focus-change reporting).
     terminal_focused: bool,
@@ -2510,31 +2512,44 @@ impl App {
                 }
                 self.open_thread_at(hit.channel.clone(), parent);
                 self.thread_pane.select(reply.clone());
-                self.show_match(&hit.channel, reply, &hit.query, true);
+                self.want_match(&hit.channel, reply, &hit.query, true);
                 self.check_link_reply();
             }
             None => {
                 self.messages.select(Some(hit.ts.clone()));
-                self.show_match(&hit.channel, Some(hit.ts), &hit.query, false);
+                self.want_match(&hit.channel, Some(hit.ts), &hit.query, false);
                 self.focus = Focus::Messages;
             }
         }
     }
 
-    /// A search hit landed in message `ts` (in the thread pane, `in_thread`): shown whole when what was searched for is
-    /// in the part a long message cuts (a link or a notification has nothing searched for).
-    fn show_match(&mut self, channel: &str, ts: Option<String>, query: &str, in_thread: bool) {
-        let Some(ts) = ts.filter(|_| !query.is_empty()) else { return };
-        let pane = if in_thread { &self.thread_pane } else { &self.messages };
-        let here = super::applink::Here { ws: &self.ws, workspaces: &self.addresses, names: &self.workspaces, shown: self.workspace, authors: &self.authors, message: None, fold: Default::default() };
-        let width = match pane.area.width {
-            0 => 80,
-            w => w.saturating_sub(2 + 1 + super::messages::GUTTER),
+    /// A search hit was selected: message `ts` of `channel` (in the thread pane, `in_thread`) is looked at for what was
+    /// searched for once it is loaded ([`App::apply_match`]); a link or a notification has nothing searched for.
+    fn want_match(&mut self, channel: &str, ts: Option<String>, query: &str, in_thread: bool) {
+        self.match_wanted = ts.filter(|_| !query.is_empty()).map(|ts| MatchWanted { channel: channel.to_string(), ts, query: query.to_string(), in_thread });
+    }
+
+    /// After an event: a hit's message that is loaded now, with the pane drawn once (its width known), is shown whole
+    /// when what was searched for is in the part a long message cuts; then it is done. Dropped when you are no longer
+    /// in the hit's conversation (or thread).
+    fn apply_match(&mut self) {
+        let Some(w) = self.match_wanted.as_ref() else { return };
+        let there = match w.in_thread {
+            true => self.thread.as_ref().is_some_and(|(c, _)| *c == w.channel),
+            false => self.view == View::Conversation && self.current.as_deref() == Some(w.channel.as_str()),
         };
-        let hidden = self.find_message(channel, &ts).is_some_and(|m| super::messages::match_under_cut(&here, m, width as usize, query));
+        if !there {
+            self.match_wanted = None;
+            return;
+        }
+        let pane = if w.in_thread { &self.thread_pane } else { &self.messages };
+        let (here, width) = (super::applink::Here { ws: &self.ws, workspaces: &self.addresses, names: &self.workspaces, shown: self.workspace, authors: &self.authors, message: None, fold: Default::default() }, pane.area.width);
+        let Some(m) = self.find_message(&w.channel, &w.ts).filter(|_| width > 0) else { return };
+        let hidden = super::messages::match_under_cut(&here, m, width, &w.query);
+        let Some(w) = self.match_wanted.take() else { return };
         if hidden {
-            if in_thread { &mut self.thread_pane } else { &mut self.messages }.expanded.insert(ts.clone());
-            self.fetch_snippets_of(channel, &ts);
+            if w.in_thread { &mut self.thread_pane } else { &mut self.messages }.expanded.insert(w.ts.clone());
+            self.fetch_snippets_of(&w.channel, &w.ts);
         }
     }
 
@@ -5499,6 +5514,7 @@ impl App {
             snippet: None,
             snippet_texts: Default::default(),
             snippet_asked: Default::default(),
+            match_wanted: None,
             help: None,
             switcher: None,
             search: None,
@@ -5805,6 +5821,7 @@ async fn run_workspace(
             app.mark_signed_out();
         }
         app.sync_current();
+        app.apply_match();
         // (After the sidebar's selection is followed: what leaving a view did with its edit is said last.)
         app.show_edit_note();
         app.track_place(went);
@@ -6782,6 +6799,14 @@ fn close_first(keys: &Keymap, overlay: Option<Context>) -> String {
 fn prefill_box(c: &Composer, other_editing: bool, command: &str, wrap: Wrap) -> Result<(String, usize), &'static str> {
     // Attachments would be sent with the command as their text.
     if c.attachments.is_empty() { prefilled(&c.text(), c.editing.is_some() || other_editing, command, wrap) } else { Err("the message box is in use") }
+}
+
+/// See [`App::match_wanted`].
+struct MatchWanted {
+    channel: String,
+    ts: String,
+    query: String,
+    in_thread: bool,
 }
 
 /// Where you are, as far as which actions apply (see [`applies`]).
@@ -11492,6 +11517,7 @@ mod tests {
     /// After an event, as the event loop does: the sidebar's selection followed, and the place kept (`went`: by your doing).
     fn settle(app: &mut super::App, went: bool) {
         app.sync_current();
+        app.apply_match();
         app.track_place(if went { super::Went::Yes } else { super::Went::No });
     }
 
@@ -14192,16 +14218,69 @@ mod tests {
         app.open_hit(hit(10, "needle"));
         settle(&mut app, true);
         drawn(&mut app);
+        settle(&mut app, true);
         assert!(app.messages.expanded.contains(&top_ts(10)), "the match is under the cut: shown whole");
         assert!(shown(&mut app, "a needle 10"));
         app.open_hit(hit(20, "needle"));
         settle(&mut app, true);
         drawn(&mut app);
+        settle(&mut app, true);
         assert!(!app.messages.expanded.contains(&top_ts(20)), "the match is above the cut: left collapsed");
         app.open_hit(hit(30, ""));
         settle(&mut app, true);
         drawn(&mut app);
         assert!(!app.messages.expanded.contains(&top_ts(30)), "a link has no match to show");
+    }
+
+    /// A conversation `C2`'s history of 30 messages, message 5 of 30 lines with "a needle" on line 25.
+    fn history_c2(app: &mut super::App) {
+        let messages: Vec<slack_core::types::Message> = (1..=30)
+            .map(|k| {
+                let text = if k == 5 { (1..=30).map(|r| if r == 25 { "a needle".to_string() } else { format!("row {r:02}") }).collect::<Vec<_>>().join("\n") } else { format!("message number {k:03}") };
+                slack_core::types::Message { ts: top_ts(k), user: Some("U2".into()), text, ..Default::default() }
+            })
+            .collect();
+        app.ws.timelines.insert("C2".into(), super::super::state::Timeline { messages, loaded: true, ..Default::default() });
+    }
+
+    #[tokio::test]
+    async fn a_hit_in_a_conversation_whose_history_comes_later_expands_it() {
+        use super::super::search::Hit;
+        let (mut app, _net) = with_channels(&["C1", "C2"]);
+        long_c1(&mut app, 20, 0);
+        drawn(&mut app);
+        app.open_hit(Hit { channel: "C2".into(), ts: top_ts(5), query: "needle".into(), ..Default::default() });
+        settle(&mut app, true);
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert!(app.messages.expanded.is_empty(), "nothing loaded yet");
+        history_c2(&mut app);
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert_eq!(app.current.as_deref(), Some("C2"));
+        assert!(app.messages.expanded.contains(&top_ts(5)), "the history came: the match is under the cut, shown whole");
+        assert!(shown(&mut app, "a needle"));
+    }
+
+    #[tokio::test]
+    async fn a_hit_on_a_thread_reply_whose_replies_come_later_expands_it() {
+        use super::super::search::Hit;
+        let (mut app, _net) = with_channels(&["C1"]);
+        long_c1(&mut app, 20, 0);
+        drawn(&mut app);
+        app.open_hit(Hit { channel: "C1".into(), ts: reply_ts(1), thread_ts: Some(top_ts(1)), query: "needle".into(), ..Default::default() });
+        settle(&mut app, true);
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert!(app.thread_pane.expanded.is_empty());
+        let text: String = (1..=30).map(|r| if r == 25 { "a needle".to_string() } else { format!("row {r:02}") }).collect::<Vec<_>>().join("\n");
+        let key = super::super::state::thread_key("C1", &top_ts(1));
+        let parent = app.ws.timelines["C1"].messages[0].clone();
+        let reply = slack_core::types::Message { ts: reply_ts(1), user: Some("U2".into()), text, thread_ts: Some(top_ts(1)), ..Default::default() };
+        app.ws.threads.insert(key, super::super::state::Timeline { messages: vec![parent, reply], loaded: true, ..Default::default() });
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert!(app.thread_pane.expanded.contains(&reply_ts(1)), "the replies came: the reply is shown whole");
     }
 
     #[tokio::test]
@@ -14290,6 +14369,15 @@ mod tests {
         snippet_c1(&mut app, "http://127.0.0.1:9/");
         go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
         let _refused = snippet_text(&mut net).await;
+        // Within the visit: collapsed again while the fetch is on its way, the text comes: nothing expands.
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert!(app.messages.expanded.is_empty());
+        super::handle_net(&mut app, super::Net::SnippetText { id: "F1".into(), result: Ok("early late text".into()) });
+        assert!(app.messages.expanded.is_empty(), "the text of a collapsed message expands nothing");
+        assert!(!shown(&mut app, "early late text") && shown(&mut app, "p5"));
+        app.snippet_texts.remove("F1");
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        let _again = snippet_text(&mut net).await;
         app.jump_to("C2");
         settle(&mut app, true);
         super::handle_net(&mut app, super::Net::SnippetText { id: "F1".into(), result: Ok("late text".into()) });

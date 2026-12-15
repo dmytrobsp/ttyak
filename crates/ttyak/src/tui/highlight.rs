@@ -36,6 +36,34 @@ pub fn preview(file: &slack_core::types::File, plain: Style) -> Vec<Vec<Span<'st
     cache.entry(format!("{}/{}", super::theme::p().name, file.id)).or_insert_with(make).clone()
 }
 
+/// [`highlight`] of the text `text` of snippet file `file`, computed once per theme and file (again when the text
+/// is another: a fetch after an error).
+pub fn expanded(file: &slack_core::types::File, text: &str, plain: Style) -> Vec<Vec<Span<'static>>> {
+    type Held = (usize, Vec<Vec<Span<'static>>>);
+    static CACHE: LazyLock<std::sync::Mutex<std::collections::HashMap<String, Held>>> = LazyLock::new(Default::default);
+    let make = || highlight(text, &[&file.title, &file.name], &file.filetype, plain);
+    if file.id.is_empty() {
+        return make();
+    }
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let held = cache.entry(format!("{}/{}", super::theme::p().name, file.id)).or_insert_with(|| (usize::MAX, vec![]));
+    if held.0 != text.len() {
+        *held = (text.len(), make());
+    }
+    held.1.clone()
+}
+
+// How many times this thread highlighted (tests).
+#[cfg(test)]
+thread_local! {
+    static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub fn calls() -> usize {
+    CALLS.with(|n| n.get())
+}
+
 /// The language a snippet is highlighted as.
 pub fn language(file: &slack_core::types::File) -> Option<&'static str> {
     syntax_for(&[&file.title, &file.name], &file.filetype).map(|s| s.name.as_str())
@@ -51,6 +79,8 @@ fn syntax_for(names: &[&str], filetype: &str) -> Option<&'static SyntaxReference
 /// `text` split into lines of coloured spans (tabs as four spaces). Unknown languages get
 /// one plain span per line in `plain`.
 pub fn highlight(text: &str, names: &[&str], filetype: &str, plain: Style) -> Vec<Vec<Span<'static>>> {
+    #[cfg(test)]
+    CALLS.with(|n| n.set(n.get() + 1));
     let text = text.replace('\t', "    ");
     let plain_line = |l: &str| vec![Span::styled(l.trim_end_matches(['\n', '\r']).to_string(), plain)];
     let Some(syntax) = syntax_for(names, filetype) else {

@@ -30,8 +30,8 @@ F6 saves what you change at once, in `settings.toml` next to `keys.toml`:
 One file serves every profile. ttyak reads it at start and at each switch of workspace. You can edit it by hand: an
 entry left out keeps its default. A file that does not parse is not used — ttyak runs with the defaults and says why
 in the status line at start — and F6 writes the whole file again when you change something (comments are not kept).
-In the `[messages]` table, `collapse_lines = 12` is the number of lines after which a long message collapses (`0`: never;
-see [The screen](The-screen#long-messages-and-snippets)).
+In the `[messages]` table, `collapse_lines = 12` is the number of lines after which a long message collapses
+(`0`: never; see [The screen](The-screen#long-messages-and-snippets)).
 
 ## Environment variables
 

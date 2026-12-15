@@ -952,19 +952,23 @@ pub fn set_open_key(key: String) {
 }
 
 /// Whether what was searched for (`query`: its words, not the `in:`-like modifiers) is in the text of `m` only below
-/// the cut: some word is in the message drawn whole, none in it drawn cut.
-pub fn match_under_cut(here: &Here, m: &Message, width: usize, query: &str) -> bool {
+/// the cut: some word is in the message drawn whole, none in the rows it keeps when cut. `pane_width`: the pane's
+/// whole width (as the pane lays out: borders, gutter and the large avatars' indent come off it).
+pub fn match_under_cut(here: &Here, m: &Message, pane_width: u16, query: &str) -> bool {
     let limit = here.ws.settings.messages.collapse_lines as usize;
     let words: Vec<String> = query.split_whitespace().filter(|w| !w.contains(':')).map(|w| w.trim_matches('"').to_lowercase()).filter(|w| !w.is_empty()).collect();
     if limit == 0 || words.is_empty() {
         return false;
     }
-    let found = |fold: super::applink::Fold| {
-        let rows = message_body(&Here { fold, ..*here }, m, width, true, &|_, _| None).0;
-        let text = rows.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>().to_lowercase()).collect::<Vec<_>>().join("\n");
-        words.iter().any(|w| text.contains(w.as_str()))
-    };
-    !found(super::applink::Fold { limit, ..Default::default() }) && found(Default::default())
+    let settings = &here.ws.settings.messages;
+    let indent = if settings.avatars && settings.large_avatars { super::media::AVATAR_SIZE_LARGE.0 as usize + 1 } else { 0 };
+    let width = (pane_width.saturating_sub(2 + 1 + GUTTER) as usize).saturating_sub(indent);
+    let rows = |fold: super::applink::Fold| message_body(&Here { fold, ..*here }, m, width, true, &|_, _| None).0.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>().to_lowercase()).collect::<Vec<_>>();
+    let (cut, whole) = (rows(super::applink::Fold { limit, ..Default::default() }), rows(Default::default()));
+    // The cut rows are the first of the whole ones; then comes the note (which is no text of the message).
+    let Some(kept) = cut.iter().zip(&whole).position(|(c, w)| c != w) else { return false };
+    let has = |rows: &[String]| rows.iter().any(|r| words.iter().any(|w| r.contains(w.as_str())));
+    !has(&cut[..kept]) && has(&whole)
 }
 
 /// The most lines of an expanded snippet shown in place (the viewer shows the rest).
@@ -993,7 +997,7 @@ fn snippet_expanded(file: &File, text: Option<&Result<String, String>>, width: u
     let total = text.lines().count();
     // (Only what is shown is highlighted.)
     let shown: String = text.lines().take(SNIPPET_EXPANDED).collect::<Vec<_>>().join("\n");
-    let mut out: Vec<Line<'static>> = super::highlight::highlight(&shown, &[&file.title, &file.name], &file.filetype, Style::default().fg(super::theme::p().code_fg))
+    let mut out: Vec<Line<'static>> = super::highlight::expanded(file, &shown, Style::default().fg(super::theme::p().code_fg))
         .into_iter()
         .map(|spans| Line::from(super::highlight::clip_spans(spans, width.saturating_sub(2))))
         .collect();
@@ -3765,5 +3769,37 @@ mod tests {
         let closed = crate::tui::applink::Fold { limit: 12, expanded: Some(&none), snippets: Some(&texts) };
         let rows = body(&Here { fold: closed, ..Here::alone(&ws) }, &m);
         assert_eq!(rows[2].trim(), "one");
+    }
+
+    #[test]
+    fn an_expanded_snippet_is_highlighted_once() {
+        let ws = Workspace::default();
+        let text = (1..=50).map(|n| format!("let v{n} = {n};")).collect::<Vec<_>>().join("\n");
+        let file = File { id: "FHL".into(), name: "a.rs".into(), mode: "snippet".into(), filetype: "rust".into(), preview: Some("let v1 = 1;".into()), lines: Some(50), ..Default::default() };
+        let m = Message { files: vec![file], ..msg("1.0", "U1", "see") };
+        let open: std::collections::HashSet<String> = ["1.0".to_string()].into();
+        let texts = crate::tui::applink::SnippetTexts::from([("FHL".to_string(), Ok(text.clone()))]);
+        let here = Here { fold: crate::tui::applink::Fold { limit: 12, expanded: Some(&open), snippets: Some(&texts) }, ..Here::alone(&ws) };
+        let first = body(&here, &m);
+        let after_first = crate::tui::highlight::calls();
+        assert!(after_first > 0 && first.len() > 50);
+        assert_eq!(body(&here, &m), first);
+        assert_eq!(crate::tui::highlight::calls(), after_first, "a second build does not highlight again");
+        // Another text for the same file (a fetch after an error) is its own.
+        let other = crate::tui::applink::SnippetTexts::from([("FHL".to_string(), Ok("let other = 1;".to_string()))]);
+        let rows = body(&Here { fold: crate::tui::applink::Fold { snippets: Some(&other), ..here.fold }, ..here }, &m);
+        assert!(rows.iter().any(|r| r.contains("other")), "{rows:?}");
+    }
+
+    #[test]
+    fn the_note_is_no_text_of_the_message_for_a_search_hit() {
+        let ws = Workspace::default();
+        let text = (1..=30).map(|r| if r == 25 { "a needle".to_string() } else { format!("row {r:02}") }).collect::<Vec<_>>().join("\n");
+        let m = msg("1.0", "U1", &text);
+        let here = Here::alone(&ws);
+        assert!(match_under_cut(&here, &m, 60, "needle"));
+        assert!(!match_under_cut(&here, &m, 60, "row"), "a word above the cut");
+        assert!(!match_under_cut(&here, &m, 60, "more lines"), "the note's own words are not the message's");
+        assert!(!match_under_cut(&here, &m, 60, "from:ann"), "modifiers are no words");
     }
 }
