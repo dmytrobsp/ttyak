@@ -3,45 +3,42 @@
 The current state, in short. This page is rewritten when things change, never appended to; keep it near 100 lines.
 What happened before is in [history/](history/README.md), the plans' ledgers and `git log`.
 
-Last rewritten: 2026-12-16 (milestone 0.14.0, the navigation rework, merged into `master`; not released yet).
+Last rewritten: 2026-12-16 (0.14.0 released — the navigation rework — without macOS).
 
 ## Latest release
 
-- **0.13.0**, released 2026-12-15: [release page](https://github.com/dmytrobsp/ttyak/releases/tag/v0.13.0), from
-  milestone 0.13.0 (the maintainer's daily use; ledger
-  [2026-12-14-milestone-0.13.0.md](superpowers/ledgers/2026-12-14-milestone-0.13.0.md)).
-- What it brought: shortcuts by key position in Russian and Ukrainian layouts, with a switch in F6 → Keys (#73);
-  staying online while ttyak runs (#74: a `tickle` every minute); the workspace rail's count in the tile's corner
-  (#75); AltGr text on Windows (#76); Ctrl+Shift+letter as its own key; the Hyprland 0.57 raise (#72); CI and the
-  release on `macos-15` (#77).
-- **No macOS build in 0.13.0**: Apple's notarization refused the account (an agreement to accept), so
-  `packaging/held_back.json` holds macOS back at 0.12.3 — not built, the Homebrew tap at 0.12.3, install.sh and the
-  site give 0.12.3 on a Mac ([#85](https://github.com/dmytrobsp/ttyak/issues/85), [RELEASING.md](RELEASING.md) step 1).
-- Before it: 0.12.3 (2026-10-29), 0.12.2, 0.12.1 and 0.12.0 (October).
-- The wiki was published at the v0.13.0 tag; the README is the short front door, the
+- **0.14.0**, released 2026-12-16: [release page](https://github.com/dmytrobsp/ttyak/releases/tag/v0.14.0), from
+  milestone 0.14.0, the navigation rework (design
+  [2026-12-15-navigation-design.md](superpowers/specs/2026-12-15-navigation-design.md), ledger
+  [2026-12-15-milestone-0.14.0.md](superpowers/ledgers/2026-12-15-milestone-0.14.0.md) with the release's record and
+  the retro).
+- What it brought: one shared viewport (`viewport.rs`) owns every view's position — eased 160 ms glides, never a
+  snap or a second correction; ↑/↓ read through long messages with a two-line peek; Shift+↑/↓ one line; PgUp/PgDn
+  half a page; long messages and snippets collapsed, `z` to expand in place; Enter focuses a conversation's messages,
+  typing only with `i`; readable dim text on a selected row in the `terminal` theme (#2, #49, #86, #87). Two settings:
+  `smooth_scrolling`, `collapse_lines`.
+- **No macOS build in 0.13.0 or 0.14.0**: `packaging/held_back.json` holds macOS back at 0.12.3 — not built, the
+  Homebrew tap at 0.12.3, install.sh and the site give 0.12.3 on a Mac
+  ([#85](https://github.com/dmytrobsp/ttyak/issues/85), [RELEASING.md](RELEASING.md) step 1).
+- Before it: 0.13.0 (2026-12-15), 0.12.3 (2026-10-29), 0.12.2, 0.12.1 and 0.12.0 (October).
+- The wiki was published at the v0.14.0 tag; the README is the short front door, the
   [wiki](https://github.com/dmytrobsp/ttyak/wiki) is the manual.
-- The whole `cargo test` passed at 0.13.0: in CI on Linux and macOS, and on Windows in a throwaway Windows 11 clone
+- The whole `cargo test` passed for 0.14.0: in CI on Linux and macOS, and on Windows in a throwaway Windows 11 clone
   (CI does not run the Windows tests: #61; the recipe in
   [live-testing.md](agents/live-testing.md#the-whole-cargo-test-in-a-clone)).
 - How a release is made: [RELEASING.md](RELEASING.md).
 
 ## In flight
 
-- **Milestone 0.14.0 — the navigation rework — is merged into `master`** (pull request
-  [#96](https://github.com/dmytrobsp/ttyak/pull/96); closed #2, #49, #86, #87; design
-  [2026-12-15-navigation-design.md](superpowers/specs/2026-12-15-navigation-design.md), ledger
-  [2026-12-15-milestone-0.14.0.md](superpowers/ledgers/2026-12-15-milestone-0.14.0.md) with its retro). One shared
-  viewport (`viewport.rs`) owns every view's position: eased 160 ms glides, ↑/↓ that read through long messages,
-  Shift+↑/↓ one line, PgUp/PgDn half a page, long messages and snippets collapsed with `z` to expand, typing only with
-  `i`, readable dim text on a selected row. **Not released**: a release (0.14.0) follows [RELEASING.md](RELEASING.md)
-  on the maintainer's word; macOS stays held back (#85).
+- Nothing: milestone 0.14.0 is merged, released and closed (its retro is in its ledger).
 
 ## Outside waits
 
 - **macOS builds** wait for the maintainer to accept Apple's agreement, and that waits on the sign-in: Apple does not
   send the account holder its two-factor code (2026-12-15) — [#85](https://github.com/dmytrobsp/ttyak/issues/85). Until
   then every release keeps macOS held back (`packaging/held_back.json`).
-- **Package registries** (winget, Chocolatey): 0.13.0's submissions wait for review — tracked in
+- **Package registries** (winget, Chocolatey): the 0.13.0 and 0.14.0 submissions wait for review, the winget ones
+  also on the maintainer's CLA — tracked in
   [#40](https://github.com/dmytrobsp/ttyak/issues/40), updated at each release.
 - **The AUR**: publishing waits for its sign-up to reopen — [#4](https://github.com/dmytrobsp/ttyak/issues/4).
 - **The Apple Developer ID certificate** expires 2027-11-22: renew it before then —
