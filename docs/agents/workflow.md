@@ -245,7 +245,9 @@ refused, 3 a merge conflict.
    order:
    1. **The head.** `gh pr view N --json headRefOid --jq .headRefOid` equals `git rev-parse m/NAME/UNIT`; if not,
       the last commits were never pushed: push them and wait for CI.
-   2. **CI green** on that head (GitHub tests the pull request merged into its base). Red or still running: no gate
+   2. **CI green** on that head (GitHub tests the pull request merged into its base; a `macos` job cancelled after
+      15 minutes with no runner name and no steps never ran — GitHub's macOS queue — and is re-run with
+      `gh run rerun <run> --failed`, as is a job that failed in its apt `Packages` step). Red or still running: no gate
       yet.
    3. **`milestone.py gate NAME UNIT`** merges the unit branch into the milestone tip in the gate worktree
       (`--no-ff`) and prints the old and the new tip.
@@ -471,7 +473,9 @@ crate's `test result` line (`cargo test -p ttyak 2>&1 | grep 'test result'`), no
   (never a capture of the real screen); the maintainer sees them before they are committed.
 - **The privacy check on new public docs**: copy the new or moved files into a scratch folder and run
   `check_private.py` on it. It reads a private list (`~/.config/ttyak-site/forbidden.txt` by default; the local file
-  names the private lists); where no list exists, skip it and say so.
+  names the private lists); where no list exists, skip it and say so. In a script that pushes or posts after it, write
+  `if ! python3 tools/site/check_private.py <dir>; then exit 1; fi` — on the left of `&&` a hit does not stop
+  `set -e`, and the push ran anyway once (0.14.0, a known hit, nothing new published).
 - **[docs/PROGRESS.md](../PROGRESS.md)** stays short and current; history goes to [docs/history/](../history/README.md)
   and the ledgers. Old specs and plans keep their historical text.
 

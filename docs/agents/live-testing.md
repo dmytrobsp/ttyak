@@ -239,7 +239,9 @@ Not tried yet (NOT): a Slack notification reaching the instance's `notifications
 - **Keys.** `instance exec --tty` runs a command with a terminal. The window is driven with `kitty @` through `exec`,
   as on the desktop below: start kitty with `-o allow_remote_control=yes --listen-on unix:@<socket>` in the `exec`
   line of the recipe, then `<tool> instance exec NAME ID -- "kitty @ --to unix:@<socket> send-text ' fh'"` (here
-  ttyak's keys for the Huddles view); tried 2026-10-29.
+  ttyak's keys for the Huddles view); tried 2026-10-29. Arrows and other named keys go with `send-key` (`up`,
+  `shift+up`, `ctrl+d`): ttyak turns on the kitty keyboard protocol, and raw escapes sent with `send-text` do not
+  reach it as keys (2026-12-16).
 - **What it cannot do.** A container cannot run Hyprland (use [the Hyprland VM](#the-hyprland-vm)). No instance has a
   real microphone, camera or screen, or the desktop's clipboard; in a VM only KVM and vsock reach the guest. On a VM
   `--mount` is read-only and takes folders only (see below). Checks that need the maintainer's own desktop use the

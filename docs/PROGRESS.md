@@ -3,7 +3,7 @@
 The current state, in short. This page is rewritten when things change, never appended to; keep it near 100 lines.
 What happened before is in [history/](history/README.md), the plans' ledgers and `git log`.
 
-Last rewritten: 2026-12-15 (0.13.0 released, without macOS).
+Last rewritten: 2026-12-16 (milestone 0.14.0, the navigation rework, merged into `master`; not released yet).
 
 ## Latest release
 
@@ -27,7 +27,14 @@ Last rewritten: 2026-12-15 (0.13.0 released, without macOS).
 
 ## In flight
 
-- Nothing: milestone 0.13.0 is merged, released and closed (its retro is in its ledger).
+- **Milestone 0.14.0 — the navigation rework — is merged into `master`** (pull request
+  [#96](https://github.com/dmytrobsp/ttyak/pull/96); closed #2, #49, #86, #87; design
+  [2026-12-15-navigation-design.md](superpowers/specs/2026-12-15-navigation-design.md), ledger
+  [2026-12-15-milestone-0.14.0.md](superpowers/ledgers/2026-12-15-milestone-0.14.0.md) with its retro). One shared
+  viewport (`viewport.rs`) owns every view's position: eased 160 ms glides, ↑/↓ that read through long messages,
+  Shift+↑/↓ one line, PgUp/PgDn half a page, long messages and snippets collapsed with `z` to expand, typing only with
+  `i`, readable dim text on a selected row. **Not released**: a release (0.14.0) follows [RELEASING.md](RELEASING.md)
+  on the maintainer's word; macOS stays held back (#85).
 
 ## Outside waits
 
@@ -48,8 +55,11 @@ a milestone to the maintainer (a few related issues, and why they go together), 
 
 The maintainer's next topics, about how the work gets done (`process`, `needs-user`):
 
-- Next: the navigation rework ([#2](https://github.com/dmytrobsp/ttyak/issues/2), the maintainer: "we will
-  get to it soon"), and layout detection for shortcuts ([#78](https://github.com/dmytrobsp/ttyak/issues/78)).
+- From the maintainer's try-out of 0.14.0: memory from scrolled-through history is never released
+  ([#97](https://github.com/dmytrobsp/ttyak/issues/97), `needs-user`: the eviction criteria), image previews often
+  draw blank ([#98](https://github.com/dmytrobsp/ttyak/issues/98)); and from its review, a selection far behind the
+  view slows every draw ([#92](https://github.com/dmytrobsp/ttyak/issues/92)).
+- Layout detection for shortcuts ([#78](https://github.com/dmytrobsp/ttyak/issues/78)).
 - [#39](https://github.com/dmytrobsp/ttyak/issues/39) — maintenance: watch dependencies and Slack for changes,
   re-test when they change.
 
@@ -60,7 +70,7 @@ The rest of the queue: the [`later` milestone](https://github.com/dmytrobsp/ttya
   ttyak doesn't do yet (the wiki's [Not supported yet](wiki/Not-supported-yet.md) page), and #44–#62 — the minors,
   known issues and checks that were never filed.
 - Known issues: #1 (Windows: keys typed right after start are lost), #55, #58, #59.
-- Bigger features waiting for the maintainer: #2 (navigation rework), #3 (signed Linux builds), #5 (Windows signing).
+- Bigger features waiting for the maintainer: #3 (signed Linux builds), #5 (Windows signing).
 
 List them: `gh issue list -R dmytrobsp/ttyak -m later -S '-label:triage'`.
 
