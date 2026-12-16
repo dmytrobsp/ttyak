@@ -37,8 +37,8 @@ Last rewritten: 2026-12-16 (0.14.0 released — the navigation rework — withou
 - **macOS builds** wait for the maintainer to accept Apple's agreement, and that waits on the sign-in: Apple does not
   send the account holder its two-factor code (2026-12-15) — [#85](https://github.com/dmytrobsp/ttyak/issues/85). Until
   then every release keeps macOS held back (`packaging/held_back.json`).
-- **Package registries** (winget, Chocolatey): the 0.13.0 and 0.14.0 submissions wait for review, the winget ones
-  also on the maintainer's CLA — tracked in
+- **Package registries** (winget, Chocolatey): the 0.13.0 and 0.14.0 submissions wait for review (winget's CLA
+  agreed 2026-12-16) — tracked in
   [#40](https://github.com/dmytrobsp/ttyak/issues/40), updated at each release.
 - **The AUR**: publishing waits for its sign-up to reopen — [#4](https://github.com/dmytrobsp/ttyak/issues/4).
 - **The Apple Developer ID certificate** expires 2027-11-22: renew it before then —
