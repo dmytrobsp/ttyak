@@ -163,7 +163,7 @@ fn block(here: &Here, e: &Entry, width: usize, replies_shown: usize, thumb_size:
     }
     // A long parent is cut (Enter opens the whole thread).
     if let Some(at) = lines_of(&owners, &e.root.ts).filter(|r| r.len() > ROOT_LINES + 1) {
-        replace(&mut lines, &mut owners, &mut slots, at.start + ROOT_LINES..at.end, Line::from(Span::styled(tr(CUT).into_owned(), dim)), Some(e.root.ts.clone()));
+        replace(&mut lines, &mut owners, &mut slots, at.start + ROOT_LINES..at.end, Line::from(Span::styled(tr(CUT).into_owned(), Style::default().fg(super::theme::p().accent).add_modifier(Modifier::ITALIC))), Some(e.root.ts.clone()));
     }
     // The "new" rule above the first unread reply.
     let mut unread_rows = 0..0;
@@ -478,6 +478,21 @@ mod tests {
         assert!(text[*root.last().unwrap()].contains("… more"), "the parent's last row says there is more: {text:#?}");
         assert!(!text.iter().any(|l| l.contains("line 30")));
         assert!(text.iter().any(|l| l.contains("reply 1")), "the reply follows");
+        // The note is italic in the accent colour (as the collapse notes), never dim.
+        // On every built-in theme, as drawn on an unselected row and on the selected one (`on_selection_in`).
+        for pal in crate::tui::theme::ALL {
+            crate::tui::theme::with_palette(pal, || {
+                let mut e = entry(1, 0);
+                e.root.text = (1..=30).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+                let (lines, owners, _) = layout(&Here::alone(&ws), &[e], 60, 3);
+                let at = (0..owners.len()).filter(|&n| owners[n].as_ref().is_some_and(|(_, ts)| ts == "1729440000.000100")).last().unwrap();
+                for row in [lines[at].clone(), crate::tui::theme::on_selection_in(lines[at].clone(), &pal)] {
+                    let span = row.spans.iter().find(|s| s.content.contains("more")).expect("the note");
+                    assert!(span.style.fg == Some(pal.accent) && span.style.add_modifier.contains(ratatui::style::Modifier::ITALIC), "{}: {row:?}", pal.name);
+                    assert_ne!(span.style.fg, row.style.bg, "{}: readable on its row", pal.name);
+                }
+            });
+        }
     }
 
     #[test]

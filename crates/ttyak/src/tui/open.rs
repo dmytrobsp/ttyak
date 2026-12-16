@@ -172,7 +172,7 @@ mod tests {
         let workspaces = vec![("https://acme.slack.com/".to_string(), "T1".to_string())];
         let names = vec!["acme".to_string()];
         let authors = applink::Authors::new();
-        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None };
+        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None, fold: Default::default() };
         let reply = "https://acme.slack.com/archives/C1/p1729440000123456?thread_ts=1729440000.000100&cid=C1";
         let file = File { id: "F1".into(), name: "one.png".into(), mimetype: "image/png".into(), ..Default::default() };
         let m = Message { text: format!("<https://docs.acme.dev/x> then <{reply}|the fix> and <https://acme.slack.com/archives/C1>"), files: vec![file], ..Default::default() };

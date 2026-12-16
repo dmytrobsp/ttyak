@@ -41,6 +41,8 @@ pub struct Switcher {
     pub shown: usize,
     /// The row the pointer is over (not the selection), at the last `Moved`.
     pub hover: Option<usize>,
+    /// The list's view, following the selection.
+    pub view: super::listview::Follow,
 }
 
 impl Switcher {
@@ -79,7 +81,7 @@ impl Switcher {
         f.render_widget(Paragraph::new(Line::from(vec![Span::styled("› ", Style::default().fg(super::theme::p().dim)), Span::raw(self.query.clone())])), input);
         f.set_cursor_position((input.x + 2 + self.query.chars().count() as u16, input.y));
         let height = list.height as usize;
-        let start = self.selected.saturating_sub(height.saturating_sub(1));
+        let start = self.view.top(super::listview::ListLayout::rows(items.len(), 1, height), self.selected);
         (self.list, self.first, self.shown) = (list, start, items.len().saturating_sub(start).min(height));
         let lines: Vec<Line> = items
             .iter()
@@ -89,7 +91,7 @@ impl Switcher {
             .map(|(n, e)| {
                 let style = if e.unread { Style::default().add_modifier(Modifier::BOLD) } else { Style::default() };
                 let line = Line::from(vec![Span::styled(format!(" {}", e.label), style), Span::styled(format!("  {}", e.detail), Style::default().fg(super::theme::p().dim))]);
-                if n == self.selected { line.style(Style::default().bg(super::theme::p().selection)) } else if self.hover == Some(n) { line.style(super::theme::hover_style()) } else { line }
+                if n == self.selected { super::theme::on_selection(line) } else if self.hover == Some(n) { line.style(super::theme::hover_style()) } else { line }
             })
             .collect();
         let lines = if lines.is_empty() { vec![Line::styled(" nothing matches", Style::default().fg(super::theme::p().dim))] } else { lines };
@@ -280,6 +282,18 @@ mod tests {
         assert_eq!((sw.hover, sw.selected), (Some(23), 22));
         sw.hover_at(12, 5);
         assert_eq!(sw.hover, None, "off the list");
+    }
+
+    #[test]
+    fn the_selected_entry_keeps_its_dim_detail_readable() {
+        let w = ws();
+        let mut sw = Switcher { query: "bob".into(), ..Default::default() };
+        let pal = crate::tui::theme::TERMINAL;
+        crate::tui::theme::with_palette(pal, || {
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 30)).unwrap();
+            terminal.draw(|f| sw.draw(f, f.area(), &w)).unwrap();
+            crate::tui::theme::assert_readable_on_selection(terminal.backend().buffer(), &pal);
+        });
     }
 
     #[test]

@@ -30,7 +30,9 @@ is `Space c x`; typed text stays as typed ([Keyboard layouts](Rebinding-keys#key
 
 | Key | |
 |---|---|
-| ↑ ↓ / `k` `j`, Home End / `g` `G`, PgUp PgDn, Ctrl+U / Ctrl+D | move, first / last, a page, half a page — in the conversation, the sidebar, the Threads, Activity and Huddles views, the key list (F1) and a snippet (there: lines, start / end, a page, half a page) |
+| ↑ ↓ / `k` `j`, Home End / `g` `G`, Ctrl+U / Ctrl+D | move, first / last, half a page — in the sidebar (PgUp PgDn from there scroll the conversation half a view, as from the composer); in the conversation and the thread as [below](#in-the-conversation-and-the-thread) |
+| the same in the Threads, Activity and Huddles views | ↑ ↓ the next item (one taller than the view: read on through it a quarter page at a time) · PgUp PgDn and Ctrl+U / Ctrl+D half a page, the selection staying while it shows · Shift+↑ / Shift+↓ a line · Home End the first / the last |
+| the same in the key list (F1), a snippet and Details (its lists and About) | ↑ ↓ a line (a row in Details' lists) · Shift+↑ / Shift+↓ a line · PgUp PgDn and Ctrl+U / Ctrl+D half a page · Home End the start / the end |
 | Tab / Shift+Tab | move between sidebar, messages, composer, thread, reply box |
 | Alt+↑ / Alt+↓ | previous / next conversation |
 | Alt+Shift+↑ / Alt+Shift+↓ | previous / next unread conversation (muted ones are skipped) |
@@ -46,7 +48,8 @@ is `Space c x`; typed text stays as typed ([Keyboard layouts](Rebinding-keys#key
 | Alt+1 … Alt+9 · `␣w1` … `␣w9` | the profile's workspace 1 … 9 |
 | Ctrl+Q | quit |
 | Enter (on a message) · `␣t` | open its thread |
-| Enter · `i` (sidebar) | type in the conversation |
+| Enter (sidebar) | read the conversation: its messages take the focus, the newest selected (Enter on a section header folds it) |
+| `i` (sidebar) | type in the conversation |
 | `i` (messages, thread) | type (in a thread: reply) |
 | Esc | leave the composer · close the thread or a dialog · back from the Threads / Activity / Huddles view (also `q` there) |
 | mouse | [below](#the-mouse) |
@@ -77,18 +80,42 @@ Threads, Activity (on its tab) or Huddles view you came from, at the message you
 
 ### The mouse
 
-- Click to select; the wheel scrolls (also the help and the preferences). In lists like Ctrl+K, search and the
-  Activity and Huddles views the wheel moves the selection; it scrolls the Threads feed.
-- A selection that a scroll — the wheel, PgUp / PgDn — leaves off screen goes onto the nearest message still there:
-  the top one after scrolling down, the bottom one after scrolling up, so ↑ / ↓ go on from what you see. With nothing
-  selected, a scroll up selects in the pane with the focus.
+- Click to select; the wheel scrolls three lines: the conversation, the Threads, Activity and Huddles views, the help,
+  a snippet and Details (its lists and About). In the sidebar and lists like Ctrl+K, search and the preferences the
+  wheel moves the selection. Over a profile card and the picture viewer it does nothing (the next person or picture
+  would be too easy to reach by accident).
+- A list's view glides to where a key or a moved selection sends it, as the conversation does, and lists like Ctrl+K,
+  search, the menus and the sidebar move their view only as far as it takes to show the selection. The wheel and
+  Shift+↑ / Shift+↓ move at once. F6 → Messages & media → Smooth scrolling off: every move at once.
+- A selection that a scroll — the wheel, Shift+↑ / Shift+↓, Ctrl+U / Ctrl+D, PgUp / PgDn — leaves off screen goes
+  onto the nearest message still there: the top one after scrolling down, the bottom one after scrolling up, so ↑ / ↓
+  go on from what you see. With nothing selected, a scroll selects nothing; ↑ then starts at the bottom message on
+  screen, ↓ at the top one. In the Threads, Activity and Huddles views, what comes in or changes above the selection
+  leaves it on its row.
 - New messages are not a scroll: a selection they push off the top of a conversation at its newest stays on the
   message you picked (the keys still act on it), the conversation still at its newest. A resize, or a thread opened
-  beside, keeps a conversation at its newest, and brings the selection back into view in one scrolled up and in the
-  views.
+  beside, keeps a conversation at its newest, and one scrolled up on the message at its bottom row, unless that would
+  push the selected message off screen: then the selected message keeps its row. The views bring their selection back
+  into view.
 - Hover shading covers the whole message row, edge to edge. Right-click opens a context menu (messages, sidebar
   entries).
 - A click on a tile of the workspace rail switches workspace; a click on a sidebar section's header folds it.
+
+## In the conversation and the thread
+
+| Key | |
+|---|---|
+| ↑ ↓ / `k` `j` | the previous / next message. A message takes the selection once three of its lines show (or all of a shorter one), and the view moves just enough for that. A message taller than the view is read through: while it runs past the edge you go toward, a press moves a quarter of the view inside it and the selection stays, stopping two lines past its end (going up: its start) so you see where it ends; going up into one starts at its end |
+| Shift+↑ / Shift+↓ | one line up / down, at once |
+| Ctrl+U / Ctrl+D · PgUp / PgDn | half a view up / down; the selection stays while it is on screen, and goes onto the nearest message there when it leaves (PgUp / PgDn also from the composer) |
+| Home End / `g` `G` | the first message loaded / the newest (which then follows new ones) |
+| `z` | expand / collapse the selected message: a long one shows its first 12 lines and "+N more lines · z to expand" ([The screen](The-screen#long-messages-and-snippets)); expanded, it shows whole, its snippets too, with a "z to collapse" row at its end (`z` again cuts it), and the view keeps its top where it is |
+
+Every move but the wheel's and Shift+↑ / Shift+↓ glides there in a sixth of a second (160 ms), fast at first and
+settling into place, whatever the distance; a press during a glide goes on from where the view is. A move of more than
+two views (Home from far down, a search hit, back) jumps to one view short of it and glides the rest. F6 → Messages &
+media → Smooth scrolling off lands every move at once (for a slow connection, over SSH): the moves are the same either
+way. Reaching the top of what is loaded — ↑ on the oldest message, the wheel, Ctrl+U, Home — loads older messages.
 
 ## On a message
 
@@ -227,20 +254,21 @@ runs on Enter. The suggestions also offer the fixed choices (`/dnd 30m` … `off
 
 ## In dialogs
 
-Each dialog shows its keys at the bottom. Esc closes every one of them (`q` too where nothing is typed).
+Each dialog shows its keys at the bottom. Esc closes every one of them (`q` too where nothing is typed). PgUp / PgDn
+act on the dialog's own list, never on the conversation behind it.
 
 | Dialog | Keys |
 |---|---|
-| Jump to (Ctrl+K), search (Ctrl+F) | ↑ / ↓ move (Tab: next) · PgUp / PgDn a page (jump to) · Enter goes there (search: searches, then goes to the result) |
-| reaction picker (`␣r`) | ↑ / ↓ · PgUp / PgDn ten · Enter reacts with it |
-| conversation details (`␣d`) | ← / → (`h` `l`, Shift+Tab / Tab) tabs · ↑ / ↓ (`k` `j`) rows · Enter: a member's profile, a pin's message |
-| move to section (`␣m`) | ↑ / ↓ · Home / End · Enter moves there (New section…: name it) |
-| snippet view | ↑ / ↓ lines · PgUp / PgDn (and Space) a page · Home / End · Ctrl+U / Ctrl+D · `y` copies the whole snippet |
+| Jump to (Ctrl+K), search (Ctrl+F) | ↑ / ↓ move (Tab: next) · PgUp / PgDn half a page · Enter goes there (search: searches, then goes to the result) |
+| reaction picker (`␣r`) | ↑ / ↓ · PgUp / PgDn half a page · Enter reacts with it |
+| conversation details (`␣d`) | ← / → (`h` `l`, Shift+Tab / Tab) tabs · ↑ / ↓ (`k` `j`) rows (About: lines) · PgUp / PgDn and Ctrl+U / Ctrl+D half a page · Shift+↑ / Shift+↓ a line · Home / End · Enter: a member's profile, a pin's message |
+| move to section (`␣m`) | ↑ / ↓ · PgUp / PgDn half a page · Home / End · Enter moves there (New section…: name it) |
+| snippet view | ↑ / ↓ and Shift+↑ / Shift+↓ lines · PgUp / PgDn (and Space) and Ctrl+U / Ctrl+D half a page · Home / End · `y` copies the whole snippet |
 | image viewer, video player | [Images and video](Images-and-video#the-viewer) |
-| save files (`␣s`) | ↑ / ↓ · Space ticks a file, `a` all / none · Tab edits the folder (Tab there completes it) · Enter saves the ticked files |
-| context menu (right-click, `␣m`) | ↑ / ↓ · Enter or Space does it |
+| save files (`␣s`) | ↑ / ↓ · PgUp / PgDn half a page · Space ticks a file, `a` all / none · Tab edits the folder (Tab there completes it) · Enter saves the ticked files |
+| context menu (right-click, `␣m`) | ↑ / ↓ · PgUp / PgDn half a page (a menu taller than the screen) · Enter or Space does it |
 | the key list (F1) | moves as the snippet view does · Esc, `q`, F1 or `?` closes it |
-| preferences (F6) | ↑ / ↓ settings · ← / → (Shift+Tab / Tab) categories · Enter or Space changes the setting · `+` / `-` raise or lower a level (volumes, gain, threshold) · F6 closes too; on F6 → Keys see [Rebinding keys](Rebinding-keys) |
+| preferences (F6) | ↑ / ↓ settings · PgUp / PgDn half a page · ← / → (Shift+Tab / Tab) categories · Enter or Space changes the setting · `+` / `-` raise or lower a level (volumes, gain, threshold) · F6 closes too; on F6 → Keys see [Rebinding keys](Rebinding-keys) |
 | a text field (a new section's name, keywords) | Enter done · Esc cancels |
 | a yes / no question | `y` confirms, any other key is no |
 | the update screen | Enter the first button · `u` update now · `y` copy the command or link · `o` the release notes |

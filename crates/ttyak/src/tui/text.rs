@@ -446,7 +446,7 @@ mod tests {
         let workspaces = vec![("https://acme.slack.com/".to_string(), "T1".to_string())];
         let names = vec!["acme".to_string()];
         let authors = super::super::applink::Authors::new();
-        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None };
+        let here = Here { ws: &ws, workspaces: &workspaces, names: &names, shown: 0, authors: &authors, message: None, fold: Default::default() };
         let shown = |url: &str, label: Option<&str>| link_shown(&here, url, label).0;
         assert_eq!(shown("http://acme.slack.com/archives/C1", Some("acme.slack.com/archives/C1")), "↪ #backend", "the address as its label: not the author's words");
         assert_eq!(shown("https://acme.slack.com/archives/C1", Some("the fix")), "↪ the fix");

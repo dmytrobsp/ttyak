@@ -39,6 +39,29 @@ than the newest page, ttyak loads older pages until the first of them is in (up 
 opening a thread, switching conversation or Esc meanwhile stops the loading, and the note shows. While you read
 further up, the bottom border counts the newer messages below ("↓ 3 newer").
 
+The view keeps to what you were reading: history loaded above, new messages below, a reaction or a picture added never
+move it (at the newest, it follows new ones), and a resize or a thread opened beside keeps the selected message on
+screen. Moving by the keys glides there ([Keys](Keys#in-the-conversation-and-the-thread); F6 → Messages & media → Smooth
+scrolling); a glide under way goes on to the same message and line whatever comes in meanwhile.
+
+### Long messages and snippets
+
+A message whose text runs past 12 lines (code blocks and the text of attachments count; one hidden line is shown
+rather than cut) shows its first 12 and an italic "+N more lines · z to expand" (in the accent colour) under them. Its
+pictures, files, reactions, "Sent using" and reply count always show below. `z` on the selected message shows it
+whole, ending with an italic "z to collapse" row (the key as you bound it; an expanded snippet adds its viewer key: "z
+to collapse · ␣o to view"), and `z` again cuts it; the view keeps the message's top where it is, so you read on
+downward, and ↑ / ↓ read through an expanded message that is taller than the view as they do any tall one. A collapsed
+one is a single step. F6 → Messages & media → Collapse long messages after sets the length (5 to 40 lines, or never).
+The Threads feed and Activity cut their own way.
+
+`z` also shows a snippet's text in place of its 5-line preview: the first time it is fetched ("loading…" meanwhile, a
+"could not load" row if it fails), then kept for the session, so cutting and showing it again is instant. In place it
+shows up to 500 lines, then "+N more lines · ␣o to view" for the snippet viewer, which shares the same text. What is
+expanded is kept while you stay: leaving the conversation (another one, or the Threads, Activity or Huddles view), or
+closing the thread, collapses it again. A search hit whose match lies in a message's hidden lines shows that message
+whole.
+
 The open conversation and thread (and the Threads feed, by its timer) are marked read only while the terminal window
 has focus. What comes while it does not stays unread until you are back. This needs a terminal that reports focus
 changes; in one that does not, what is on screen counts as read.
@@ -115,8 +138,10 @@ and the number of unread replies, when threads you follow get new ones.
 - **Live changes**: a reply that comes meanwhile goes into its block (one of yours posted from another client too, as
   read), and an edit, a deletion or a reaction shows in its block as it happens. As in Slack, the threads keep their
   place: new threads and the order come when the view loads again.
-- **Moving**: ↑/↓ (and a click) select message by message, highlighted across the row. Enter opens the whole thread
-  at the selected message, as does a click on a block's header or its "more replies".
+- **Moving**: ↑/↓ (and a click) select message by message, highlighted across the row; through a message taller than
+  the view they read on a quarter page at a time. The wheel scrolls three lines, Shift+↑/↓ one, PgUp/PgDn and
+  Ctrl+U/D half a page: the selection stays while it shows, and goes to the nearest message on screen once it is off.
+  Enter opens the whole thread at the selected message, as does a click on a block's header or its "more replies".
 - **Replying**: `i` replies in the selected message's thread in the box under the feed ("Reply in #channel thread").
   Its draft is the thread's own; the conversation's comes back when you leave the view. The reply shows in its block.
   However the box gets the focus there, it replies in the selected message's thread (Esc with nothing typed lets go of
@@ -158,6 +183,8 @@ are not in, someone new to welcome, Slack Connect invitations and list items —
   until one shows or the list ends, at most 5 pages by themselves: then "There is more: move down to load it" at the
   end, and moving down, `u`, another tab, `r` or opening the view again goes on. A page that could not be loaded, or
   one with nothing new, is said there and asked for again the same way.
+- **Moving**: as in the Threads view — ↑/↓ an item, the wheel three lines, Shift+↑/↓ one, PgUp/PgDn and Ctrl+U/D
+  half a page; the selection stays while it shows. More items load once the view reaches the end of the list.
 - **Enter goes there**: a DM opens the conversation; a mention or a reaction the message (a reply in its thread); a
   thread item the thread at its first unread reply; a channel item the channel at its newest message; an app's item
   its DM; an "added to" item the channel (one you are not in is previewed). A Slack Connect invitation or a list item
@@ -196,9 +223,10 @@ who is in it, then the recent ones. Huddles themselves are on [Huddles](Huddles)
 - **Recent** lists the ended huddles you were in or missed (from Slack's huddle history, newest first, more loading as
   the end comes on screen): where, "3 h ago · 25 min", who took part, "N replies" when its thread has some, and a
   missed one as "Missed huddle" in the alert colour.
-- ↑/↓ (and a click) select. Enter on a live one opens its conversation, on a recent one its thread; the huddle key
-  (`␣hh`) on a live one joins it. `r` or `␣fh` again loads it again; Esc (or `q`) goes back to the conversation you
-  were in.
+- ↑/↓ (and a click) select; the wheel, Shift+↑/↓, PgUp/PgDn and Ctrl+U/D scroll as in the Threads view (the
+  selection stays while it shows). Enter on a live one opens its conversation, on a recent one its thread; the huddle
+  key (`␣hh`) on a live one joins it. `r` or `␣fh` again loads it again; Esc (or `q`) goes back to the conversation
+  you were in.
 
 A badge on the **Huddles** row counts the live huddles you can join (not the one you are in), kept current from Slack's
 live events and asked for again at start and after each reconnect.

@@ -107,7 +107,7 @@ pub const TERMINAL: Palette = Palette {
     accent: Color::Blue,
     selection: Color::DarkGray,
     hover: Color::Reset,
-    dim: Color::DarkGray,
+    dim: Color::DarkGray, // the same as the selection: dim text on a selected message takes `dim_on_selection`
     strong: Color::Reset,
     read: Color::Reset,
     good: Color::Green,
@@ -127,6 +127,51 @@ pub const TERMINAL: Palette = Palette {
     syntax: "base16-ocean.dark",
 };
 
+impl Palette {
+    /// `dim` and `selection` are the same colour: dim text would vanish on a selected row.
+    pub fn dim_equals_selection(&self) -> bool {
+        self.dim == self.selection
+    }
+}
+
+/// The colour dim text takes on the selected message's rows: `dim` itself, unless the theme made it the selection's
+/// colour (the `terminal` theme's `DarkGray` on `DarkGray`); then the strong text colour, or `Gray`, or `White`
+/// (`Reset` is the terminal's default, which may be anything, so it never counts).
+pub fn dim_on_selection(p: &Palette) -> Color {
+    if !p.dim_equals_selection() {
+        return p.dim;
+    }
+    [p.strong, Color::Gray, Color::White].into_iter().find(|&c| c != Color::Reset && c != p.selection).unwrap_or(Color::White)
+}
+
+/// A list row (or message line) drawn on the selection: its background, and its dim (or selection-coloured)
+/// text in the colour that stays readable there ([`dim_on_selection`]). Every list draws its selected row through this.
+pub fn on_selection_in<'a>(mut line: ratatui::text::Line<'a>, pal: &Palette) -> ratatui::text::Line<'a> {
+    let (dim, selection, readable) = (Some(pal.dim), Some(pal.selection), dim_on_selection(pal));
+    // Text in the selection's own colour (dim in `terminal`, and its quote bar) would vanish.
+    let hidden = |fg: Option<Color>| fg.is_some() && (fg == dim || fg == selection);
+    if hidden(line.style.fg) {
+        line.style.fg = Some(readable);
+    }
+    for span in &mut line.spans {
+        if hidden(span.style.fg) {
+            span.style.fg = Some(readable);
+        }
+    }
+    line.patch_style(ratatui::style::Style::default().bg(pal.selection))
+}
+
+/// [`on_selection_in`] with the palette in use.
+pub fn on_selection(line: ratatui::text::Line<'_>) -> ratatui::text::Line<'_> {
+    on_selection_in(line, &p())
+}
+
+/// What to tell the maker of a custom theme whose `dim` is its `selection`: dim text on a selected message is then
+/// drawn in another colour ([`dim_on_selection`]) instead of the one the theme asked for.
+pub fn dim_warning(p: &Palette) -> Option<&'static str> {
+    (p.dim_equals_selection() && !ALL.iter().any(|t| t.name == p.name)).then_some("dim is the same colour as selection: dim text on a selected message is drawn in another colour")
+}
+
 pub const ALL: [Palette; 3] = [DARK, LIGHT, TERMINAL];
 
 static CURRENT: RwLock<Palette> = RwLock::new(DARK);
@@ -136,8 +181,42 @@ pub fn hover_style() -> ratatui::style::Style {
     ratatui::style::Style::default().bg(p().hover)
 }
 
+#[cfg(test)]
+thread_local! {
+    static OVERRIDE: std::cell::Cell<Option<Palette>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with `pal` as the palette in use on this thread only (tests run side by side, so the global one stays).
+#[cfg(test)]
+pub fn with_palette<R>(pal: Palette, f: impl FnOnce() -> R) -> R {
+    let before = OVERRIDE.with(|o| o.replace(Some(pal)));
+    let out = f();
+    OVERRIDE.with(|o| o.set(before));
+    out
+}
+
+/// Every drawn cell on the selection's background shows a glyph in a colour other than that background.
+#[cfg(test)]
+pub fn assert_readable_on_selection(buf: &ratatui::buffer::Buffer, pal: &Palette) {
+    let mut seen = 0;
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            let cell = &buf[(x, y)];
+            if cell.bg == pal.selection && !cell.symbol().trim().is_empty() {
+                seen += 1;
+                assert_ne!(cell.fg, cell.bg, "{:?} at {x},{y} vanishes on the selection", cell.symbol());
+            }
+        }
+    }
+    assert!(seen > 0, "something is drawn on the selection");
+}
+
 /// The palette in use.
 pub fn p() -> Palette {
+    #[cfg(test)]
+    if let Some(pal) = OVERRIDE.with(|o| o.get()) {
+        return pal;
+    }
     *CURRENT.read().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -253,7 +332,7 @@ fn color_text(c: Color) -> String {
 /// A complete theme file for `base` (to copy and edit).
 pub fn template(base: &str) -> Result<String, String> {
     let mut p = ALL.into_iter().find(|t| t.name == base).ok_or_else(|| format!("unknown base theme '{base}'"))?;
-    let mut out = format!("# ttyak theme: save as themes/<name>.toml next to settings.toml; omitted entries come from the base.\nbase = \"{base}\"\nsyntax = \"{}\"\n", p.syntax);
+    let mut out = format!("# ttyak theme: save as themes/<name>.toml next to settings.toml; omitted entries come from the base.\n# Keep `dim` different from `selection`: dim text on a selected message would vanish (ttyak then draws it in another colour).\nbase = \"{base}\"\nsyntax = \"{}\"\n", p.syntax);
     for key in FIELDS.iter().chain(&["call_bg"]) {
         let c = *field(&mut p, key).expect("known field");
         out += &format!("{key} = {}\n", color_text(c));
@@ -265,6 +344,42 @@ pub fn template(base: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_builtin_theme_hides_text_on_the_selection() {
+        // `terminal` keeps its look (dim, quote bar and selection are all the terminal's bright black); the drawing
+        // swaps those colours (`no_builtin_theme_has_selection_equal_to_dim` could not hold for it).
+        assert!(TERMINAL.dim_equals_selection() && !DARK.dim_equals_selection() && !LIGHT.dim_equals_selection());
+        assert_eq!(dim_on_selection(&TERMINAL), Color::Gray);
+        for t in ALL {
+            let c = dim_on_selection(&t);
+            assert!(c != t.selection && c != Color::Reset, "{}: {c:?}", t.name);
+            // Every text colour a message row can carry, drawn on the selection.
+            let texts = [t.accent, t.dim, t.strong, t.read, t.good, t.danger, t.own, t.mention, t.link, t.app_link, t.code_fg, t.quote_bar, t.pin];
+            let line = ratatui::text::Line::from(texts.iter().map(|&c| ratatui::text::Span::styled("x", ratatui::style::Style::default().fg(c))).collect::<Vec<_>>());
+            for span in on_selection_in(line, &t).spans {
+                assert_ne!(span.style.fg, Some(t.selection), "{}: a span vanishes on the selection", t.name);
+            }
+        }
+    }
+
+    #[test]
+    fn selected_dim_is_readable() {
+        let custom = parse("same", "dim = \"#223344\"\nselection = \"#223344\"\n").unwrap();
+        assert!(custom.dim_equals_selection() && !DARK.dim_equals_selection());
+        assert_ne!(dim_on_selection(&custom), custom.selection);
+        assert_eq!(dim_on_selection(&DARK), DARK.dim, "dim text stays dim where it already differs");
+        let row = on_selection_in(ratatui::text::Line::styled("x", ratatui::style::Style::default().fg(custom.dim)), &custom);
+        assert_eq!((row.style.bg, row.style.fg), (Some(custom.selection), Some(dim_on_selection(&custom))));
+    }
+
+    #[test]
+    fn a_custom_theme_with_dim_equal_to_selection_is_warned_about() {
+        let same = parse("same", "dim = \"#223344\"\nselection = \"#223344\"\n").unwrap();
+        assert!(dim_warning(&same).unwrap().contains("dim"), "{:?}", dim_warning(&same));
+        assert_eq!(dim_warning(&parse("fine", "base = \"light\"").unwrap()), None);
+        assert_eq!(dim_warning(&TERMINAL), None, "the built-in terminal theme is handled, not a mistake");
+    }
 
     #[test]
     fn themes_by_name() {

@@ -29,8 +29,11 @@ pub const COMMANDS: &[(&str, &str)] = &[
 
 #[derive(Debug, Default)]
 pub struct Help {
+    /// The line drawn on the top row at the last draw.
     pub scroll: usize,
-    /// Rows shown on the last draw (for paging and clamping).
+    /// Its view (the keys and the wheel push intents there).
+    pub view: super::listview::LineView,
+    /// Rows shown on the last draw.
     pub height: usize,
     lines: usize,
     /// Last drawn area, for clicks.
@@ -38,15 +41,6 @@ pub struct Help {
 }
 
 impl Help {
-    pub fn scroll_by(&mut self, delta: isize) {
-        let max = self.lines.saturating_sub(self.height);
-        self.scroll = (self.scroll as isize + delta).clamp(0, max as isize) as usize;
-    }
-
-    pub fn page(&self) -> isize {
-        self.height.saturating_sub(2).max(1) as isize
-    }
-
     pub fn draw(&mut self, f: &mut Frame, area: Rect, keys: &Keymap, icons: bool) {
         let width = 92.min(area.width);
         let [popup] = Layout::horizontal([Constraint::Length(width)]).flex(Flex::Center).areas(area);
@@ -56,7 +50,7 @@ impl Help {
         let lines = lines(keys, icons);
         self.lines = lines.len();
         self.height = popup.height.saturating_sub(2) as usize;
-        self.scroll_by(0);
+        self.scroll = self.view.top(self.lines, popup.width.saturating_sub(2) as usize, self.height);
         let close = keys.keys_label(Context::Help, "close");
         let block = Block::default()
             .borders(Borders::ALL)

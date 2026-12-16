@@ -55,6 +55,8 @@ pub enum Field {
     Graphics,
     EmojiAsNames,
     CustomEmojiPictures,
+    SmoothScrolling,
+    CollapseLines,
     SaveDir,
     Clock24,
     DateFormat,
@@ -141,6 +143,8 @@ pub const ALONE_VOLUME: u32 = 40;
 const RING_TIMEOUTS: &[u32] = &[15, 30, 45, 60, 90, 120];
 /// Seconds between fetches of a previewed channel (0: off).
 const PREVIEW_REFRESH: &[u32] = &[0, 5, 10, 15, 30, 60, 120];
+/// Lines of a message's text before it collapses (0: never).
+const COLLAPSE_LINES: &[u32] = &[0, 5, 8, 12, 16, 24, 40];
 const STATUS_REFRESH: &[u32] = &[0, 60, 300, 600, 1800, 3600];
 /// Seconds a thread's block is on screen in the Threads feed before it is marked read (0: only when opened).
 const THREAD_READ: &[u32] = &[0, 1, 2, 3, 5, 10];
@@ -171,7 +175,7 @@ const UNKNOWN_SCHEDULE: &str = "unknown to ttyak — change it in Slack";
 pub const CATEGORIES: &[(&str, &[Field])] = &[
     ("Availability", &[Field::Status, Field::Away, Field::Notifications, Field::Schedule]),
     ("Appearance", &[Field::Theme, Field::WorkspaceTheme, Field::Compact, Field::HideInactive]),
-    ("Messages & media", &[Field::InlineImages, Field::Avatars, Field::LargeAvatars, Field::PreviewRefresh, Field::StatusRefresh, Field::ThreadRead, Field::Graphics, Field::EmojiAsNames, Field::CustomEmojiPictures, Field::SaveDir]),
+    ("Messages & media", &[Field::InlineImages, Field::Avatars, Field::LargeAvatars, Field::PreviewRefresh, Field::StatusRefresh, Field::ThreadRead, Field::Graphics, Field::EmojiAsNames, Field::CustomEmojiPictures, Field::SmoothScrolling, Field::CollapseLines, Field::SaveDir]),
     ("Language & region", &[Field::Clock24, Field::DateFormat, Field::TimeZone, Field::Language]),
     // What notifies you (on Slack) · how you are told · quiet · on this machine (shown only, and the test).
     ("Notifications", &[Field::ConversationLevel, Field::ChannelDefault, Field::Keywords, Field::Vips, Field::VipOverride, Field::Desktop, Field::Sound, Field::SoundVolume, Field::Bell, Field::TitleMark, Field::Notifications, Field::Schedule, Field::FollowSystemDnd, Field::ShownBy, Field::ClickResult, Field::SystemDnd, Field::TestNotification]),
@@ -242,6 +246,8 @@ impl Field {
             Field::Graphics => "Draw pictures with",
             Field::EmojiAsNames => "Show emoji as :names:",
             Field::CustomEmojiPictures => "Custom emoji as pictures",
+            Field::SmoothScrolling => "Smooth scrolling",
+            Field::CollapseLines => "Collapse long messages after",
             Field::SaveDir => "Save files to",
             Field::Clock24 => "24-hour clock",
             Field::DateFormat => "Date format",
@@ -344,6 +350,11 @@ impl Field {
             Field::Graphics => s.messages.graphics.clone(),
             Field::EmojiAsNames => yes(s.messages.emoji_as_names),
             Field::CustomEmojiPictures => yes(s.messages.custom_emoji_pictures),
+            Field::SmoothScrolling => yes(s.messages.smooth_scrolling),
+            Field::CollapseLines => match s.messages.collapse_lines {
+                0 => "never".into(),
+                n => format!("{n} lines"),
+            },
             Field::SaveDir if s.messages.save_dir.trim().is_empty() => format!("{} (your downloads folder)", super::save::shown_folder(&super::files::download_dir(""))),
             Field::SaveDir => s.messages.save_dir.clone(),
             Field::Clock24 => yes(s.region.clock_24h),
@@ -464,6 +475,7 @@ impl Field {
             Field::SoundVolume => s.notifications.sound_volume = step(VOLUMES, s.notifications.sound_volume, up, wrap),
             Field::RingTimeout => s.huddle.ring_timeout_secs = step(RING_TIMEOUTS, s.huddle.ring_timeout_secs, up, wrap),
             Field::AloneSecs => s.huddle.alone_secs = step(ALONE_SECS, s.huddle.alone_secs, up, wrap),
+            Field::CollapseLines => s.messages.collapse_lines = step(COLLAPSE_LINES, s.messages.collapse_lines, up, wrap),
             Field::PreviewRefresh => s.messages.preview_refresh_secs = step(PREVIEW_REFRESH, s.messages.preview_refresh_secs, up, wrap),
             Field::StatusRefresh => s.messages.status_refresh_secs = step(STATUS_REFRESH, s.messages.status_refresh_secs, up, wrap),
             Field::ThreadRead => s.threads.read_after_secs = step(THREAD_READ, s.threads.read_after_secs, up, wrap),
@@ -510,7 +522,7 @@ impl Field {
             Field::InlineImages => s.messages.inline_images ^= true,
             Field::Avatars => s.messages.avatars ^= true,
             Field::LargeAvatars => s.messages.large_avatars ^= true,
-            Field::PreviewRefresh | Field::StatusRefresh | Field::ThreadRead | Field::HideInactive => {
+            Field::PreviewRefresh | Field::StatusRefresh | Field::ThreadRead | Field::HideInactive | Field::CollapseLines => {
                 self.adjust(s, true, true);
             }
             Field::Graphics => {
@@ -519,6 +531,7 @@ impl Field {
             }
             Field::EmojiAsNames => s.messages.emoji_as_names ^= true,
             Field::CustomEmojiPictures => s.messages.custom_emoji_pictures ^= true,
+            Field::SmoothScrolling => s.messages.smooth_scrolling ^= true,
             Field::Clock24 => s.region.clock_24h ^= true,
             Field::DateFormat => {
                 let i = DATE_FORMATS.iter().position(|f| *f == s.region.date_format).map_or(0, |i| (i + 1) % DATE_FORMATS.len());
@@ -922,7 +935,7 @@ pub fn by_position_change(keys: &Keymap) -> super::keys_file::Change {
 /// Category names and fixed labels, for translation templates.
 pub fn translatable() -> Vec<String> {
     let all = [
-        Field::Theme, Field::WorkspaceTheme, Field::Compact, Field::HideInactive, Field::InlineImages, Field::Avatars, Field::LargeAvatars, Field::PreviewRefresh, Field::StatusRefresh, Field::ThreadRead, Field::Graphics, Field::EmojiAsNames, Field::CustomEmojiPictures, Field::SaveDir, Field::Clock24, Field::DateFormat, Field::TimeZone, Field::Language, Field::Desktop, Field::Sound, Field::Bell, Field::TitleMark, Field::FollowSystemDnd, Field::ShownBy, Field::ClickResult, Field::SystemDnd, Field::TestNotification,
+        Field::Theme, Field::WorkspaceTheme, Field::Compact, Field::HideInactive, Field::InlineImages, Field::Avatars, Field::LargeAvatars, Field::PreviewRefresh, Field::StatusRefresh, Field::ThreadRead, Field::Graphics, Field::EmojiAsNames, Field::CustomEmojiPictures, Field::SmoothScrolling, Field::CollapseLines, Field::SaveDir, Field::Clock24, Field::DateFormat, Field::TimeZone, Field::Language, Field::Desktop, Field::Sound, Field::Bell, Field::TitleMark, Field::FollowSystemDnd, Field::ShownBy, Field::ClickResult, Field::SystemDnd, Field::TestNotification,
         Field::ConversationLevel, Field::ChannelDefault, Field::Keywords, Field::Vips, Field::VipOverride, Field::Status, Field::Away, Field::Notifications, Field::Schedule, Field::ScheduleHours, Field::Input, Field::Output,
         Field::HuddleVolume, Field::SoundVolume, Field::MicGain, Field::SpeakingThreshold, Field::NoiseSuppression, Field::EchoCancellation, Field::Camera, Field::JoinSound, Field::SomeoneJoined, Field::SomeoneLeft, Field::RingSound, Field::RingTimeout, Field::AutoDecline, Field::AloneSound, Field::AloneSecs,
         Field::UpdateVersion, Field::UpdateCheck, Field::UpdateEvery, Field::UpdateCheckTimeout, Field::UpdateTimeout, Field::UpdateCheckNow, Field::UpdateCommand, Field::UpdateOpen,
@@ -943,8 +956,10 @@ pub struct Prefs {
     pub filter: String,
     /// Keys go to the filter (after `/`) until Enter or Esc.
     pub filter_focused: bool,
-    /// First row shown in the settings list.
+    /// The first row drawn in the settings list at the last draw.
     scroll: usize,
+    /// The list's view, following the selection.
+    pub view: super::listview::Follow,
     pub category: usize,
     pub selected: usize,
     /// The row a click selected (a second click on it acts); keys, another category or filter
@@ -1256,7 +1271,6 @@ impl Prefs {
         self.filter = filter;
         self.selected = 0;
         self.clicked = None;
-        self.scroll = 0;
     }
 
     /// A key while the filter has the focus: text goes into it (Space and letters too), the
@@ -1480,7 +1494,6 @@ impl Prefs {
         let inner = block.inner(popup);
         f.render_widget(block, popup);
         let [left, right] = Layout::horizontal([Constraint::Length(22), Constraint::Min(10)]).areas(inner);
-        let highlight = Style::default().bg(super::theme::p().selection);
         let cats: Vec<Line> = CATEGORIES
             .iter()
             .map(|c| c.0)
@@ -1488,7 +1501,7 @@ impl Prefs {
             .enumerate()
             .map(|(n, name)| {
                 let line = Line::raw(format!(" {}", super::i18n::tr(name)));
-                if n == self.category { line.style(highlight.add_modifier(Modifier::BOLD)) } else if self.hover_category == Some(n) { line.style(super::theme::hover_style()) } else { line }
+                if n == self.category { super::theme::on_selection(line).patch_style(Style::default().add_modifier(Modifier::BOLD)) } else if self.hover_category == Some(n) { line.style(super::theme::hover_style()) } else { line }
             })
             .collect();
         f.render_widget(Paragraph::new(cats), left);
@@ -1527,14 +1540,10 @@ impl Prefs {
         // The bindings' keys line up after their (short) labels, the settings' values after theirs.
         let width_of = |bindings: bool| (fields.iter().filter(|f| matches!(f, Field::Binding(_)) == bindings && !matches!(f, Field::GroupHeader(_))).map(|f| label_of(f).width()).max().unwrap_or(0) + 2).min(right.width as usize / 2 + 8);
         let (settings_w, bindings_w) = (width_of(false), width_of(true));
-        // Keep the selection in view (the Keys list is long).
+        // The view follows the selection (the Keys list is long).
         // Room is left under the rows for the help box, after a blank row.
         let room = super::prefs_help::list_rows(list_area.height) as usize;
-        if self.selected < self.scroll {
-            self.scroll = self.selected;
-        } else if self.selected >= self.scroll + room {
-            self.scroll = self.selected + 1 - room;
-        }
+        self.scroll = self.view.top(super::listview::ListLayout::rows(fields.len(), 1, room), self.selected);
         for (n, field) in fields.iter().enumerate().skip(self.scroll).take(room) {
             let selected = n == self.selected;
             let label_w = if matches!(field, Field::Binding(_)) && keys_shown { bindings_w } else { settings_w };
@@ -1574,7 +1583,7 @@ impl Prefs {
                     Line::from(spans)
                 }
             };
-            rows.push(if selected { line.style(highlight) } else if self.hover == Some(n) { line.style(super::theme::hover_style()) } else { line });
+            rows.push(if selected { super::theme::on_selection(line) } else if self.hover == Some(n) { line.style(super::theme::hover_style()) } else { line });
         }
         let shown = rows.len() as u16;
         let rows_shown = rows.len();
@@ -2622,6 +2631,45 @@ mod tests {
                 assert!(row.contains(&want) && !row.contains('…'), "{version} {method:?}: {row}");
             }
         }
+    }
+
+    #[test]
+    fn smooth_scrolling_row_toggles() {
+        let keys = Keymap::default();
+        let mut ws = Workspace::default();
+        let messages = CATEGORIES.iter().find(|c| c.0 == "Messages & media").unwrap().1;
+        assert!(messages.contains(&Field::SmoothScrolling), "with the messages' settings");
+        assert_eq!((Field::SmoothScrolling.fixed_label(), Field::SmoothScrolling.value(&ws, None, &keys).as_str()), ("Smooth scrolling", "on"));
+        Field::SmoothScrolling.change(&mut ws.settings, &Default::default());
+        assert!(!ws.settings.messages.smooth_scrolling);
+        assert_eq!(Field::SmoothScrolling.value(&ws, None, &keys), "off");
+        let text = toml::to_string(&ws.settings).unwrap();
+        assert!(text.contains("smooth_scrolling = false\n"), "kept in settings.toml: {text}");
+        Field::SmoothScrolling.change(&mut ws.settings, &Default::default());
+        assert!(ws.settings.messages.smooth_scrolling, "and back on");
+        assert!(translatable().iter().any(|w| w == "Smooth scrolling"), "through tr");
+        assert!(!super::super::prefs_help::help(Field::SmoothScrolling, &ws, &keys).lines.is_empty(), "with its help");
+    }
+
+    #[test]
+    fn collapse_lines_row_steps_through_the_lengths() {
+        let keys = Keymap::default();
+        let mut ws = Workspace::default();
+        let messages = CATEGORIES.iter().find(|c| c.0 == "Messages & media").unwrap().1;
+        assert!(messages.contains(&Field::CollapseLines), "with the messages' settings");
+        assert_eq!((Field::CollapseLines.fixed_label(), Field::CollapseLines.value(&ws, None, &keys).as_str()), ("Collapse long messages after", "12 lines"));
+        // Enter goes up the list and round again; `0` is never.
+        let mut seen = vec![];
+        for _ in 0..COLLAPSE_LINES.len() {
+            Field::CollapseLines.change(&mut ws.settings, &Default::default());
+            seen.push(Field::CollapseLines.value(&ws, None, &keys));
+        }
+        assert_eq!(seen, ["16 lines", "24 lines", "40 lines", "never", "5 lines", "8 lines", "12 lines"]);
+        (ws.settings.messages.collapse_lines, ) = (0, );
+        let text = toml::to_string(&ws.settings).unwrap();
+        assert!(text.contains("collapse_lines = 0\n"), "kept in settings.toml: {text}");
+        assert!(translatable().iter().any(|w| w == "Collapse long messages after"), "through tr");
+        assert!(!super::super::prefs_help::help(Field::CollapseLines, &ws, &keys).lines.is_empty(), "with its help");
     }
 
     #[test]

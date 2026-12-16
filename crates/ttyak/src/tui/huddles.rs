@@ -14,14 +14,16 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use slack_core::types::PastHuddle;
 
 use super::i18n::tr;
+use super::listview::{FocusList, ListLayout};
 use super::media::Media;
 use super::state::Workspace;
+use super::viewport::Intent;
 
 /// Recent huddles asked for at a time (`huddles.history` takes at most 30).
 pub const PAGE: u32 = 30;
 
 /// What a row of the list belongs to: a live huddle (its channel) or a recent one (an index into the list loaded).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Row {
     Live(String),
     Past(usize),
@@ -71,15 +73,9 @@ pub struct Huddles {
     pub selected: Option<Row>,
     /// The recent huddle (its id) selected when the list was loaded afresh: selected again once it is back.
     keep: Option<String>,
-    /// Lines of the list above the view.
-    pub scroll: usize,
-    /// Bring the selection into view at the next draw (it moved by the keys).
-    follow: bool,
-    /// Scrolled since the last draw (the keys and the wheel move the selection instead): only then does the selection
-    /// follow the view.
-    scrolled: bool,
-    /// The selection and the row its first line was on at the last draw (above the view: negative).
-    spot: Option<(Row, isize)>,
+    /// The list's view: where it is and goes, and the selection as its focus (the keys and the wheel push intents
+    /// there).
+    pub view: FocusList<Row>,
     /// Last drawn area (empty while the view is not shown), for the mouse.
     pub area: Rect,
     /// The list's rows at the last draw, and what each row belongs to.
@@ -169,19 +165,12 @@ impl Huddles {
 
     /// Move the selection by `delta` rows.
     pub fn move_by(&mut self, delta: isize) {
-        if self.order.is_empty() {
-            return;
-        }
-        let at = self.selected.as_ref().and_then(|s| self.order.iter().position(|o| o == s)).unwrap_or(0) as isize;
-        self.selected = Some(self.order[(at + delta).clamp(0, self.order.len() as isize - 1) as usize].clone());
-        self.follow = true;
+        self.key(Intent::Step(delta));
     }
 
-    /// Rows a page moves (those on screen at the last draw).
-    pub fn page(&self) -> isize {
-        let mut shown: Vec<&Row> = self.rows.iter().flatten().collect();
-        shown.dedup();
-        shown.len().max(1) as isize
+    /// A key or the wheel moves the list or its selection.
+    pub fn key(&mut self, intent: Intent<Row>) {
+        self.view.key(intent, &mut self.selected);
     }
 
     /// What is drawn at a terminal position (none on a header or a gap).
@@ -259,34 +248,18 @@ impl Huddles {
         self.order = owners.iter().flatten().cloned().collect();
         self.order.dedup();
         // (While the recent ones load, a recent one selected stays chosen.)
-        if self.past.is_some() && self.selected.as_ref().is_none_or(|s| !self.order.contains(s)) {
+        // (None yet: the first. One gone from the list falls to its neighbour when the change is resolved.)
+        if self.past.is_some() && self.selected.is_none() {
             self.selected = self.order.first().cloned();
         }
         let height = inner.height as usize;
-        let scrolled = std::mem::take(&mut self.scrolled);
-        // Not scrolled (the list changed, or it was drawn at another size): the selection on its row.
-        if let Some(sel) = self.selected.as_ref().filter(|_| !self.follow && !scrolled) {
-            let spot = self.spot.as_ref().map(|(s, row)| (s, *row));
-            (self.scroll, self.follow) = super::threads::keep_spot(&owners, self.scroll, height, sel, spot);
-        }
-        if std::mem::take(&mut self.follow) {
-            if let Some(sel) = &self.selected {
-                if let (Some(first), Some(last)) = (owners.iter().position(|o| o.as_ref() == Some(sel)), owners.iter().rposition(|o| o.as_ref() == Some(sel))) {
-                    self.scroll = super::threads::bring_into_view(self.scroll, height, first, last);
-                }
-            }
-        }
         let more = usize::from(self.loading && !self.refreshing && self.past.is_some());
         let total = lines.len() + more;
-        self.scroll = self.scroll.min(total.saturating_sub(height));
+        // The intents since the last draw (a list that changed is one), once; then only the line drawn at the top.
         // (No room at all leaves `total` one past the lines: start at most at their end.)
-        let start = self.scroll.min(lines.len());
+        let layout = ListLayout::from_owners(&owners, more, height);
+        let start = self.view.top(layout, inner.width as usize, &mut self.selected).min(lines.len());
         let end = (start + height).min(lines.len());
-        // Scrolled off the selection: it follows onto the screen; the view stays.
-        if let Some(next) = self.selected.as_ref().filter(|_| scrolled).and_then(|s| super::threads::follow_view(&owners, start, end, height, s)) {
-            self.selected = Some(next);
-        }
-        self.spot = self.selected.clone().and_then(|s| Some((owners.iter().position(|o| o.as_ref() == Some(&s))? as isize - start as isize, s))).map(|(row, s)| (s, row));
         let mut shown: Vec<Line<'static>> = lines.drain(start..end).collect();
         let mut rows: Vec<Option<Row>> = owners[start..end].to_vec();
         if more > 0 && shown.len() < height {
@@ -294,13 +267,13 @@ impl Huddles {
             rows.push(None);
         }
         let last_past = self.order.iter().rev().find(|r| matches!(r, Row::Past(_)));
-        self.at_end = (height > 0 && end == owners.len()) || (last_past.is_some() && self.selected.as_ref() == last_past);
+        // (The view going to the end, or the selection on the last recent huddle: time for the next page.)
+        self.at_end = (height > 0 && self.view.target_line() + height >= owners.len()) || (last_past.is_some() && self.selected.as_ref() == last_past);
         let selected = self.selected.as_ref().filter(|_| focused);
         if let Some(sel) = selected {
-            let highlight = Style::default().bg(p.selection);
             for (line, owner) in shown.iter_mut().zip(&rows) {
                 if owner.as_ref() == Some(sel) {
-                    *line = std::mem::take(line).patch_style(highlight);
+                    *line = super::theme::on_selection(std::mem::take(line));
                 }
             }
         }
@@ -558,12 +531,28 @@ mod tests {
     }
 
     #[test]
+    fn dim_text_is_readable_on_the_selected_huddle() {
+        let ws = ws();
+        let mut h = Huddles::default();
+        let first = h.reload();
+        h.add_page(first, false, vec![past("R2", "C1", NOW - 3600, 60, &["U2"], &[], None), past("R3", "C1", NOW - 7200, 60, &["U2"], &[], None)], None);
+        h.selected = Some(Row::Past(0));
+        let pal = crate::tui::theme::TERMINAL;
+        crate::tui::theme::with_palette(pal, || {
+            let media = Media::with(ratatui_image::picker::Picker::halfblocks());
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 12)).unwrap();
+            terminal.draw(|f| h.draw(f, f.area(), &ws, true, &media, None, NOW)).unwrap();
+            crate::tui::theme::assert_readable_on_selection(terminal.backend().buffer(), &pal);
+        });
+    }
+
+    #[test]
     fn a_tiny_area_draws_without_panicking() {
         let ws = ws();
         let mut h = Huddles::default();
         let first = h.reload();
         h.add_page(first, false, vec![past("R2", "C1", NOW - 3600, 60, &["U2"], &[], None), past("R3", "C1", NOW - 7200, 60, &["U2"], &[], None)], Some("next".into()));
-        h.scroll = 99;
+        h.view.push(Intent::Lines(99));
         h.loading = true;
         for height in 0..=3 {
             drawn(&mut h, &ws, 40, height);
@@ -669,7 +658,7 @@ mod tests {
             v
         };
         // Scrolled down (a scroll of yours): the top row on screen; ↓ moves from there.
-        (h.scroll, h.scrolled) = (30, true);
+        h.view.push(Intent::Lines(30));
         drawn(&mut h, &ws, 60, 12);
         // (The top or bottom one on screen may be cut by the edge: the next one in is shown whole.)
         let shown = on_screen(&h);
@@ -679,7 +668,7 @@ mod tests {
         drawn(&mut h, &ws, 60, 12);
         assert_eq!(h.selected.as_ref(), shown.iter().skip_while(|r| **r != sel).nth(1), "the next one");
         // Scrolled up: the bottom one.
-        (h.scroll, h.scrolled) = (0, true);
+        h.view.push(Intent::Lines(-30));
         drawn(&mut h, &ws, 60, 12);
         let shown = on_screen(&h);
         assert!(shown[shown.len() - 2..].contains(h.selected.as_ref().unwrap()), "the bottom one");
@@ -700,10 +689,14 @@ mod tests {
         let mut act = |h: &mut Huddles, act: Act| -> OnScreen {
             match act {
                 Act::Draw => {}
-                Act::Wheel(lines) => (h.scroll, h.scrolled) = (h.scroll.saturating_add_signed(lines), true),
+                Act::Wheel(lines) => h.key(Intent::Lines(lines)),
                 Act::Key(by) => h.move_by(by),
                 Act::Rewrap => width = 50,
                 Act::Arrive => _ = ws.huddles.insert("D1".into(), Huddle { room: "R9".into(), participants: vec!["U2".into()], thread: None, start: NOW - 60 }),
+                // (No smooth scrolling in these tests: time passing is a redraw.)
+                Act::Wait(_) => {}
+                Act::Line(n) => h.key(Intent::Lines(n)),
+                Act::Half(n) => h.key(Intent::Half(n)),
             }
             let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 3)).unwrap();
             terminal.draw(|f| h.draw(f, f.area(), &ws, true, &media, None, NOW)).unwrap();
@@ -712,15 +705,20 @@ mod tests {
             let selection_shown = h.rows.contains(&h.selected) || h.rows.iter().all(Option::is_none);
             let lines = build(&ws, &ws.live_list(None), h.past.as_deref().unwrap_or_default(), None, &h.replies, None, width, NOW).0.len();
             let tall_shown = h.rows.contains(&Some(tall.clone()));
-            OnScreen { text, top: Some(h.scroll), at_top: h.scroll == 0, at_end: h.scroll + 1 >= lines, tall_shown, tall_selected: h.selected.as_ref() == Some(&tall), selection_shown }
+            let top = h.view.drawn();
+            OnScreen { text, top: Some(top), at_top: top == 0, at_end: top + 1 >= lines, tall_shown, tall_selected: h.selected.as_ref() == Some(&tall), selection_shown }
         };
         act(&mut h, Act::Draw);
         h.selected = Some(tall.clone());
-        act(&mut h, Act::Key(0));
+        h.view.push(Intent::Reveal(tall.clone(), crate::tui::viewport::Edge::Top));
+        act(&mut h, Act::Draw);
         crate::tui::threads::wheel_through_tall(&mut h, &mut act);
-        // ↑/↓ onto it; its second line on screen: a re-wrap (a resize), a huddle starting above.
+        // Selected, shown from its start: through it by the keys both ways; its second line on screen: a re-wrap (a
+        // resize), a huddle starting above.
         h.selected = Some(tall.clone());
-        crate::tui::threads::keys_and_changes_on_tall(&mut h, &mut act, " #social · 2 h ago", 1, false);
+        h.view.push(Intent::Reveal(tall.clone(), crate::tui::viewport::Edge::Top));
+        act(&mut h, Act::Draw);
+        crate::tui::threads::steps_and_changes_on_tall(&mut h, &mut act, " #social · 2 h ago", "Bob", false);
     }
 
     #[test]
@@ -759,5 +757,25 @@ mod tests {
         ws.huddles.insert("D1".into(), Huddle { room: "R99".into(), participants: vec!["U2".into()], thread: None, start: NOW - 60 });
         drawn(&mut h, &ws, 60, 30);
         assert_eq!((h.selected.clone(), row_of(&h)), (sel, at), "the same row selected, where it was");
+    }
+
+    #[test]
+    fn growth_above_the_view_never_moves_it() {
+        // Not a scroll: a huddle starting (the live list above grows).
+        let mut ws = ws();
+        let mut h = Huddles::default();
+        let first = h.reload();
+        h.add_page(first, false, (1..=30).map(|n| past(&format!("R{n}"), "C1", NOW - 3600 * n as i64, 60, &["U2"], &[], None)).collect(), None);
+        drawn(&mut h, &ws, 60, 30);
+        let row_of = |h: &Huddles| h.rows.iter().position(|r| r.as_ref() == h.selected.as_ref());
+        // Scrolled down, the selection in the middle: the view stays on what it shows, the same row selected.
+        h.view.push(Intent::Lines(10));
+        drawn(&mut h, &ws, 60, 30);
+        h.selected = h.rows.iter().flatten().nth(10).cloned();
+        let before = drawn(&mut h, &ws, 60, 30);
+        let (sel, at) = (h.selected.clone(), row_of(&h));
+        ws.huddles.insert("D1".into(), Huddle { room: "R99".into(), participants: vec!["U2".into()], thread: None, start: NOW - 60 });
+        let after = drawn(&mut h, &ws, 60, 30);
+        assert_eq!((h.selected.clone(), row_of(&h), &after), (sel.clone(), at, &before), "the same row selected, where it was");
     }
 }

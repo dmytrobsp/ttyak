@@ -23,6 +23,7 @@ use super::picker::EmojiPicker;
 use super::sidebar::Sidebar;
 use super::state::Workspace;
 use super::terminal::TerminalGuard;
+use super::viewport::{Edge, Intent};
 
 /// Results of background API calls.
 enum Net {
@@ -349,6 +350,12 @@ struct App {
     viewer: Option<super::viewer::Viewer>,
     /// Open snippet view.
     snippet: Option<super::snippet::SnippetView>,
+    /// The snippets' full texts of the session, by file id (what the viewer's or `z`'s fetch brought).
+    snippet_texts: super::applink::SnippetTexts,
+    /// The snippets whose text was asked for (`z`): asked once, until a fetch fails.
+    snippet_asked: std::collections::HashSet<String>,
+    /// The message a search hit went to, to be shown whole once loaded when its match is under the cut.
+    match_wanted: Option<MatchWanted>,
     media: super::media::Media,
     /// The terminal window has focus (focus-change reporting).
     terminal_focused: bool,
@@ -416,6 +423,9 @@ struct App {
 /// How long a status-bar message stays. One ending in "…" stays until it is replaced: it
 /// describes something still going on (loading, uploading, joining, a dialog open).
 const STATUS_TTL: Duration = Duration::from_secs(8);
+
+/// Lines the wheel scrolls a message pane at once.
+const WHEEL_LINES: isize = 3;
 
 /// What a prefilled command does with a draft in the message box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -525,11 +535,13 @@ impl App {
             }
             // Where the unread part starts, kept while the conversation stays open (it is
             // marked read right away).
+            self.messages.reset();
             self.messages.new_since = selected.as_ref().filter(|id| self.ws.unread.get(*id).is_some_and(|u| u.has_unreads)).and_then(|id| self.ws.conversations.get(id)).and_then(|c| c.last_read.clone());
-            self.messages.jump_to_new = self.messages.new_since.is_some();
             self.messages.new_above = self.messages.new_since.is_some();
-            self.messages.to_bottom();
-            self.messages.selected = None;
+            // With more unread than fits: up to the "— new —" line, once it is there.
+            if self.messages.new_since.is_some() {
+                self.messages.push(super::viewport::Intent::JumpNew);
+            }
             self.close_thread();
             // The last one's paging back to its unread part ends with it.
             if self.seek_unread.take().is_some() && self.seeking.take().is_some() {
@@ -1218,11 +1230,9 @@ impl App {
             (Some((c, ts)), true) => self.ws.threads.get(&super::state::thread_key(c, ts)),
             _ => self.current.as_ref().and_then(|c| self.ws.timelines.get(c)),
         };
-        let order: Vec<String> = timeline.map(|t| super::messages::shown_messages(t, thread).map(|m| m.ts.clone()).collect()).unwrap_or_default();
+        let newest = timeline.and_then(|t| super::messages::shown_messages(t, thread).last()).map(|m| m.ts.clone());
         let pane = if thread { &mut self.thread_pane } else { &mut self.messages };
-        pane.selected = None;
-        pane.move_selection(&order, 0);
-        pane.to_bottom();
+        pane.land(newest);
     }
 
     /// A messages-context action on the message pane or (`in_thread`) the thread pane;
@@ -1232,60 +1242,45 @@ impl App {
             (Some((c, ts)), true) => self.ws.threads.get(&super::state::thread_key(c, ts)),
             _ => self.current.as_ref().and_then(|c| self.ws.timelines.get(c)),
         };
-        let order: Vec<String> = timeline.map(|t| super::messages::shown_messages(t, in_thread).map(|m| m.ts.clone()).collect()).unwrap_or_default();
-                            let pane = if in_thread { &mut self.thread_pane } else { &mut self.messages };
+        let newest = timeline.and_then(|t| super::messages::shown_messages(t, in_thread).last()).map(|m| m.ts.clone());
+        let pane = if in_thread { &mut self.thread_pane } else { &mut self.messages };
         match Some(action) {
-            Some(Action::Up) => {
-                pane.move_selection(&order, -1);
-                // On the oldest loaded message: load older ones (the lines above it, like its
-                // day separator, need not be on screen for that).
-                if !in_thread && order.first() == self.messages.selected.as_ref() {
-                    if let Some(id) = self.current.clone() {
-                        self.load_history(&id, true);
-                    }
-                }
-            }
-            Some(Action::Down) => pane.move_selection(&order, 1),
+            // (On the oldest message loaded, ↑ asks for older ones: see `maybe_load_older`.)
+            Some(Action::Up) => pane.push(Intent::Step(-1)),
+            Some(Action::Down) => pane.push(Intent::Step(1)),
             // The menu of the selected message (with none, the newest), where it is drawn.
             Some(Action::ContextMenu) => {
-                if pane.selected.is_none() {
-                    pane.move_selection(&order, 0);
+                if pane.selected().is_none() {
+                    if let Some(ts) = newest {
+                        pane.pick(ts);
+                    }
                 }
                 if let Some(t) = self.message_target(in_thread) {
                     let at = self.spot(&t);
                     self.message_menu(t, at);
                 }
             }
-            Some(Action::Top) => pane.move_selection(&order, isize::MIN / 2),
-            Some(Action::Bottom) => pane.move_selection(&order, isize::MAX / 2),
-            Some(Action::HalfPageUp | Action::HalfPageDown) => {
-                let up = action == Action::HalfPageUp;
-                let half = (pane.area.height.saturating_sub(2) / 2).max(1) as usize;
-                // The selection goes with the page: half of the messages on screen.
-                let step = (pane.shown_count() / 2).max(1) as isize;
-                if up {
-                    pane.scroll_up(half);
-                    pane.move_selection(&order, -step);
-                    if !in_thread {
-                        self.maybe_load_older();
-                    }
-                } else {
-                    pane.scroll_down(half);
-                    pane.move_selection(&order, step);
-                }
-            }
+            Some(Action::Top) => pane.push(Intent::Edge(super::viewport::Edge::Top)),
+            Some(Action::Bottom) => pane.push(Intent::Newest),
+            // Half a view; the selection stays while it is on screen.
+            Some(Action::HalfPageUp) => pane.push(Intent::Half(-1)),
+            Some(Action::HalfPageDown) => pane.push(Intent::Half(1)),
+            // One line, at once (as the wheel: no glide).
+            Some(Action::LineUp) => pane.push(Intent::Lines(-1)),
+            Some(Action::LineDown) => pane.push(Intent::Lines(1)),
             // Esc closes a thread; the messages pane has nothing to go back to.
+            Some(Action::Expand) => self.expand(in_thread),
             Some(Action::Back) if in_thread => self.close_thread(),
             Some(Action::Back) => self.stop_seek(),
             Some(Action::Type) if in_thread => self.focus = Focus::ThreadComposer,
             Some(Action::Type) => self.focus = Focus::Composer,
             Some(Action::OpenThread) if !in_thread => {
-                if let Some(ts) = self.messages.selected.clone() {
+                if let Some(ts) = self.messages.selected().cloned() {
                     self.open_thread(&ts);
                 }
             }
             Some(Action::OpenThread) => self.status = "already in the thread".into(),
-            Some(Action::MarkUnread) => self.mark_unread(self.messages.selected.clone(), in_thread),
+            Some(Action::MarkUnread) => self.mark_unread(self.messages.selected().cloned(), in_thread),
             // The others act on the selected message.
             Some(action) => {
                 if let Some(t) = self.message_target(in_thread) {
@@ -1300,7 +1295,7 @@ impl App {
     /// shown, or of the conversation's messages.
     fn message_target(&self, in_thread: bool) -> Option<MessageTarget> {
         let (channel, ts, shown) = match self.view {
-            _ if in_thread => (self.thread.as_ref()?.0.clone(), self.thread_pane.selected.clone()?, Shown::Thread),
+            _ if in_thread => (self.thread.as_ref()?.0.clone(), self.thread_pane.selected().cloned()?, Shown::Thread),
             View::Threads => {
                 let (channel, ts) = self.threads.selected_message()?;
                 (channel, ts, Shown::Feed)
@@ -1309,7 +1304,7 @@ impl App {
                 let (channel, ts) = self.activity.selected_message()?;
                 (channel, ts, Shown::Activity)
             }
-            _ => (self.current.clone()?, self.messages.selected.clone()?, Shown::Messages),
+            _ => (self.current.clone()?, self.messages.selected().cloned()?, Shown::Messages),
         };
         Some(MessageTarget { channel, ts, shown })
     }
@@ -1432,7 +1427,7 @@ impl App {
         let Some(offers) = self.find_message(&t.channel, &t.ts).map(|m| super::menu::Offers::of(m, &self.ws.self_id)) else { return };
         match t.shown {
             Shown::Messages => self.messages.pick(t.ts.clone()),
-            Shown::Thread => self.thread_pane.selected = Some(t.ts.clone()),
+            Shown::Thread => self.thread_pane.pick(t.ts.clone()),
             Shown::Feed => self.threads.selected = Some((t.channel.clone(), t.ts.clone())),
             Shown::Activity => {}
         }
@@ -1486,7 +1481,13 @@ impl App {
                     self.open_view(v);
                 }
             }
-            Action::Open | Action::Type => self.focus = Focus::Composer,
+            // Enter reads (the message pane, the newest message selected); typing is `i`.
+            Action::Open => {
+                self.focus = Focus::Messages;
+                let newest = self.current.as_ref().and_then(|c| self.ws.timelines.get(c)).and_then(|t| super::messages::shown_messages(t, false).last()).map(|m| m.ts.clone());
+                self.messages.select_newest_if_following(newest);
+            }
+            Action::Type => self.focus = Focus::Composer,
             // The selected conversation is the current one.
             Action::Details | Action::NotificationLevel | Action::MuteConversation | Action::CopyConversationLink | Action::MarkUnread | Action::LeaveConversation if self.sidebar.selected_id().is_some() => {
                 run_global(self, action);
@@ -1563,12 +1564,13 @@ impl App {
         let c = if thread { &mut self.thread_composer } else { &mut self.composer };
         c.load_for_edit(ts, &text, user_name, channel_name);
         match t.shown {
+            // (Brought into view, should it not show.)
             Shown::Thread => {
-                self.thread_pane.selected = Some(ts.to_string());
+                self.thread_pane.select(Some(ts.to_string()));
                 self.focus = Focus::ThreadComposer;
             }
             Shown::Messages => {
-                self.messages.pick(ts.to_string());
+                self.messages.select(Some(ts.to_string()));
                 self.focus = Focus::Composer;
             }
             // (The feed's box keeps the thread it replies in: not aimed again.)
@@ -1746,11 +1748,7 @@ impl App {
         // Out of the views as Slack's own deletion would take it (it comes later, and changes nothing then).
         self.threads.delete_here(&channel, &ts);
         self.activity.apply_live(&serde_json::json!({"type": "message", "subtype": "message_deleted", "channel": channel, "deleted_ts": ts}));
-        for pane in [&mut self.messages, &mut self.thread_pane] {
-            if pane.selected.as_deref() == Some(ts.as_str()) {
-                pane.selected = None;
-            }
-        }
+        // (A selection on it falls to the message above it, at the next draw.)
         for c in [&mut self.composer, &mut self.thread_composer] {
             if c.editing.as_deref() == Some(ts.as_str()) {
                 c.clear();
@@ -1818,8 +1816,7 @@ impl App {
             }
             self.save_drafts();
         }
-        self.thread_pane.to_bottom();
-        self.thread_pane.selected = None;
+        self.thread_pane.reset();
         self.focus = Focus::Thread;
         let tl = self.ws.threads.entry(super::state::thread_key(&channel, &parent)).or_default();
         self.thread = Some((channel.clone(), parent.clone()));
@@ -1843,6 +1840,7 @@ impl App {
             self.note_place();
         }
         self.sidebar.remember_thread(None);
+        self.thread_pane.collapse_all();
         if let Some((c, t)) = self.thread.take() {
             stash(&mut self.drafts, &super::state::thread_key(&c, &t), &mut self.thread_composer);
             self.save_drafts();
@@ -1909,7 +1907,8 @@ impl App {
 
     /// Close the search and open its selected hit (Enter, or a click on it).
     fn open_search_hit(&mut self) {
-        let Some(hit) = self.search.as_ref().and_then(|s| s.hits.get(s.selected).cloned()) else { return };
+        let Some(mut hit) = self.search.as_ref().and_then(|s| s.hits.get(s.selected).cloned()) else { return };
+        hit.query = self.search.as_ref().map(|s| s.searched.trim().to_string()).unwrap_or_default();
         self.search = None;
         self.open_hit(hit);
     }
@@ -2225,6 +2224,8 @@ impl App {
             self.note_place();
             self.end_view_edit(true);
             (self.activity.want, self.threads.want) = (None, None);
+            // Expanded long messages are shown whole while you stay; the conversation is left for a view or back.
+            self.messages.collapse_all();
         }
         let old = self.composer_key();
         if v != View::Threads {
@@ -2338,13 +2339,13 @@ impl App {
                     Action::Close => self.close_view(),
                     Action::Up => t.move_by(-1),
                     Action::Down => t.move_by(1),
-                    Action::PageUp => t.move_by(-t.page()),
-                    Action::PageDown => t.move_by(t.page()),
-                    Action::Top => t.move_by(isize::MIN / 2),
-                    Action::Bottom => t.move_by(isize::MAX / 2),
-                    // Half of what is on screen, as in the messages.
-                    Action::HalfPageUp => t.move_by(-(t.page() / 2).max(1)),
-                    Action::HalfPageDown => t.move_by((t.page() / 2).max(1)),
+                    // Half a page, the selection staying while it shows, as in the messages.
+                    Action::PageUp | Action::HalfPageUp => t.key(Intent::Half(-1)),
+                    Action::PageDown | Action::HalfPageDown => t.key(Intent::Half(1)),
+                    Action::LineUp => t.key(Intent::Lines(-1)),
+                    Action::LineDown => t.key(Intent::Lines(1)),
+                    Action::Top => t.key(Intent::Edge(Edge::Top)),
+                    Action::Bottom => t.key(Intent::Edge(Edge::Bottom)),
                     Action::Refresh => self.open_view(View::Threads),
                     Action::Open => self.open_thread_item(),
                     // The composer under the feed, replying in the selected message's thread.
@@ -2363,13 +2364,13 @@ impl App {
                     Action::Close => self.close_view(),
                     Action::Up => a.move_by(-1),
                     Action::Down => a.move_by(1),
-                    Action::PageUp => a.move_by(-a.page()),
-                    Action::PageDown => a.move_by(a.page()),
-                    Action::Top => a.move_by(isize::MIN / 2),
-                    Action::Bottom => a.move_by(isize::MAX / 2),
-                    // Half of what is on screen, as in the messages.
-                    Action::HalfPageUp => a.move_by(-(a.page() / 2).max(1)),
-                    Action::HalfPageDown => a.move_by((a.page() / 2).max(1)),
+                    // Half a page, the selection staying while it shows, as in the messages.
+                    Action::PageUp | Action::HalfPageUp => a.key(Intent::Half(-1)),
+                    Action::PageDown | Action::HalfPageDown => a.key(Intent::Half(1)),
+                    Action::LineUp => a.key(Intent::Lines(-1)),
+                    Action::LineDown => a.key(Intent::Lines(1)),
+                    Action::Top => a.key(Intent::Edge(Edge::Top)),
+                    Action::Bottom => a.key(Intent::Edge(Edge::Bottom)),
                     Action::Refresh => self.open_view(View::Activity),
                     Action::Open => self.open_activity_item(),
                     Action::NextTab => {
@@ -2394,13 +2395,13 @@ impl App {
                     Action::Close => self.close_view(),
                     Action::Up => h.move_by(-1),
                     Action::Down => h.move_by(1),
-                    Action::PageUp => h.move_by(-h.page()),
-                    Action::PageDown => h.move_by(h.page()),
-                    Action::Top => h.move_by(isize::MIN / 2),
-                    Action::Bottom => h.move_by(isize::MAX / 2),
-                    // Half of what is on screen, as in the messages.
-                    Action::HalfPageUp => h.move_by(-(h.page() / 2).max(1)),
-                    Action::HalfPageDown => h.move_by((h.page() / 2).max(1)),
+                    // Half a page, the selection staying while it shows, as in the messages.
+                    Action::PageUp | Action::HalfPageUp => h.key(Intent::Half(-1)),
+                    Action::PageDown | Action::HalfPageDown => h.key(Intent::Half(1)),
+                    Action::LineUp => h.key(Intent::Lines(-1)),
+                    Action::LineDown => h.key(Intent::Lines(1)),
+                    Action::Top => h.key(Intent::Edge(Edge::Top)),
+                    Action::Bottom => h.key(Intent::Edge(Edge::Bottom)),
                     Action::Refresh => self.open_view(View::Huddles),
                     Action::Open => self.open_huddle_item(),
                     _ => {}
@@ -2486,7 +2487,8 @@ impl App {
         let top = behind.or_else(|| hit.thread_ts.clone()).unwrap_or_else(|| hit.ts.clone());
         // It takes the place of a paging back to the unread part, and of the jump to it: the view goes to the hit's
         // message (the "new" line, or the note, still stands where it is).
-        (self.seeking, self.seek_unread, self.messages.jump_to_new) = (Some((hit.channel.clone(), top)), None, false);
+        (self.seeking, self.seek_unread) = (Some((hit.channel.clone(), top)), None);
+        self.messages.drop_jump();
         if self.seek_back.is_some() {
             // Selected at once; a message no longer there gives way to the nearest one once the seek is done.
             self.select_hit(hit);
@@ -2514,14 +2516,60 @@ impl App {
                 if let Some(r) = reply.as_ref().filter(|r| (self.seek_from_link || self.seek_back.is_some()) && **r != parent) {
                     self.link_reply = Some((hit.channel.clone(), parent.clone(), r.clone()));
                 }
-                self.open_thread_at(hit.channel, parent);
-                self.thread_pane.select(reply);
+                self.open_thread_at(hit.channel.clone(), parent);
+                self.thread_pane.select(reply.clone());
+                self.want_match(&hit.channel, reply, &hit.query, true);
                 self.check_link_reply();
             }
             None => {
-                self.messages.select(Some(hit.ts));
+                self.messages.select(Some(hit.ts.clone()));
+                self.want_match(&hit.channel, Some(hit.ts), &hit.query, false);
                 self.focus = Focus::Messages;
             }
+        }
+    }
+
+    /// A search hit was selected: message `ts` of `channel` (in the thread pane, `in_thread`) is looked at for what was
+    /// searched for once it is loaded ([`App::apply_match`]); a link or a notification has nothing searched for.
+    fn want_match(&mut self, channel: &str, ts: Option<String>, query: &str, in_thread: bool) {
+        self.match_wanted = ts.filter(|_| !query.is_empty()).map(|ts| MatchWanted { channel: channel.to_string(), ts, query: query.to_string(), in_thread });
+    }
+
+    /// After an event: a hit's message that is loaded now, with the pane drawn once (its width known), is shown whole
+    /// when what was searched for is in the part a long message cuts; then it is done. Dropped when you are no longer
+    /// in the hit's conversation (or thread).
+    fn apply_match(&mut self) {
+        let Some(w) = self.match_wanted.as_ref() else { return };
+        let there = match w.in_thread {
+            true => self.thread.as_ref().is_some_and(|(c, _)| *c == w.channel),
+            false => self.view == View::Conversation && self.current.as_deref() == Some(w.channel.as_str()),
+        };
+        if !there {
+            self.match_wanted = None;
+            return;
+        }
+        let pane = if w.in_thread { &self.thread_pane } else { &self.messages };
+        let (here, width) = (super::applink::Here { ws: &self.ws, workspaces: &self.addresses, names: &self.workspaces, shown: self.workspace, authors: &self.authors, message: None, fold: Default::default() }, pane.area.width);
+        let Some(m) = self.find_message(&w.channel, &w.ts) else {
+            // Not loaded, and nothing is on its way: the replies of its thread are in, or its conversation's history is
+            // in and no seek is still looking for it. Gone.
+            let loaded = match w.in_thread {
+                true => self.thread.as_ref().and_then(|(c, t)| self.ws.threads.get(&super::state::thread_key(c, t))).is_some_and(|t| t.loaded),
+                false => self.seeking.is_none() && self.ws.timelines.get(&w.channel).is_some_and(|t| t.loaded && !t.loading),
+            };
+            if loaded {
+                self.match_wanted = None;
+            }
+            return;
+        };
+        if width == 0 {
+            return;
+        }
+        let hidden = super::messages::match_under_cut(&here, m, width, &w.query);
+        let Some(w) = self.match_wanted.take() else { return };
+        if hidden {
+            if w.in_thread { &mut self.thread_pane } else { &mut self.messages }.expanded.insert(w.ts.clone());
+            self.fetch_snippets_of(&w.channel, &w.ts);
         }
     }
 
@@ -2538,7 +2586,7 @@ impl App {
     /// or opened a thread: the view stays yours; the pane says if more new messages are above).
     fn give_up_unread_seek(&mut self) {
         if self.seek_unread.take().is_some() && self.seeking.take().is_some() {
-            self.messages.jump_to_new = false;
+            self.messages.drop_jump();
             self.clear_seek_note();
         }
     }
@@ -2800,7 +2848,7 @@ impl App {
             return Some(super::picker::who_reacted(r, &self.ws.self_id, &|u| self.ws.user_name(u)));
         }
         let (url, app) = self.thread.as_ref().and_then(|_| self.thread_pane.link_under(column, row)).or_else(|| self.messages.link_under(column, row)).or_else(|| self.threads.link_under(column, row)).or_else(|| self.activity.link_under(column, row))?;
-        let here = super::applink::Here { ws: &self.ws, workspaces: &self.addresses, names: &self.workspaces, shown: self.workspace, authors: &self.authors, message: None };
+        let here = super::applink::Here { ws: &self.ws, workspaces: &self.addresses, names: &self.workspaces, shown: self.workspace, authors: &self.authors, message: None, fold: Default::default() };
         Some(super::applink::hover_note(&url, app.as_ref(), &here))
     }
 
@@ -2825,7 +2873,10 @@ impl App {
                 self.messages.pick(t.ts.clone());
                 self.focus = Focus::Messages;
             }
-            Shown::Thread => (self.thread_pane.selected, self.focus) = (Some(t.ts.clone()), Focus::Thread),
+            Shown::Thread => {
+                self.thread_pane.pick(t.ts.clone());
+                self.focus = Focus::Thread;
+            }
             Shown::Feed => (self.threads.selected, self.focus) = (Some((t.channel.clone(), t.ts.clone())), Focus::Messages),
             Shown::Activity => {
                 if let Some(n) = item {
@@ -3420,6 +3471,7 @@ impl App {
         };
         if written.is_ok() {
             super::messages::set_open_key(map.first_shown(Context::Messages, Action::Open).unwrap_or_default());
+            super::messages::set_expand_key(map.first_shown(Context::Messages, Action::Expand).unwrap_or_default());
             self.keys = map;
         }
         if let Some(p) = self.prefs.as_mut() {
@@ -3812,7 +3864,8 @@ impl App {
         hold_unread(&mut self.ws, &mut self.marked, &channel, &ts);
         if self.current.as_deref() == Some(channel.as_str()) {
             self.messages.new_since = Some(ts.clone());
-            (self.messages.jump_to_new, self.messages.new_above) = (false, false);
+            self.messages.new_above = false;
+            self.messages.drop_jump();
         } else {
             // (Held only while it is open: opening it later marks it read as usual.)
             self.ws.release_unread(&channel);
@@ -3953,8 +4006,9 @@ impl App {
     }
 
     /// The mouse wheel over an open list (Ctrl+K, the section mover, F5, search) moves
-    /// its selection a step, like the keys; in the help and the preferences (one-row entries) it
-    /// goes three rows, as in the message panes. False when none is open.
+    /// its selection a step, like the keys; in the preferences (one-row entries) it goes three rows; the help, the
+    /// snippet view and Details (its lists and About) scroll three lines, as in the message panes. The profile card,
+    /// the picture viewer and the player have nothing to scroll: the wheel does nothing there. False when none is open.
     fn wheel_in_popup(&mut self, down: bool) -> bool {
         let step = if down { 1 } else { -1 };
         // The update screen does not scroll, and nothing under it moves.
@@ -3967,7 +4021,7 @@ impl App {
         } else if let Some(d) = self.save.as_mut() {
             d.move_by(step);
         } else if let Some(help) = self.help.as_mut() {
-            help.scroll_by(3 * step);
+            help.view.push(Intent::Lines(3 * step));
         } else if let Some(p) = self.prefs.as_mut() {
             if let Some(picker) = p.picker.as_mut() {
                 picker.move_by(step);
@@ -3980,11 +4034,19 @@ impl App {
             sw.move_by(step, len);
         } else if let Some(m) = self.mover.as_mut().filter(|m| m.naming.is_none()) {
             m.move_by(step);
+        } else if self.profile.is_some() {
+            // A person's card has nothing to scroll; the next person is too easy to reach by accident (#86).
+        } else if let Some(d) = self.details.as_mut() {
+            d.scroll(3 * step);
         } else if let Some(search) = self.search.as_mut() {
             search.move_by(step);
             if down {
                 self.search_more();
             }
+        } else if let Some(v) = self.snippet.as_mut() {
+            v.view.push(Intent::Lines(3 * step));
+        } else if self.player.is_some() || self.viewer.is_some() {
+            // Nothing to scroll; the next picture is too easy to reach by accident (#86).
         } else {
             return false;
         }
@@ -4367,7 +4429,7 @@ impl App {
         match thread {
             Some(ts) => {
                 self.open_hit(super::search::Hit { channel, ts: ts.clone(), thread_ts: Some(ts), user: None, text: String::new(), ..Default::default() });
-                self.focus = Focus::ThreadComposer;
+                self.focus = Focus::Thread;
             }
             None => self.status = "the huddle has no thread yet".into(),
         }
@@ -4576,7 +4638,7 @@ impl App {
     /// `o` on message `t`: open what it holds — at once when it is one thing, else from a
     /// list of them beside the message.
     fn open_things(&mut self, t: &MessageTarget) {
-        let here = super::applink::Here { ws: &self.ws, workspaces: &self.addresses, names: &self.workspaces, shown: self.workspace, authors: &self.authors, message: None };
+        let here = super::applink::Here { ws: &self.ws, workspaces: &self.addresses, names: &self.workspaces, shown: self.workspace, authors: &self.authors, message: None, fold: Default::default() };
         let Some(m) = self.find_message(&t.channel, &t.ts) else { return };
         let things = super::open::things(m, Some(&here));
         let here = here.of(m);
@@ -4624,17 +4686,73 @@ impl App {
                 });
             }
             Thing::Snippet(file) => {
-                let (client, tx, id) = (self.client.clone(), self.net.clone(), file.id.clone());
-                let url = file.url_private_download.clone().or(file.url_private.clone());
-                self.snippet = Some(super::snippet::SnippetView::new(file));
-                tokio::spawn(async move {
-                    let result = match url {
-                        Some(url) => client.download(&url).await.map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| e.to_string()),
-                        None => Err("no download URL".into()),
-                    };
-                    let _ = tx.send(Net::SnippetText { id, result });
-                });
+                let mut view = super::snippet::SnippetView::new(file.clone());
+                match self.snippet_texts.get(&file.id) {
+                    Some(Ok(text)) => view.set_text(Ok(text.clone())),
+                    _ => self.fetch_snippet(&file),
+                }
+                self.snippet = Some(view);
             }
+        }
+    }
+
+    /// `z` on the message in the messages pane or (`in_thread`) the thread pane: its long text and its snippets shown
+    /// whole, or cut again. The view keeps the message's top where it is.
+    fn expand(&mut self, in_thread: bool) {
+        let Some(t) = self.message_target(in_thread) else { return };
+        let pane = if in_thread { &mut self.thread_pane } else { &mut self.messages };
+        if !pane.toggle(t.ts.clone()) {
+            return;
+        }
+        self.fetch_snippets_of(&t.channel, &t.ts);
+    }
+
+    /// The full texts of the snippets of message `ts` of `channel`, asked for.
+    fn fetch_snippets_of(&mut self, channel: &str, ts: &str) {
+        let files: Vec<slack_core::types::File> = self.find_message(channel, ts).map(|m| m.files.iter().filter(|f| f.is_snippet()).cloned().collect()).unwrap_or_default();
+        for file in files {
+            self.fetch_snippet(&file);
+        }
+    }
+
+    /// Ask for a snippet's full text, once: not when it is held, or already on its way (a failure is asked again).
+    fn fetch_snippet(&mut self, file: &slack_core::types::File) {
+        if matches!(self.snippet_texts.get(&file.id), Some(Ok(_))) || !self.snippet_asked.insert(file.id.clone()) {
+            return;
+        }
+        self.snippet_texts.remove(&file.id);
+        let (client, tx, id) = (self.client.clone(), self.net.clone(), file.id.clone());
+        let url = file.url_private_download.clone().or(file.url_private.clone());
+        tokio::spawn(async move {
+            let result = match url {
+                Some(url) => client.download(&url).await.map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| e.to_string()),
+                None => Err("no download URL".into()),
+            };
+            let _ = tx.send(Net::SnippetText { id, result });
+        });
+    }
+
+    /// A snippet's text came (for the viewer or for `z`): kept for the session. The message in a pane that is
+    /// expanded and selected, whose snippet it is, grew: the view keeps its top where it is.
+    fn snippet_arrived(&mut self, id: &str, result: Result<String, String>) {
+        self.snippet_asked.remove(id);
+        if let Some(v) = self.snippet.as_mut().filter(|v| v.file.id == id) {
+            v.set_text(result.clone());
+        }
+        self.snippet_texts.insert(id.to_string(), result);
+        // Every expanded message that holds the file grew: the view keeps its place (the top of what it shows, or the
+        // focus's row), whichever message is the focus.
+        let grown = |pane: &super::messages::MessagePane, channel: Option<&String>| -> Vec<String> {
+            let Some(channel) = channel else { return vec![] };
+            pane.expanded.iter().filter(|k| self.ws.find_message(channel, k).is_some_and(|m| m.files.iter().any(|f| f.id == id))).cloned().collect()
+        };
+        let thread_channel = self.thread.as_ref().map(|(c, _)| c);
+        let (main, thread) = (grown(&self.messages, self.current.as_ref()), grown(&self.thread_pane, thread_channel));
+        for k in main {
+            self.messages.push(Intent::Resized(k));
+        }
+        for k in thread {
+            self.thread_pane.push(Intent::Resized(k));
         }
     }
 
@@ -4757,12 +4875,43 @@ impl App {
         children
     }
 
-    /// Load older history once the top is visible.
+    /// A view glides: the main loop draws frames (only then: an idle app wakes no more often for it).
+    fn gliding(&self) -> bool {
+        let panes = self.messages.gliding() || self.thread_pane.gliding();
+        let views = self.threads.view.gliding() || self.activity.view.gliding() || self.huddles.view.gliding() || self.sidebar.view.gliding();
+        let popups = self.switcher.as_ref().is_some_and(|s| s.view.gliding())
+            || self.search.as_ref().is_some_and(|s| s.view.gliding())
+            || self.picker.as_ref().is_some_and(|(p, _, _)| p.view.gliding())
+            || self.save.as_ref().is_some_and(|d| d.view.gliding())
+            || self.mover.as_ref().is_some_and(|m| m.view.gliding())
+            || self.menu.as_ref().is_some_and(|m| m.view.gliding())
+            || self.prefs.as_ref().and_then(|p| p.picker.as_ref()).is_some_and(|t| t.view.gliding())
+            || self.prefs.as_ref().is_some_and(|p| p.view.gliding())
+            || self.help.as_ref().is_some_and(|h| h.view.gliding())
+            || self.snippet.as_ref().is_some_and(|v| v.view.gliding())
+            || self.details.as_ref().is_some_and(|d| d.view.gliding() || d.about.gliding());
+        panes || views || popups
+    }
+
+    /// The next draw is a glide's frame at `now`: the panes draw what they built again, at where their glide is; a
+    /// glide in a list or view that is not drawn any more (the main pane shows another, Details another tab) ends
+    /// once its time is up.
+    fn glide_frame(&mut self, now: std::time::Instant) {
+        self.messages.glide_frame(now);
+        self.thread_pane.glide_frame(now);
+        self.threads.view.settle(now);
+        self.activity.view.settle(now);
+        self.huddles.view.settle(now);
+        if let Some(d) = self.details.as_mut() {
+            d.view.settle(now);
+            d.about.settle(now);
+        }
+    }
+
+    /// Load older history once the view reached the top of what is loaded (a step, a scroll, Home).
     fn maybe_load_older(&mut self) {
-        if let Some(id) = self.current.clone() {
-            if self.messages.at_top() {
-                self.load_history(&id, true);
-            }
+        if let Some(id) = self.current.clone().filter(|_| self.messages.wants_older()) {
+            self.load_history(&id, true);
         }
     }
 }
@@ -5367,6 +5516,7 @@ pub async fn run(profile: slack_core::session::Profile, account: Option<(&str, &
         // A graphics mode this terminal cannot draw: said once, at the first workspace.
         keymap.1.extend(media.note.take());
         super::messages::set_open_key(keymap.0.first_shown(Context::Messages, Action::Open).unwrap_or_default());
+        super::messages::set_expand_key(keymap.0.first_shown(Context::Messages, Action::Expand).unwrap_or_default());
         let (next, kept_media, kept_clipboard) = run_workspace(client, (labels.clone(), index, badges.clone(), open_after.clone(), logos.clone(), signed_out.clone(), addresses.clone()), (&clicks_tx, &mut clicks), &keymap, &settings, &mut terminal, &mut events, media, clipboard, histories.entry(index).or_default(), &mut update, &title, &notifier).await?;
         (media, clipboard) = (kept_media, kept_clipboard);
         match next {
@@ -5415,6 +5565,9 @@ impl App {
             media,
             viewer: None,
             snippet: None,
+            snippet_texts: Default::default(),
+            snippet_asked: Default::default(),
+            match_wanted: None,
             help: None,
             switcher: None,
             search: None,
@@ -5560,49 +5713,67 @@ async fn run_workspace(
     let mut video_tick = tokio::time::interval(Duration::from_millis(40));
     // Redraws the call bar's level meters.
     let mut call_tick = tokio::time::interval(Duration::from_millis(100));
+    // A glide's frames, while one runs (a frame draws, and does nothing else).
+    let mut glide_tick = tokio::time::interval(super::viewport::FRAME);
+    glide_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut frame = false;
+    // A glide ran at the last pass (its first frame comes a frame's time after the key, not at once).
+    let mut glided = false;
     loop {
-        app.expire_status(std::time::Instant::now());
-        app.follow_profiles(std::time::Instant::now());
-        app.ring_tick();
-        let in_call = app.call.as_ref().is_some_and(|c| c.connected && !c.leaving);
-        app.beat_huddle(in_call, std::time::Instant::now());
-        app.sync_which_key(std::time::Instant::now());
-        app.sync_recording(std::time::Instant::now());
-        // Alone in the huddle for a while: a quiet melody loops until someone joins.
-        let s = &app.ws.settings;
-        let wait = Duration::from_secs(s.huddle.alone_secs.max(1) as u64);
-        let (name, device, volume) = (s.huddle.alone_sound.clone(), super::settings::Settings::device(huddle::devices::OUTPUT_ENV, &s.audio.output), s.notifications.sound_volume * super::prefs::ALONE_VOLUME / 100);
-        if let Some(call) = app.call.as_mut().filter(|c| c.connected) {
-            if call.alone_tick(wait, || super::sound::play_looping(&name, device, volume)) {
-                tracing::debug!("alone in the huddle: reminder loops");
+        if !frame {
+            app.expire_status(std::time::Instant::now());
+            app.follow_profiles(std::time::Instant::now());
+            app.ring_tick();
+            let in_call = app.call.as_ref().is_some_and(|c| c.connected && !c.leaving);
+            app.beat_huddle(in_call, std::time::Instant::now());
+            app.sync_which_key(std::time::Instant::now());
+            app.sync_recording(std::time::Instant::now());
+            // Alone in the huddle for a while: a quiet melody loops until someone joins.
+            let s = &app.ws.settings;
+            let wait = Duration::from_secs(s.huddle.alone_secs.max(1) as u64);
+            let (name, device, volume) = (s.huddle.alone_sound.clone(), super::settings::Settings::device(huddle::devices::OUTPUT_ENV, &s.audio.output), s.notifications.sound_volume * super::prefs::ALONE_VOLUME / 100);
+            if let Some(call) = app.call.as_mut().filter(|c| c.connected) {
+                if call.alone_tick(wait, || super::sound::play_looping(&name, device, volume)) {
+                    tracing::debug!("alone in the huddle: reminder loops");
+                }
             }
         }
         terminal.draw(|f| {
             draw(f, &mut app);
             super::media::reattach_pictures(f.buffer_mut());
         })?;
-        // The tab title follows what is unread, written only when it changes.
-        let badge = super::attention::state(&app.ws, &app.others.lock().unwrap_or_else(|e| e.into_inner()));
-        let _ = title.lock().unwrap_or_else(|e| e.into_inner()).sync(&mut std::io::stdout(), app.ws.settings.notifications.title_mark, badge, &app.client.session.team_name);
-        // So does the status file `ctl status` reads.
-        {
-            let (call, update) = (app.call.as_ref().map(|c| crate::status_file::huddle_place(&app.ws, &c.channel)), app.update_available.as_ref().map(|l| l.version.to_string()));
-            if let Some(profile) = crate::status_file::profile() {
-                crate::status_file::publish(crate::status_file::snapshot(&profile, &app.ws, &app.workspaces, app.workspace, &app.others.lock().unwrap_or_else(|e| e.into_inner()), call, update));
+        // After a draw that follows an event, and after the frame that ends a glide (the pictures and the link authors it
+        // brought into view are asked for now, not at the next wake-up); never on the frames between: what only flew
+        // by is not fetched.
+        if !std::mem::take(&mut frame) || !app.gliding() {
+            // The tab title follows what is unread, written only when it changes.
+            let badge = super::attention::state(&app.ws, &app.others.lock().unwrap_or_else(|e| e.into_inner()));
+            let _ = title.lock().unwrap_or_else(|e| e.into_inner()).sync(&mut std::io::stdout(), app.ws.settings.notifications.title_mark, badge, &app.client.session.team_name);
+            // So does the status file `ctl status` reads.
+            {
+                let (call, update) = (app.call.as_ref().map(|c| crate::status_file::huddle_place(&app.ws, &c.channel)), app.update_available.as_ref().map(|l| l.version.to_string()));
+                if let Some(profile) = crate::status_file::profile() {
+                    crate::status_file::publish(crate::status_file::snapshot(&profile, &app.ws, &app.workspaces, app.workspace, &app.others.lock().unwrap_or_else(|e| e.into_inner()), call, update));
+                }
+            }
+            write_notifications(&app.notifier, &mut std::io::stdout());
+            ring_bell(&app.notifier, &mut std::io::stdout());
+            app.request_thumbs();
+            app.maybe_load_older();
+            app.request_feed_replies();
+            app.request_authors();
+            app.request_activity_messages();
+            app.request_activity_page();
+            app.request_huddles();
+            app.refresh_dnd();
+            if app.prefs.as_ref().is_some_and(|p| p.machine_due()) {
+                app.read_machine();
             }
         }
-        write_notifications(&app.notifier, &mut std::io::stdout());
-        ring_bell(&app.notifier, &mut std::io::stdout());
-        app.request_thumbs();
-        app.request_feed_replies();
-        app.request_authors();
-        app.request_activity_messages();
-        app.request_activity_page();
-        app.request_huddles();
-        app.refresh_dnd();
-        if app.prefs.as_ref().is_some_and(|p| p.machine_due()) {
-            app.read_machine();
+        if app.gliding() && !glided {
+            glide_tick.reset();
         }
+        glided = app.gliding();
         let which_key_due = app.which_key_due();
         let recording_due = app.recording_due();
         let raise_due = notifier.raise_due();
@@ -5682,6 +5853,13 @@ async fn run_workspace(
                 }
             }
             _ = call_tick.tick(), if app.call.is_some() => {}
+            _ = glide_tick.tick(), if app.gliding() => {
+                // Only the frame: the housekeeping before it, and the one after an event (below), wait for the next
+                // wake-up; the one after the draw runs once the glide is over (above).
+                app.glide_frame(std::time::Instant::now());
+                frame = true;
+                continue;
+            }
             _ = video_tick.tick(), if app.player.is_some() => {
                 if let Some(p) = app.player.as_mut() {
                     p.advance();
@@ -5696,6 +5874,7 @@ async fn run_workspace(
             app.mark_signed_out();
         }
         app.sync_current();
+        app.apply_match();
         // (After the sidebar's selection is followed: what leaving a view did with its edit is said last.)
         app.show_edit_note();
         app.track_place(went);
@@ -5844,6 +6023,25 @@ fn handle_event(app: &mut App, ev: Event) -> bool {
     keep_going
 }
 
+/// Items half a page moves in a popup's list `rows` rows high (at least one).
+fn half_of(rows: u16) -> isize {
+    (rows as isize / 2).max(1)
+}
+
+/// What a key does in a view of lines with no selection (the help, the snippet view): ↑/↓ and Shift+↑/↓ a line,
+/// Ctrl+D/U and PgUp/PgDn half a view, Home/End to its ends.
+fn line_view_intent(action: Action) -> Option<Intent<usize>> {
+    Some(match action {
+        Action::Up | Action::LineUp => Intent::Lines(-1),
+        Action::Down | Action::LineDown => Intent::Lines(1),
+        Action::PageUp | Action::HalfPageUp => Intent::Half(-1),
+        Action::PageDown | Action::HalfPageDown => Intent::Half(1),
+        Action::Top => Intent::Edge(Edge::Top),
+        Action::Bottom => Intent::Edge(Edge::Bottom),
+        _ => return None,
+    })
+}
+
 /// Input while a dialog is open: the topmost dialog takes every key and click; nothing under
 /// it reacts.
 fn handle_dialog(app: &mut App, ev: &Event) -> bool {
@@ -5879,6 +6077,8 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
             match choice {
                 Some(Ok(Action::Up)) => m.move_by(-1),
                 Some(Ok(Action::Down)) => m.move_by(1),
+                Some(Ok(Action::PageUp)) => m.move_by(-half_of(m.area.height.saturating_sub(2))),
+                Some(Ok(Action::PageDown)) => m.move_by(half_of(m.area.height.saturating_sub(2))),
                 Some(Ok(Action::Open)) => app.run_menu(),
                 Some(Ok(Action::Close)) => app.menu = None,
                 Some(Err(n)) => {
@@ -5937,16 +6137,13 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
             let action = app.action_in(Context::Help, &k);
             let Some(h) = app.help.as_mut() else { return true };
             match action {
-                Some(Action::Up) => h.scroll_by(-1),
-                Some(Action::Down) => h.scroll_by(1),
-                Some(Action::PageUp) => h.scroll_by(-h.page()),
-                Some(Action::PageDown) => h.scroll_by(h.page()),
-                Some(Action::Top) => h.scroll_by(isize::MIN / 2),
-                Some(Action::Bottom) => h.scroll_by(isize::MAX / 2),
-                Some(Action::HalfPageUp) => h.scroll_by(-(h.page() / 2).max(1)),
-                Some(Action::HalfPageDown) => h.scroll_by((h.page() / 2).max(1)),
                 Some(Action::Close) => app.help = None,
-                _ => {}
+                Some(action) => {
+                    if let Some(intent) = line_view_intent(action) {
+                        h.view.push(intent);
+                    }
+                }
+                None => {}
             }
         }
         Event::Key(k) if k.kind != KeyEventKind::Release && app.update_view.is_some() => {
@@ -6012,6 +6209,8 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 Some(Action::Close) => app.prefs = None,
                 Some(Action::Up) => p.move_by(-1, &app.keys),
                 Some(Action::Down) => p.move_by(1, &app.keys),
+                Some(Action::PageUp) => p.move_by(-half_of(p.list.height), &app.keys),
+                Some(Action::PageDown) => p.move_by(half_of(p.list.height), &app.keys),
                 Some(Action::PrevTab) => p.switch_category(-1),
                 Some(Action::NextTab) => p.switch_category(1),
                 Some(Action::Open) => app.change_preference(),
@@ -6048,8 +6247,8 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 Some(Action::Close) => app.switcher = None,
                 Some(Action::Up) => sw.move_by(-1, len),
                 Some(Action::Down) => sw.move_by(1, len),
-                Some(Action::PageUp) => sw.move_by(-(sw.height.max(1) as isize), len),
-                Some(Action::PageDown) => sw.move_by(sw.height.max(1) as isize, len),
+                Some(Action::PageUp) => sw.move_by(-half_of(sw.height as u16), len),
+                Some(Action::PageDown) => sw.move_by(half_of(sw.height as u16), len),
                 Some(Action::Open) => app.switch(),
                 Some(Action::Erase) => {
                     sw.query.pop();
@@ -6082,6 +6281,8 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 (None, Some(Action::Close)) => app.mover = None,
                 (None, Some(Action::Up)) => m.move_by(-1),
                 (None, Some(Action::Down)) => m.move_by(1),
+                (None, Some(Action::PageUp)) => m.move_by(-half_of(m.list.height)),
+                (None, Some(Action::PageDown)) => m.move_by(half_of(m.list.height)),
                 (None, Some(Action::Top)) => m.move_by(isize::MIN / 2),
                 (None, Some(Action::Bottom)) => m.move_by(isize::MAX / 2),
                 (None, Some(Action::Open)) if on_new => m.naming = Some(String::new()),
@@ -6111,6 +6312,8 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 match save {
                     Some(Action::Up) => d.move_by(-1),
                     Some(Action::Down) => d.move_by(1),
+                    Some(Action::PageUp) => d.move_by(-d.half_page()),
+                    Some(Action::PageDown) => d.move_by(d.half_page()),
                     Some(Action::Tick) => d.tick(),
                     Some(Action::TickAll) => d.tick_all(),
                     Some(Action::Folder) => d.editing = true,
@@ -6171,6 +6374,14 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 Some(Action::NextTab) => d.switch_tab(1),
                 Some(Action::Up) => d.move_by(-1),
                 Some(Action::Down) => d.move_by(1),
+                Some(Action::PageUp) => d.half(-1),
+                Some(Action::PageDown) => d.half(1),
+                Some(Action::HalfPageUp) => d.half(-1),
+                Some(Action::HalfPageDown) => d.half(1),
+                Some(Action::LineUp) => d.scroll(-1),
+                Some(Action::LineDown) => d.scroll(1),
+                Some(Action::Top) => d.edge(super::viewport::Edge::Top),
+                Some(Action::Bottom) => d.edge(super::viewport::Edge::Bottom),
                 Some(Action::Open) => app.details_enter(),
                 _ => {}
             }
@@ -6183,6 +6394,12 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 Some(Action::Up) => search.move_by(-1),
                 Some(Action::Down) => {
                     search.move_by(1);
+                    app.search_more();
+                }
+                // (Two rows to a hit.)
+                Some(Action::PageUp) => search.move_by(-half_of(search.list.height / 2)),
+                Some(Action::PageDown) => {
+                    search.move_by(half_of(search.list.height / 2));
                     app.search_more();
                 }
                 Some(Action::Open) => app.search_enter(),
@@ -6212,21 +6429,18 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
             let Some(v) = app.snippet.as_mut() else { return true };
             match action {
                 Some(Action::Close) => app.snippet = None,
-                Some(Action::Up) => v.scroll_by(-1),
-                Some(Action::Down) => v.scroll_by(1),
-                Some(Action::PageUp) => v.scroll_by(-v.page()),
-                Some(Action::PageDown) => v.scroll_by(v.page()),
-                Some(Action::HalfPageUp) => v.scroll_by(-(v.page() / 2).max(1)),
-                Some(Action::HalfPageDown) => v.scroll_by((v.page() / 2).max(1)),
-                Some(Action::Top) => v.scroll_by(isize::MIN / 2),
-                Some(Action::Bottom) => v.scroll_by(isize::MAX / 2),
                 Some(Action::Copy) => {
                     if let Some(Ok(text)) = &v.text {
                         let how = app.clipboard.copy(text);
                         app.status = format!("copied the snippet to the {how}");
                     }
                 }
-                _ => {}
+                Some(action) => {
+                    if let Some(intent) = line_view_intent(action) {
+                        v.view.push(intent);
+                    }
+                }
+                None => {}
             }
         }
         Event::Key(k) if k.kind != KeyEventKind::Release && app.viewer.is_some() => {
@@ -6258,8 +6472,8 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 Some(Action::Close) => app.picker = None,
                 Some(Action::Up) => picker.move_by(-1, len),
                 Some(Action::Down) => picker.move_by(1, len),
-                Some(Action::PageUp) => picker.move_by(-10, len),
-                Some(Action::PageDown) => picker.move_by(10, len),
+                Some(Action::PageUp) => picker.move_by(-picker.half_page(), len),
+                Some(Action::PageDown) => picker.move_by(picker.half_page(), len),
                 Some(Action::Erase) => {
                     picker.query.pop();
                     picker.selected = 0;
@@ -6533,26 +6747,26 @@ fn handle_main(app: &mut App, ev: Event) -> bool {
                     v.scroll += 1;
                 }
             }
-            // The wheel over the Threads feed scrolls it, as in a conversation.
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if app.view == View::Threads && app.threads.area.contains((m.column, m.row).into()) => {
-                app.threads.scroll_by(if m.kind == MouseEventKind::ScrollDown { 3 } else { -3 });
-            }
-            // The wheel over a view moves its selection a step, like the keys.
+            // The wheel over a view scrolls it three lines, as in a conversation: its selection stays while it shows.
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if app.view_area().contains((m.column, m.row).into()) => {
-                app.threads.hover = None;
+                let lines = if m.kind == MouseEventKind::ScrollDown { 3 } else { -3 };
+                match app.view {
+                    View::Threads => app.threads.scroll_by(lines),
+                    View::Activity => app.activity.key(Intent::Lines(lines)),
+                    View::Huddles => app.huddles.key(Intent::Lines(lines)),
+                    View::Conversation => {}
+                }
+                // (What is under the pointer waits for its next move.)
                 app.activity.hover = None;
                 app.huddles.hover = None;
-                app.view_action(if m.kind == MouseEventKind::ScrollDown { Action::Down } else { Action::Up });
             }
             MouseEventKind::ScrollUp if app.sidebar.area.contains((m.column, m.row).into()) => app.browse_sidebar(-1, false),
             MouseEventKind::ScrollDown if app.sidebar.area.contains((m.column, m.row).into()) => app.browse_sidebar(1, false),
-            MouseEventKind::ScrollUp if app.messages.area.contains((m.column, m.row).into()) => {
-                app.messages.scroll_up(3);
-                app.maybe_load_older();
-            }
-            MouseEventKind::ScrollDown if app.messages.area.contains((m.column, m.row).into()) => app.messages.scroll_down(3),
-            MouseEventKind::ScrollUp if app.thread.is_some() && app.thread_pane.area.contains((m.column, m.row).into()) => app.thread_pane.scroll_up(3),
-            MouseEventKind::ScrollDown if app.thread.is_some() && app.thread_pane.area.contains((m.column, m.row).into()) => app.thread_pane.scroll_down(3),
+            // The wheel scrolls the panes three lines at once (no glide).
+            MouseEventKind::ScrollUp if app.messages.area.contains((m.column, m.row).into()) => app.messages.push(Intent::Lines(-WHEEL_LINES)),
+            MouseEventKind::ScrollDown if app.messages.area.contains((m.column, m.row).into()) => app.messages.push(Intent::Lines(WHEEL_LINES)),
+            MouseEventKind::ScrollUp if app.thread.is_some() && app.thread_pane.area.contains((m.column, m.row).into()) => app.thread_pane.push(Intent::Lines(-WHEEL_LINES)),
+            MouseEventKind::ScrollDown if app.thread.is_some() && app.thread_pane.area.contains((m.column, m.row).into()) => app.thread_pane.push(Intent::Lines(WHEEL_LINES)),
             _ => {}
         },
         _ => {}
@@ -6677,6 +6891,14 @@ fn prefill_box(c: &Composer, other_editing: bool, command: &str, wrap: Wrap) -> 
     if c.attachments.is_empty() { prefilled(&c.text(), c.editing.is_some() || other_editing, command, wrap) } else { Err("the message box is in use") }
 }
 
+/// See [`App::match_wanted`].
+struct MatchWanted {
+    channel: String,
+    ts: String,
+    query: String,
+    in_thread: bool,
+}
+
 /// Where you are, as far as which actions apply (see [`applies`]).
 #[derive(Debug, Clone, Copy, Default)]
 struct Here {
@@ -6758,7 +6980,7 @@ fn run_global(app: &mut App, action: Action) -> bool {
         Action::CopyConversationLink => app.copy_conversation_link(),
         Action::MarkUnread => {
             // From the messages pane its selection; from the sidebar or the composer the newest.
-            let selected = app.messages.selected.clone().filter(|_| app.focus == Focus::Messages);
+            let selected = app.messages.selected().cloned().filter(|_| app.focus == Focus::Messages);
             let in_thread = matches!(app.focus, Focus::Thread | Focus::ThreadComposer);
             app.mark_unread(selected, in_thread);
         }
@@ -6829,12 +7051,7 @@ fn run_global(app: &mut App, action: Action) -> bool {
                 Err(note) => app.status = note.into(),
             }
         }
-        Action::ScrollUp | Action::ScrollDown => {
-            let older = scroll_page(app.focus, app.thread.is_some(), &mut app.messages, &mut app.thread_pane, action == Action::ScrollUp);
-            if older {
-                app.maybe_load_older();
-            }
-        }
+        Action::ScrollUp | Action::ScrollDown => scroll_page(app.focus, app.thread.is_some(), &mut app.messages, &mut app.thread_pane, action == Action::ScrollUp),
         Action::FocusNext | Action::FocusPrev => {
             app.focus = step_focus(&app.focus_order(), app.focus, action == Action::FocusNext);
         }
@@ -6853,20 +7070,13 @@ fn unread_jump(open: Option<&str>, found: Option<String>) -> Result<String, &'st
     }
 }
 
-/// PgUp / PgDn: a page of the pane that has focus (the thread and its reply box: the thread;
-/// anything else: the messages). When the thread replaces the messages (a narrow terminal: the
-/// messages pane has no room) the thread pages whatever has focus. True when the messages
-/// scrolled up (older ones may be wanted).
-fn scroll_page(focus: Focus, thread_open: bool, messages: &mut MessagePane, thread: &mut MessagePane, up: bool) -> bool {
+/// PgUp / PgDn: half a view of the pane that has focus, as Ctrl+U/D (the thread and its reply box: the thread;
+/// anything else: the messages). When the thread replaces the messages (a narrow terminal: the messages pane has no
+/// room) the thread pages whatever has focus.
+fn scroll_page(focus: Focus, thread_open: bool, messages: &mut MessagePane, thread: &mut MessagePane, up: bool) {
     let in_thread = thread_open && (matches!(focus, Focus::Thread | Focus::ThreadComposer) || messages.area.height == 0);
     let pane = if in_thread { thread } else { messages };
-    let page = pane.area.height.saturating_sub(3) as usize;
-    if up {
-        pane.scroll_up(page);
-    } else {
-        pane.scroll_down(page);
-    }
-    up && !in_thread
+    pane.push(Intent::Half(if up { -1 } else { 1 }));
 }
 
 fn handle_rtm(app: &mut App, ev: slack_core::rtm::RtmEvent) {
@@ -7518,11 +7728,7 @@ fn handle_net(app: &mut App, msg: Net) {
         Net::ActivityMessage { channel, ts, message } => {
             app.activity.add_message((channel, ts), message);
         }
-        Net::SnippetText { id, result } => {
-            if let Some(v) = app.snippet.as_mut().filter(|v| v.file.id == id) {
-                v.set_text(result);
-            }
-        }
+        Net::SnippetText { id, result } => app.snippet_arrived(&id, result),
         Net::FullImage { id, result } => {
             if let Some(v) = app.viewer.as_mut() {
                 v.set_image(&id, result);
@@ -7646,6 +7852,8 @@ fn bottom_rows(area: Rect, call_rows: u16) -> [Rect; 3] {
 
 fn draw(f: &mut ratatui::Frame, app: &mut App) {
     app.screen = f.area();
+    // The time of this frame, for the views that glide.
+    super::listview::start_frame(std::time::Instant::now(), app.ws.settings.messages.smooth_scrolling);
     // A sequence started before a dialog opened (or closed) is over.
     let mode = app.mode();
     app.pending.sync(mode);
@@ -7722,7 +7930,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
         let title = format!("Thread · {} · {} close", app.ws.channel_label(&channel), app.keys.first_key(Context::Messages, Action::Back).unwrap_or_default());
         let timeline = app.ws.threads.get(&super::state::thread_key(&channel, &ts));
         app.thread_pane.editing = app.thread_composer.editing.clone();
-        let here = super::applink::Here { ws: &app.ws, workspaces: &app.addresses, names: &app.workspaces, shown: app.workspace, authors: &app.authors, message: None };
+        let here = super::applink::Here { ws: &app.ws, workspaces: &app.addresses, names: &app.workspaces, shown: app.workspace, authors: &app.authors, message: None, fold: super::applink::Fold { snippets: Some(&app.snippet_texts), ..Default::default() } };
         app.thread_pane.draw(f, pane, &here, &title, timeline, app.focus == Focus::Thread, &app.media);
         app.thread_composer_area = comp;
         draw_composer(f, comp, app, true);
@@ -7755,7 +7963,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
             View::Threads => {
                 let composer_h = app.composer.height(main.width.saturating_sub(2) as usize);
                 let [feed, comp] = Layout::vertical([Constraint::Min(3), Constraint::Length(composer_h)]).areas(main);
-                let here = super::applink::Here { ws: &app.ws, workspaces: &app.addresses, names: &app.workspaces, shown: app.workspace, authors: &app.authors, message: None };
+                let here = super::applink::Here { ws: &app.ws, workspaces: &app.addresses, names: &app.workspaces, shown: app.workspace, authors: &app.authors, message: None, fold: Default::default() };
                 app.threads.draw(f, feed, &here, focused, &app.media);
                 app.composer_area = comp;
                 draw_composer(f, comp, app, false);
@@ -7765,7 +7973,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
                 let editing = app.view_edit.is_some();
                 let composer_h = if editing { app.composer.height(main.width.saturating_sub(2) as usize) } else { 0 };
                 let [list, comp] = Layout::vertical([Constraint::Min(3), Constraint::Length(composer_h)]).areas(main);
-                let here = super::applink::Here { ws: &app.ws, workspaces: &app.addresses, names: &app.workspaces, shown: app.workspace, authors: &app.authors, message: None };
+                let here = super::applink::Here { ws: &app.ws, workspaces: &app.addresses, names: &app.workspaces, shown: app.workspace, authors: &app.authors, message: None, fold: Default::default() };
                 app.activity.draw(f, list, &here, focused, &app.media);
                 if editing {
                     app.composer_area = comp;
@@ -7791,7 +7999,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
         let timeline = current.as_deref().and_then(|c| app.ws.timelines.get(c));
         let title = current.as_deref().map(|c| super::text::conversation_title(&app.ws, c, chrono::Utc::now().timestamp())).unwrap_or_default();
         app.messages.editing = app.composer.editing.clone();
-        let here = super::applink::Here { ws: &app.ws, workspaces: &app.addresses, names: &app.workspaces, shown: app.workspace, authors: &app.authors, message: None };
+        let here = super::applink::Here { ws: &app.ws, workspaces: &app.addresses, names: &app.workspaces, shown: app.workspace, authors: &app.authors, message: None, fold: super::applink::Fold { snippets: Some(&app.snippet_texts), ..Default::default() } };
         app.messages.draw(f, msgs, &here, &title, timeline, app.focus == Focus::Messages, &app.media);
         app.composer_area = comp;
         draw_composer(f, comp, app, false);
@@ -8594,36 +8802,44 @@ mod tests {
     }
 
     #[test]
-    fn page_keys_scroll_what_has_focus() {
+    fn page_keys_are_half_a_page() {
         use super::{Focus, MessagePane};
+        use super::super::viewport::Intent;
         use ratatui::layout::Rect;
         let panes = || {
             let (mut m, mut t) = (MessagePane::default(), MessagePane::thread());
             (m.area, t.area) = (Rect::new(0, 0, 40, 23), Rect::new(40, 0, 40, 13));
             (m, t)
         };
+        let (up, down) = (vec![Intent::Half(-1)], vec![Intent::Half(1)]);
+        let none: Vec<Intent<String>> = vec![];
         for focus in [Focus::Thread, Focus::ThreadComposer] {
             let (mut m, mut t) = panes();
-            assert!(!super::scroll_page(focus, true, &mut m, &mut t, true));
-            assert_eq!((m.offset(), t.offset()), (0, 10), "{focus:?}: PgUp moves the thread only");
+            super::scroll_page(focus, true, &mut m, &mut t, true);
+            assert_eq!((m.pending(), t.pending()), (&none[..], &up[..]), "{focus:?}: PgUp, half the thread's view");
+            let (mut m, mut t) = panes();
             super::scroll_page(focus, true, &mut m, &mut t, false);
-            assert_eq!((m.offset(), t.offset()), (0, 0), "{focus:?}: PgDn");
+            assert_eq!((m.pending(), t.pending()), (&none[..], &down[..]), "{focus:?}: PgDn");
         }
+        // From the pane and from the composer (the composer is not a view of its own): the messages.
         for focus in [Focus::Messages, Focus::Composer, Focus::Sidebar] {
             let (mut m, mut t) = panes();
-            assert!(super::scroll_page(focus, true, &mut m, &mut t, true));
-            assert_eq!((m.offset(), t.offset()), (20, 0), "{focus:?}: PgUp moves the messages only");
+            super::scroll_page(focus, true, &mut m, &mut t, true);
+            assert_eq!((m.pending(), t.pending()), (&up[..], &none[..]), "{focus:?}: PgUp moves the messages only");
+            let (mut m, mut t) = panes();
+            super::scroll_page(focus, true, &mut m, &mut t, false);
+            assert_eq!((m.pending(), t.pending()), (&down[..], &none[..]), "{focus:?}: PgDn");
         }
         // A narrow terminal: the thread replaces the messages, so it pages whatever has focus.
         for focus in [Focus::Messages, Focus::Composer, Focus::Sidebar] {
             let (mut m, mut t) = panes();
             m.area = Rect::new(0, 0, 0, 0);
-            assert!(!super::scroll_page(focus, true, &mut m, &mut t, true), "{focus:?}: no older-history load for a hidden pane");
-            assert_eq!((m.offset(), t.offset()), (0, 10), "{focus:?}: PgUp pages the thread");
+            super::scroll_page(focus, true, &mut m, &mut t, true);
+            assert_eq!((m.pending(), t.pending()), (&none[..], &up[..]), "{focus:?}: PgUp pages the thread");
         }
         let (mut m, mut t) = panes();
         super::scroll_page(Focus::Thread, false, &mut m, &mut t, true);
-        assert_eq!((m.offset(), t.offset()), (20, 0), "no thread open: the messages");
+        assert_eq!((m.pending(), t.pending()), (&up[..], &none[..]), "no thread open: the messages");
     }
 
     #[test]
@@ -8800,7 +9016,8 @@ mod tests {
         assert!(ws.held_unread.contains("D1"));
         // Drawn with the line above message 2, scrolled to the bottom, drawn again: still not marked.
         let mut pane = MessagePane::default();
-        (pane.new_since, pane.selected) = (Some(ts(1)), Some(ts(2)));
+        pane.new_since = Some(ts(1));
+        pane.pick(ts(2));
         let media = Media::with(ratatui_image::picker::Picker::halfblocks());
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 20)).unwrap();
         for _ in 0..2 {
@@ -9021,6 +9238,8 @@ mod tests {
         let (rtm, _) = tokio::sync::mpsc::unbounded_channel();
         let mut app = super::App::new(super::Client::new(session).unwrap(), net, rtm, super::super::media::Media::with(ratatui_image::picker::Picker::halfblocks()), Default::default(), super::super::notify::Notifier::fake().0);
         app.keys = super::Keymap::load("").0;
+        // (Every view where it goes at once: what a test looks at after a draw. The glides have tests of their own.)
+        app.ws.settings.messages.smooth_scrolling = false;
         (app, rx)
     }
 
@@ -9032,6 +9251,8 @@ mod tests {
         let (rtm, _) = tokio::sync::mpsc::unbounded_channel();
         let mut app = super::App::new(super::Client::new(session).unwrap(), net, rtm, super::super::media::Media::with(ratatui_image::picker::Picker::halfblocks()), Default::default(), super::super::notify::Notifier::fake().0);
         app.keys = super::Keymap::load("").0;
+        // (Every view where it goes at once: what a test looks at after a draw. The glides have tests of their own.)
+        app.ws.settings.messages.smooth_scrolling = false;
         (app, rx)
     }
 
@@ -11018,9 +11239,11 @@ mod tests {
         assert!(app.ws.joinable_live(None).is_empty(), "R1 is not live again, the badge is 0");
     }
 
-    /// g / G / Ctrl+D / Ctrl+U in a view: `at` reads the selection as an index into its items, `shown` how many are on screen.
-    fn top_bottom_and_half_pages(app: &mut super::App, count: usize, at: impl Fn(&super::App) -> usize, shown: impl Fn(&super::App) -> usize) {
+    /// g / G / Ctrl+D / Ctrl+U in view `n` of [`long_list`] (`count` items). (Half pages: [`half_page_keeps_focus`].)
+    fn top_bottom_and_half_pages(n: usize, count: usize) {
         use crossterm::event::{KeyCode, KeyModifiers};
+        let (mut app, kit) = long_list(n);
+        let app = &mut app;
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         terminal.draw(|f| super::draw(f, app)).unwrap();
         let mut key = |app: &mut super::App, code: KeyCode, mods: KeyModifiers| {
@@ -11028,86 +11251,621 @@ mod tests {
             press(app, code, mods);
             terminal.draw(|f| super::draw(f, app)).unwrap();
         };
-        let half = shown(app) / 2;
-        assert!(half >= 1 && half * 4 < count, "the test needs a list longer than a page ({half} of {count})");
+        let at = kit.at;
+        let list = (kit.list)(app);
+        let on_screen = |app: &super::App, item: usize| (list.y..list.bottom()).any(|y| (kit.row)(app, y) == Some(item));
         key(app, KeyCode::Char('G'), KeyModifiers::SHIFT);
-        assert_eq!(at(app), count - 1, "G: the last");
+        assert_eq!(at(app), count - 1, "{}: G: the last", kit.name);
         key(app, KeyCode::Char('g'), KeyModifiers::NONE);
-        assert_eq!(at(app), 0, "g: the first");
-        // Half of what is on screen then (the rows on screen differ with the scroll).
-        let half = shown(app) / 2;
+        assert_eq!(at(app), 0, "{}: g: the first", kit.name);
         key(app, KeyCode::Char('d'), KeyModifiers::CONTROL);
-        assert_eq!(at(app), half, "Ctrl+D: half a page down");
-        let (here, half) = (at(app), shown(app) / 2);
         key(app, KeyCode::Char('d'), KeyModifiers::CONTROL);
-        assert_eq!(at(app), here + half, "Ctrl+D again");
-        let (here, half) = (at(app), shown(app) / 2);
-        key(app, KeyCode::Char('u'), KeyModifiers::CONTROL);
-        assert_eq!(at(app), here - half, "Ctrl+U: half a page up");
+        assert!(at(app) > 0 && !on_screen(app, 0), "{}: Ctrl+D twice: the first is off the view, the selection followed", kit.name);
         for _ in 0..count {
             key(app, KeyCode::Char('u'), KeyModifiers::CONTROL);
         }
-        assert_eq!(at(app), 0, "Ctrl+U stops at the first");
+        assert!(on_screen(app, 0) && on_screen(app, at(app)), "{}: Ctrl+U to the top: the first on the view, the selection followed onto it ({})", kit.name, at(app));
     }
 
     #[tokio::test]
     async fn g_g_and_half_pages_move_the_selection_in_threads() {
-        use super::{Action, View};
-        let (mut app, _net) = test_app();
-        super::run_global(&mut app, Action::Threads);
-        assert_eq!(app.view, View::Threads);
-        let entries: Vec<_> = (0..30).map(|n| super::super::threads::Entry { channel: "C1".into(), root: slack_core::types::Message { ts: format!("{}.0", 100 + n), text: "a".into(), ..Default::default() }, ..Default::default() }).collect();
-        app.threads.add_page(entries, false);
-        let index = |app: &super::App| app.threads.selected.as_ref().map_or(0, |(_, ts)| ts[..3].parse::<usize>().unwrap() - 100);
-        top_bottom_and_half_pages(&mut app, 30, index, |app| app.threads.page() as usize);
+        top_bottom_and_half_pages(0, 30);
     }
 
     #[tokio::test]
     async fn g_g_and_half_pages_move_the_selection_in_activity() {
-        use super::{Action, View};
-        let (mut app, _net) = test_app();
-        super::run_global(&mut app, Action::Activity);
-        assert_eq!(app.view, View::Activity);
-        let items: Vec<_> = (0..40)
-            .map(|n| super::super::activity::Item { key: format!("k{n}"), ty: "at_user".into(), kind: super::super::activity::Kind::Mention("at_user".into()), channel: "C1".into(), ts: format!("{}.0", 1000 - n), author: None, unread: false, when: (1000 - n) as f64, ..Default::default() })
-            .collect();
-        app.activity.set_items(super::super::activity::Tab::All, items, None);
-        top_bottom_and_half_pages(&mut app, 40, |app| app.activity.selected, |app| app.activity.page() as usize);
+        top_bottom_and_half_pages(1, 40);
     }
 
     #[tokio::test]
     async fn g_g_and_half_pages_move_the_selection_in_huddles() {
-        use super::{Action, View};
+        top_bottom_and_half_pages(2, 40);
+    }
+
+    /// One of the three views that list what you read (Threads, Activity, Huddles), shown in an app with a long list:
+    /// how to read its selection and the item drawn on a row (both as an index into the list), its list's area, and how
+    /// to select an item.
+    struct ListKit {
+        name: &'static str,
+        at: fn(&super::App) -> usize,
+        row: fn(&super::App, u16) -> Option<usize>,
+        list: fn(&super::App) -> ratatui::layout::Rect,
+        select: fn(&mut super::App, usize),
+    }
+
+    /// The app with view `n` of Threads, Activity and Huddles open, its long list in, and its kit.
+    fn long_list(n: usize) -> (super::App, ListKit) {
+        use super::super::huddles::Row;
+        use super::Action;
         let (mut app, _net) = test_app();
-        super::run_global(&mut app, Action::Huddles);
-        assert_eq!(app.view, View::Huddles);
-        let generation = app.huddles.generation;
-        let past: Vec<_> = (0..40).map(|n| slack_core::types::PastHuddle { id: format!("R{n}"), channel: "C1".into(), ended: true, start: 1000 - n, end: 1001 - n, ..Default::default() }).collect();
-        app.huddles.add_page(generation, false, past, None);
-        let index = |app: &super::App| match app.huddles.selected {
-            Some(super::super::huddles::Row::Past(n)) => n,
-            _ => 0,
-        };
-        top_bottom_and_half_pages(&mut app, 40, index, |app| app.huddles.page() as usize);
+        let ts = |n: usize| format!("{}.0", 100 + n);
+        match n {
+            0 => {
+                super::run_global(&mut app, Action::Threads);
+                let entries: Vec<_> = (0..30).map(|n| super::super::threads::Entry { channel: "C1".into(), root: slack_core::types::Message { ts: ts(n), text: "a".into(), ..Default::default() }, ..Default::default() }).collect();
+                app.threads.add_page(entries, false);
+                let kit = ListKit {
+                    name: "threads",
+                    at: |app| app.threads.selected.as_ref().map_or(0, |(_, ts)| ts[..3].parse::<usize>().unwrap() - 100),
+                    row: |app, y| app.threads.message_at(app.threads.list.x + 5, y).and_then(|(_, ts)| ts[..3].parse::<usize>().ok()).map(|n| n - 100),
+                    list: |app| app.threads.list,
+                    select: |app, n| app.threads.selected = Some(("C1".into(), format!("{}.0", 100 + n))),
+                };
+                (app, kit)
+            }
+            1 => {
+                super::run_global(&mut app, Action::Activity);
+                let items: Vec<_> = (0..40)
+                    .map(|n| super::super::activity::Item { key: format!("k{n}"), ty: "at_user".into(), kind: super::super::activity::Kind::Mention("at_user".into()), channel: "C1".into(), ts: format!("{}.0", 1000 - n), author: None, unread: false, when: (1000 - n) as f64, ..Default::default() })
+                    .collect();
+                app.activity.set_items(super::super::activity::Tab::All, items, None);
+                let kit = ListKit { name: "activity", at: |app| app.activity.selected, row: |app, y| app.activity.row_at(app.activity.list.x + 5, y), list: |app| app.activity.list, select: |app, n| app.activity.selected = n };
+                (app, kit)
+            }
+            _ => {
+                super::run_global(&mut app, Action::Huddles);
+                let generation = app.huddles.generation;
+                let past: Vec<_> = (0..40).map(|n| slack_core::types::PastHuddle { id: format!("R{n}"), channel: "C1".into(), ended: true, start: 1000 - n, end: 1001 - n, ..Default::default() }).collect();
+                app.huddles.add_page(generation, false, past, None);
+                let kit = ListKit {
+                    name: "huddles",
+                    at: |app| match app.huddles.selected {
+                        Some(Row::Past(n)) => n,
+                        _ => 0,
+                    },
+                    row: |app, y| match app.huddles.row_at(app.huddles.list.x + 5, y) {
+                        Some(Row::Past(n)) => Some(n),
+                        _ => None,
+                    },
+                    list: |app| app.huddles.list,
+                    select: |app, n| app.huddles.selected = Some(Row::Past(n)),
+                };
+                (app, kit)
+            }
+        }
+    }
+
+    /// The rows of `area` as drawn last in `terminal`.
+    fn drawn_rows(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>, area: ratatui::layout::Rect) -> Vec<String> {
+        super::super::threads::rows_text(terminal.backend().buffer(), area)
     }
 
     #[tokio::test]
-    async fn g_g_and_half_pages_scroll_the_keys_page() {
+    async fn wheel_scrolls_activity_and_huddles() {
+        // (#49: the wheel over Activity and Huddles stepped their selection; it scrolls them, as over Threads.)
+        for n in 0..3 {
+            let (mut app, kit) = long_list(n);
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let list = (kit.list)(&app);
+            // An item in the middle of the screen selected.
+            let middle = (list.y + list.height / 2..list.bottom()).find_map(|y| (kit.row)(&app, y)).unwrap();
+            (kit.select)(&mut app, middle);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let before = drawn_rows(&terminal, list);
+            wheel(&mut app, true, list.x + 2, list.y + 1);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let after = drawn_rows(&terminal, list);
+            assert_eq!(after[..after.len() - 3], before[3..], "{}: three lines down\n{}", kit.name, after.join("\n"));
+            assert_eq!((kit.at)(&app), middle, "{}: the selection stays while it shows", kit.name);
+            wheel(&mut app, false, list.x + 2, list.y + 1);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            assert_eq!((drawn_rows(&terminal, list), (kit.at)(&app)), (before, middle), "{}: and back up", kit.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn half_page_keeps_focus() {
         use crossterm::event::{KeyCode, KeyModifiers};
+        for n in 0..3 {
+            let (mut app, kit) = long_list(n);
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let list = (kit.list)(&app);
+            let (h, half) = (list.height as usize, (list.height as usize / 2).max(1));
+            // The item on the bottom rows selected: it stays on screen after half a page.
+            let low = (list.y..list.bottom()).rev().find_map(|y| (kit.row)(&app, y)).unwrap();
+            (kit.select)(&mut app, low);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            for (code, mods, what) in [(KeyCode::Char('d'), KeyModifiers::CONTROL, "Ctrl+D"), (KeyCode::PageDown, KeyModifiers::NONE, "PgDn")] {
+                let before = drawn_rows(&terminal, list);
+                press(&mut app, code, mods);
+                terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+                let after = drawn_rows(&terminal, list);
+                assert_eq!(after[..h - half], before[half..], "{}: {what} moves the view half a page\n{}", kit.name, after.join("\n"));
+                if (list.y..list.bottom()).any(|y| (kit.row)(&app, y) == Some(low)) {
+                    assert_eq!((kit.at)(&app), low, "{}: {what} keeps the selection while it shows", kit.name);
+                }
+            }
+            // Pressed on until the selection is off the view: it follows, onto the top item shown.
+            for _ in 0..4 {
+                press(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+                terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            }
+            let top = (list.y..list.bottom()).find_map(|y| (kit.row)(&app, y)).unwrap();
+            let at = (kit.at)(&app);
+            assert!(at > low && (at == top || at == top + 1), "{}: followed onto the top ({at}, top {top})", kit.name);
+            // Up again: PgUp is half a page too.
+            let before = drawn_rows(&terminal, list);
+            press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            assert_eq!(drawn_rows(&terminal, list)[half..], before[..h - half], "{}: PgUp half a page", kit.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn step_reveals_exactly() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        for n in 0..3 {
+            let (mut app, kit) = long_list(n);
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let list = (kit.list)(&app);
+            let rows_of = |app: &super::App, sel: usize| (list.y..list.bottom()).filter(|&y| (kit.row)(app, y) == Some(sel)).collect::<Vec<u16>>();
+            let mut moved = 0;
+            for (code, step) in [(KeyCode::Down, 1isize), (KeyCode::Up, -1)] {
+                for _ in 0..25 {
+                    let (was, before) = ((kit.at)(&app), drawn_rows(&terminal, list));
+                    press(&mut app, code, KeyModifiers::NONE);
+                    terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+                    let (at, after) = ((kit.at)(&app), drawn_rows(&terminal, list));
+                    assert_eq!(at as isize, was as isize + step, "{}: one item per press", kit.name);
+                    let rows = rows_of(&app, at);
+                    assert!(!rows.is_empty(), "{}: the selection shows", kit.name);
+                    if after != before {
+                        moved += 1;
+                        // The least move: the item just shows, at the edge it was entered from.
+                        let edge = if step > 0 { rows.last() == Some(&(list.bottom() - 1)) } else { rows[0] <= list.y + 1 };
+                        assert!(edge, "{}: {step}: only as far as it takes (rows {rows:?})\n{}", kit.name, after.join("\n"));
+                    }
+                }
+            }
+            assert!(moved > 0, "{}: the view moved", kit.name);
+        }
+    }
+
+    /// The screen row of `area` drawn with the selection's background, if any.
+    fn selected_row(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>, area: ratatui::layout::Rect) -> Option<u16> {
+        let buf = terminal.backend().buffer();
+        let sel = super::super::theme::p().selection;
+        (area.y..area.bottom()).find(|&y| (area.x..area.right()).any(|x| buf[(x, y)].bg == sel))
+    }
+
+    #[tokio::test]
+    async fn popup_list_view_follows_selection() {
+        use super::super::listview::fake_clock;
+        use super::super::viewport::GLIDE;
+        use crossterm::event::{KeyCode, KeyModifiers};
+        // The popups' lists: the selection moves by the keys; the view follows it, the least move, in one glide.
+        let ids: Vec<String> = (10..70).map(|n| format!("C{n}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let opens: Vec<(&str, fn(&mut super::App))> = vec![
+            ("jump to", |app| app.switcher = Some(super::super::switcher::Switcher::default())),
+            ("search", |app| {
+                let hits: Vec<serde_json::Value> = (0..40).map(|n| serde_json::json!({"channel": {"id": "C10"}, "ts": format!("{}.0", 1000 + n), "user": "U2", "text": format!("hit {n}")})).collect();
+                let mut s = super::super::search::Search { query: "hit".into(), ..Default::default() };
+                s.add_page("hit".into(), 1, &serde_json::json!({"messages": {"matches": hits, "total": 40, "paging": {"pages": 1}}}));
+                app.search = Some(s);
+            }),
+            ("reaction picker", |app| app.picker = Some((super::super::picker::EmojiPicker::default(), "C10".into(), "1.0".into()))),
+            ("save", |app| {
+                let files = (0..40).map(|n| slack_core::types::File { id: format!("F{n}"), name: format!("file{n}.txt"), ..Default::default() }).collect();
+                app.save = Some(super::super::save::SaveDialog::new(files, std::path::Path::new("/tmp/x")));
+            }),
+            ("section mover", |app| {
+                app.ws.sections = (0..40).map(|n| super::super::state::Section { id: format!("S{n}"), kind: "standard".into(), name: format!("section {n}"), ..Default::default() }).collect();
+                app.mover = Some(super::super::sections::MovePicker::new(&app.ws, "C10".into()));
+            }),
+            ("menu", |app| {
+                // An opener of a message with forty links: taller than the screen.
+                let things: Vec<super::super::open::Thing> = (0..40).map(|n| super::super::open::Thing::Link { url: format!("https://example.com/{n}"), label: None, app: None }).collect();
+                let labels = (0..40).map(|n| format!("https://example.com/{n}")).collect();
+                let target = super::MessageTarget { channel: "C10".into(), ts: "1.0".into(), shown: super::Shown::Messages };
+                app.menu = Some(super::super::menu::Menu::opener(target, things, labels, (2, 2)));
+            }),
+        ];
+        let plain = |r: Vec<String>| r.into_iter().map(|l| l.trim_end().to_string()).collect::<Vec<_>>();
+        for (name, open) in opens {
+            let (mut app, _net) = with_channels(&ids);
+            open(&mut app);
+            // (A screen short enough for the menu to be cut.)
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12)).unwrap();
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let area = app.dialog_area().unwrap();
+            let inner = ratatui::layout::Rect { x: area.x + 1, y: area.y + 1, width: area.width.saturating_sub(2), height: area.height.saturating_sub(2) };
+            let rows = |terminal: &ratatui::Terminal<ratatui::backend::TestBackend>| plain(drawn_rows(terminal, inner));
+            // Down until the view moves: the selection at its edge then.
+            let mut was = selected_row(&terminal, inner).unwrap_or_else(|| panic!("{name}: a selection"));
+            let mut moved = false;
+            for _ in 0..30 {
+                let before = rows(&terminal);
+                press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+                terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+                let at = selected_row(&terminal, inner).unwrap_or_else(|| panic!("{name}: the selection on screen"));
+                if rows(&terminal) != before {
+                    moved = true;
+                    assert!(at >= was, "{name}: the view follows the selection at its edge ({was} → {at})");
+                    break;
+                }
+                assert!(at > was, "{name}: down the view first");
+                was = at;
+            }
+            assert!(moved, "{name}: the view moved");
+            // Up: the selection moves up the view; the view stays.
+            let before = rows(&terminal);
+            press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let at = selected_row(&terminal, inner).unwrap();
+            assert!(at < was, "{name}: ↑ moves the selection up the view ({was} → {at})\n{}", rows(&terminal).join("\n"));
+            assert_eq!(rows(&terminal), before, "{name}: the view stays");
+            // Down past the edge with smooth scrolling: the view glides there (its first frame where it was).
+            let t0 = std::time::Instant::now();
+            let mut glided = false;
+            for n in 0..30 {
+                let at = t0 + GLIDE * (2 * n);
+                fake_clock(at, true);
+                let before = rows(&terminal);
+                press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+                terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+                let first = rows(&terminal);
+                fake_clock(at + GLIDE, true);
+                terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+                if rows(&terminal) != before {
+                    assert_eq!(first, before, "{name}: a glide's first frame shows where it was");
+                    glided = true;
+                    break;
+                }
+            }
+            assert!(glided, "{name}: glided");
+            fake_clock(t0, false);
+        }
+    }
+
+    /// The app with a plain view open over it: the help (`snippet` false) or a snippet of 200 lines; how to read the
+    /// line on its top row and its rows of text.
+    fn plain_view(snippet: bool) -> (super::App, fn(&super::App) -> (usize, usize)) {
         let (mut app, _net) = test_app();
-        app.help = Some(super::super::help::Help::default());
+        if snippet {
+            let mut v = super::super::snippet::SnippetView::new(slack_core::types::File::default());
+            v.set_text(Ok((1..=200).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n")));
+            app.snippet = Some(v);
+            (app, |app| app.snippet.as_ref().map_or((0, 0), |v| (v.scroll, v.height)))
+        } else {
+            app.help = Some(super::super::help::Help::default());
+            (app, |app| app.help.as_ref().map_or((0, 0), |h| (h.scroll, h.height)))
+        }
+    }
+
+    #[tokio::test]
+    async fn help_and_snippet_scroll_by_lines() {
+        use super::super::listview::fake_clock;
+        use super::super::viewport::GLIDE;
+        use crossterm::event::{KeyCode, KeyModifiers};
+        for snippet in [false, true] {
+            let what = if snippet { "the snippet" } else { "the help" };
+            let (mut app, at) = plain_view(snippet);
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            let t0 = std::time::Instant::now();
+            let mut now = t0;
+            let mut key = |app: &mut super::App, code: KeyCode, mods: KeyModifiers, wait: bool| {
+                fake_clock(now, true);
+                press(app, code, mods);
+                terminal.draw(|f| super::draw(f, app)).unwrap();
+                let first = at(app).0;
+                now += GLIDE * 2;
+                if wait {
+                    fake_clock(now, true);
+                    terminal.draw(|f| super::draw(f, app)).unwrap();
+                }
+                first
+            };
+            key(&mut app, KeyCode::Null, KeyModifiers::NONE, true);
+            let half = (at(&app).1 / 2).max(1);
+            // ↑/↓ and Shift+↑/↓: a line, at once.
+            assert_eq!(key(&mut app, KeyCode::Down, KeyModifiers::NONE, false), 1, "{what}: ↓ a line");
+            assert_eq!(key(&mut app, KeyCode::Down, KeyModifiers::SHIFT, false), 2, "{what}: Shift+↓ a line");
+            assert_eq!(key(&mut app, KeyCode::Up, KeyModifiers::SHIFT, false), 1, "{what}: Shift+↑");
+            assert_eq!(key(&mut app, KeyCode::Up, KeyModifiers::NONE, false), 0, "{what}: ↑");
+            // Ctrl+D/U and PgUp/PgDn: half a view, gliding (the first frame where it was).
+            for (code, mods, to) in [(KeyCode::Char('d'), KeyModifiers::CONTROL, half), (KeyCode::PageDown, KeyModifiers::NONE, 2 * half), (KeyCode::PageUp, KeyModifiers::NONE, half), (KeyCode::Char('u'), KeyModifiers::CONTROL, 0)] {
+                let was = at(&app).0;
+                assert_eq!(key(&mut app, code, mods, true), was, "{what}: {code:?} glides from where it was");
+                assert_eq!(at(&app).0, to, "{what}: {code:?}: half a view");
+            }
+            // End, Home.
+            key(&mut app, KeyCode::End, KeyModifiers::NONE, true);
+            assert!(at(&app).0 > 2 * half, "{what}: the end");
+            key(&mut app, KeyCode::Home, KeyModifiers::NONE, true);
+            assert_eq!(at(&app).0, 0, "{what}: the start");
+        }
+    }
+
+    #[tokio::test]
+    async fn wheel_over_details_and_snippet() {
+        use crossterm::event::KeyCode;
+        // (#86: the wheel did nothing over them.)
+        let (mut app, at) = plain_view(true);
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         terminal.draw(|f| super::draw(f, &mut app)).unwrap();
-        let half = app.help.as_ref().unwrap().page() / 2;
-        let at = |app: &super::App| app.help.as_ref().unwrap().scroll;
-        press(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
-        assert_eq!(at(&app) as isize, half, "Ctrl+D: half a page");
-        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
-        assert_eq!(at(&app), 0, "Ctrl+U");
-        press(&mut app, KeyCode::Char('G'), KeyModifiers::SHIFT);
-        assert!(at(&app) as isize > half, "G: the end");
-        press(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
-        assert_eq!(at(&app), 0, "g: the start");
+        let area = app.snippet.as_ref().unwrap().area;
+        wheel(&mut app, true, area.x + 5, area.y + 5);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(at(&app).0, 3, "the snippet: three lines");
+        wheel(&mut app, false, area.x + 5, area.y + 5);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(at(&app).0, 0);
+        // Details: its members, then About.
+        let (mut app, _net) = test_app();
+        let topic = (1..=120).map(|n| format!("topic word {n}")).collect::<Vec<_>>().join(" ");
+        app.ws.conversations.insert("C1".into(), slack_core::types::Conversation { id: "C1".into(), name: "general".into(), is_channel: true, topic: slack_core::types::TextValue { value: topic, ..Default::default() }, ..Default::default() });
+        let mut d = super::super::details::Details::new("C1".into());
+        d.members = Some((0..60).map(|n| format!("U{n}")).collect());
+        d.tab = super::super::details::Tab::Members;
+        app.details = Some(d);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 16)).unwrap();
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let list = app.details.as_ref().unwrap().list;
+        let first = |app: &super::App| app.details.as_ref().unwrap().row_at(list.x + 2, list.y);
+        assert_eq!(first(&app), Some(0));
+        wheel(&mut app, true, list.x + 2, list.y + 1);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(first(&app), Some(3), "the members: three rows");
+        let d = app.details.as_ref().unwrap();
+        assert!(d.selected >= 3, "the selection follows onto the view ({})", d.selected);
+        press(&mut app, KeyCode::Left, crossterm::event::KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(app.details.as_ref().unwrap().tab, super::super::details::Tab::About);
+        let body = |terminal: &ratatui::Terminal<ratatui::backend::TestBackend>| drawn_rows(terminal, list);
+        let before = body(&terminal);
+        wheel(&mut app, true, list.x + 2, list.y + 1);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let after = body(&terminal);
+        assert_eq!(after[..after.len() - 3], before[3..], "About: three lines\n{}", after.join("\n"));
+    }
+
+    #[tokio::test]
+    async fn wheel_inert_over_profile_and_viewer() {
+        // Nothing to scroll: the wheel neither steps them nor reaches what is behind them.
+        for viewer in [false, true] {
+            let (mut app, _net) = with_channels(&["C1"]);
+            if viewer {
+                let files = (0..3).map(|n| slack_core::types::File { id: format!("F{n}"), name: format!("p{n}.png"), mimetype: "image/png".into(), ..Default::default() }).collect();
+                app.viewer = Some(super::super::viewer::Viewer::new(files, 1));
+            } else {
+                app.profile = super::super::profile::ProfileCard::new(vec!["U1".into(), "U2".into(), "U3".into()]);
+                app.profile.as_mut().unwrap().step(1);
+            }
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let index = |app: &super::App| if viewer { app.viewer.as_ref().unwrap().index } else { app.profile.as_ref().unwrap().index };
+            let screen = drawn_rows(&terminal, ratatui::layout::Rect::new(0, 0, 100, 30));
+            let area = app.dialog_area().unwrap();
+            for down in [true, false, true] {
+                wheel(&mut app, down, area.x + area.width / 2, area.y + area.height / 2);
+                terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+                assert_eq!(index(&app), 1, "viewer {viewer}: no step");
+                assert_eq!(drawn_rows(&terminal, ratatui::layout::Rect::new(0, 0, 100, 30)), screen, "viewer {viewer}: nothing moved");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn prefs_is_a_list() {
+        use super::super::listview::fake_clock;
+        use super::super::viewport::GLIDE;
+        use crossterm::event::{KeyCode, KeyModifiers};
+        // F6: a list with a selection; the view follows it (the least move), gliding; the wheel moves the selection.
+        let (mut app, _net) = test_app();
+        let mut p = super::super::prefs::Prefs::default();
+        p.switch_category(-1);
+        assert!(p.keys_shown(), "the long list: Keys");
+        app.prefs = Some(p);
+        // (A fresh screen for each draw: a wide icon's second cell keeps what an earlier frame drew there.)
+        let draw = |app: &mut super::App| {
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| super::draw(f, app)).unwrap();
+            terminal
+        };
+        let t0 = std::time::Instant::now();
+        fake_clock(t0, false);
+        draw(&mut app);
+        let list = app.prefs.as_ref().unwrap().list;
+        let rows = |terminal: &ratatui::Terminal<ratatui::backend::TestBackend>| drawn_rows(terminal, list).into_iter().map(|l| l.trim_end().to_string()).collect::<Vec<_>>();
+        // Down to the last row: the view stays.
+        let room = list.height as usize;
+        for _ in 0..room - 1 {
+            press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        }
+        let mut terminal = draw(&mut app);
+        let before = rows(&terminal);
+        assert_eq!(selected_row(&terminal, list), Some(list.bottom() - 1));
+        // One more, smooth: a glide, its first frame where it was; then one row down.
+        fake_clock(t0, true);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        terminal = draw(&mut app);
+        assert_eq!(rows(&terminal), before, "the first frame");
+        fake_clock(t0 + GLIDE, true);
+        terminal = draw(&mut app);
+        assert_eq!(rows(&terminal)[..room - 1], before[1..], "one row");
+        // Up: the selection up the view, the view stays.
+        let shown = rows(&terminal);
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        terminal = draw(&mut app);
+        assert_eq!((rows(&terminal), selected_row(&terminal, list)), (shown, Some(list.bottom() - 2)));
+        fake_clock(t0, false);
+    }
+
+    #[tokio::test]
+    async fn page_keys_do_not_reach_behind_a_dialog() {
+        use super::Focus;
+        use crossterm::event::{KeyCode, KeyModifiers};
+        // A dialog without page keys of its own takes PgUp/PgDn: the conversation behind it stays where it was.
+        let opens: Vec<(&str, fn(&mut super::App))> = vec![
+            ("profile", |app| app.profile = super::super::profile::ProfileCard::new(vec!["U2".into()])),
+            ("viewer", |app| app.viewer = Some(super::super::viewer::Viewer::new(vec![slack_core::types::File { id: "F1".into(), name: "p.png".into(), mimetype: "image/png".into(), ..Default::default() }], 0))),
+            ("details", |app| app.details = Some(super::super::details::Details::new("C1".into()))),
+            ("search", |app| app.search = Some(super::super::search::Search::default())),
+            ("mover", |app| app.mover = Some(super::super::sections::MovePicker::new(&app.ws, "C1".into()))),
+            ("save", |app| app.save = Some(super::super::save::SaveDialog::new(vec![slack_core::types::File { id: "F1".into(), name: "a.txt".into(), ..Default::default() }], std::path::Path::new("/tmp/x")))),
+            ("menu", |app| {
+                let all = super::super::menu::Offers { own: true, open: true, save: true, text: true, reply: false };
+                app.menu = Some(super::super::menu::Menu::new(super::super::menu::Target::Conversation, (2, 2), &app.keys, all, true, false, false));
+            }),
+            ("preferences", |app| app.prefs = Some(super::super::prefs::Prefs::default())),
+        ];
+        let close = |app: &mut super::App| {
+            (app.profile, app.viewer, app.confirm, app.details, app.search, app.mover, app.save, app.menu, app.prefs) = (None, None, None, None, None, None, None, None, None);
+        };
+        let (mut app, _net) = with_channels(&["C1", "C2"]);
+        long_c1(&mut app, 200, 0);
+        app.jump_to("C1");
+        settle(&mut app, true);
+        app.focus = Focus::Messages;
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        // Up a page or two first: PgDn has somewhere to go.
+        press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+        press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let pane = app.messages.area;
+        let before = drawn_rows(&terminal, pane);
+        for (name, open) in opens {
+            open(&mut app);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            assert!(app.overlay().is_some(), "{name}: open");
+            for code in [KeyCode::PageUp, KeyCode::PageDown, KeyCode::PageDown] {
+                press(&mut app, code, KeyModifiers::NONE);
+                terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            }
+            close(&mut app);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            assert_eq!(drawn_rows(&terminal, pane), before, "{name}: the conversation behind stays");
+        }
+        // A question takes any key as its no: the key closes it and goes no further.
+        app.confirm = Some(super::Confirm::Leave("C1".into()));
+        press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert!(app.confirm.is_none());
+        assert_eq!(drawn_rows(&terminal, pane), before, "confirm: the conversation behind stays");
+        // Their own page keys: half a page of their list.
+        let lists: Vec<(&str, fn(&mut super::App), fn(&super::App) -> (usize, usize))> = vec![
+            ("details", |app| {
+                let mut d = super::super::details::Details::new("C1".into());
+                d.members = Some((0..60).map(|n| format!("U{n}")).collect());
+                d.tab = super::super::details::Tab::Members;
+                app.details = Some(d);
+            }, |app| app.details.as_ref().map_or((0, 0), |d| (d.first, d.list.height as usize / 2))),
+            ("search", |app| {
+                let hits: Vec<serde_json::Value> = (0..40).map(|n| serde_json::json!({"channel": {"id": "C1"}, "ts": format!("{}.0", 1000 + n), "user": "U2", "text": format!("hit {n}")})).collect();
+                let mut s = super::super::search::Search { query: "hit".into(), ..Default::default() };
+                s.add_page("hit".into(), 1, &serde_json::json!({"messages": {"matches": hits, "total": 40, "paging": {"pages": 1}}}));
+                app.search = Some(s);
+            }, |app| app.search.as_ref().map_or((0, 0), |s| (s.selected, (s.list.height as usize / 4).max(1)))),
+            ("save", |app| {
+                let files = (0..40).map(|n| slack_core::types::File { id: format!("F{n}"), name: format!("file{n}.txt"), ..Default::default() }).collect();
+                app.save = Some(super::super::save::SaveDialog::new(files, std::path::Path::new("/tmp/x")));
+            }, |app| app.save.as_ref().map_or((0, 0), |d| (d.selected, d.half_page() as usize))),
+            ("mover", |app| {
+                app.ws.sections = (0..40).map(|n| super::super::state::Section { id: format!("S{n}"), kind: "standard".into(), name: format!("section {n}"), ..Default::default() }).collect();
+                app.mover = Some(super::super::sections::MovePicker::new(&app.ws, "C1".into()));
+            }, |app| app.mover.as_ref().map_or((0, 0), |m| (m.selected, m.list.height as usize / 2))),
+            ("preferences", |app| {
+                // (Keys: the long list.)
+                let mut p = super::super::prefs::Prefs::default();
+                p.switch_category(-1);
+                app.prefs = Some(p);
+            }, |app| app.prefs.as_ref().map_or((0, 0), |p| (p.selected, p.list.height as usize / 2))),
+        ];
+        for (name, open, at) in lists {
+            open(&mut app);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let half = at(&app).1;
+            assert!(half > 0, "{name}");
+            press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            assert_eq!(at(&app).0, half, "{name}: PgDn half a page");
+            press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            assert_eq!(at(&app).0, 0, "{name}: PgUp");
+            close(&mut app);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            assert_eq!(drawn_rows(&terminal, pane), before, "{name}: the conversation behind stays");
+        }
+        // From the composer (no dialog) they still scroll the conversation above it.
+        app.focus = Focus::Composer;
+        press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_ne!(drawn_rows(&terminal, pane), before, "from the composer: the conversation");
+    }
+
+    #[tokio::test]
+    async fn a_glide_in_details_about_ends_after_a_tab_switch() {
+        use super::super::listview::fake_clock;
+        use crossterm::event::{KeyCode, KeyModifiers};
+        // (Review 1: About no longer drawn, its glide never ended, and the frame tick ran on.)
+        let (mut app, _net) = test_app();
+        let topic = (1..=120).map(|n| format!("topic word {n}")).collect::<Vec<_>>().join(" ");
+        app.ws.conversations.insert("C1".into(), slack_core::types::Conversation { id: "C1".into(), name: "general".into(), is_channel: true, topic: slack_core::types::TextValue { value: topic, ..Default::default() }, ..Default::default() });
+        let mut d = super::super::details::Details::new("C1".into());
+        d.members = Some((0..60).map(|n| format!("U{n}")).collect());
+        app.details = Some(d);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 16)).unwrap();
+        let t0 = std::time::Instant::now();
+        fake_clock(t0, true);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert!(app.gliding(), "About glides");
+        press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+        let later = t0 + std::time::Duration::from_secs(5);
+        fake_clock(later, true);
+        app.glide_frame(later);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert!(!app.gliding(), "nothing glides: no frame tick");
+        fake_clock(later, false);
+    }
+
+    #[tokio::test]
+    async fn shift_arrows_scroll_a_list_by_a_line() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        for n in 0..3 {
+            let (mut app, kit) = long_list(n);
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let list = (kit.list)(&app);
+            let low = (list.y..list.bottom()).rev().find_map(|y| (kit.row)(&app, y)).unwrap();
+            (kit.select)(&mut app, low);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let before = drawn_rows(&terminal, list);
+            press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            let after = drawn_rows(&terminal, list);
+            assert_eq!(after[..after.len() - 1], before[1..], "{}: Shift+↓ one line", kit.name);
+            assert_eq!((kit.at)(&app), low, "{}: the selection stays", kit.name);
+            press(&mut app, KeyCode::Up, KeyModifiers::SHIFT);
+            terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+            assert_eq!(drawn_rows(&terminal, list), before, "{}: Shift+↑ back", kit.name);
+        }
     }
 
     #[tokio::test]
@@ -11231,6 +11989,60 @@ mod tests {
         assert_eq!(next(&mut asked), None, "pref off");
     }
 
+    /// What a whole frame of the app costs while the conversation glides (the frame tick: the lines built are drawn
+    /// again) and at the key that starts the glide (everything built afresh), in a conversation of 1 000 and 20 000
+    /// messages, at the newest and far up: `cargo test --release --target-dir <scratch> -p ttyak glide_frame_cost --
+    /// --ignored --nocapture` (never into `target/release`).
+    #[tokio::test]
+    #[ignore]
+    async fn glide_frame_cost() {
+        use super::super::state::Timeline;
+        use super::super::viewport::{Edge, Intent};
+        use slack_core::types::Message;
+        let texts = [
+            "short one",
+            "a *bold* and _italic_ line with a <https://example.com|link> and <@U2>",
+            "```fn main() {\n    println!(\"hi\");\n}```",
+            "a longer message that wraps over several rows of the pane because it goes on and on about nothing in particular, like real chat does",
+        ];
+        for n in [1_000usize, 20_000] {
+            let (mut app, _net) = with_channels(&["C2", "C1"]);
+            let messages = (0..n).map(|i| Message { ts: format!("{}.000100", 1_700_000_000 + i * 97), user: Some(["U2", "U0", "U3"][i % 3].into()), text: texts[i % texts.len()].into(), ..Default::default() }).collect();
+            app.ws.timelines.insert("C1".into(), Timeline { messages, loaded: true, ..Default::default() });
+            app.ws.settings.messages.smooth_scrolling = true;
+            app.jump_to("C1");
+            settle(&mut app, true);
+            app.focus = super::Focus::Messages;
+            let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 40)).unwrap();
+            let mut draw = |app: &mut super::App| {
+                let start = std::time::Instant::now();
+                terminal.draw(|f| super::draw(f, app)).unwrap();
+                start.elapsed().as_secs_f64() * 1000.0
+            };
+            draw(&mut app);
+            for (place, far) in [("at the newest", false), ("far up", true)] {
+                if far {
+                    app.messages.push(Intent::Edge(Edge::Top));
+                    draw(&mut app);
+                    app.messages.push(Intent::Lines((n * 2) as isize));
+                    draw(&mut app);
+                }
+                let (runs, mut key, mut frame, mut frames) = (20, 0.0, 0.0, 0);
+                for r in 0..runs {
+                    app.messages.push(Intent::Half(if r % 2 == 0 { -1 } else { 1 }));
+                    key += draw(&mut app);
+                    // (The frame tick's draws: the glide is still under way, they come microseconds apart here.)
+                    while app.gliding() && frames < (r + 1) * 9 {
+                        app.glide_frame(std::time::Instant::now());
+                        frame += draw(&mut app);
+                        frames += 1;
+                    }
+                }
+                println!("{n} messages, {place}: a glide's frame {:.3} ms, the key's draw {:.3} ms ({frames} frames)", frame / frames.max(1) as f64, key / runs as f64);
+            }
+        }
+    }
+
     /// What a large, busy workspace costs per frame and per pass (VX4's before/after):
     /// `cargo test -p ttyak busy_workspace_cost -- --ignored --nocapture` (a debug build).
     #[test]
@@ -11334,6 +12146,7 @@ mod tests {
     /// After an event, as the event loop does: the sidebar's selection followed, and the place kept (`went`: by your doing).
     fn settle(app: &mut super::App, went: bool) {
         app.sync_current();
+        app.apply_match();
         app.track_place(if went { super::Went::Yes } else { super::Went::No });
     }
 
@@ -11721,7 +12534,7 @@ mod tests {
         assert!(matches!(app.focus, super::Focus::Messages));
         assert_eq!(app.mode(), super::Mode::Normal);
         assert_eq!(app.composer.text(), "half typed");
-        assert_eq!(app.messages.selected, Some(top_ts(5)));
+        assert_eq!(app.messages.selected().cloned(), Some(top_ts(5)));
         // A huddle invite (no message) in another conversation, from the thread's composer.
         app.focus = super::Focus::ThreadComposer;
         app.open_target(Target { channel: "C2".into(), ts: None, thread_ts: None });
@@ -11777,7 +12590,7 @@ mod tests {
         assert!(super::handle_event(&mut app, Event::FocusGained));
         assert_eq!(app.notifier.raise_due(), None, "kitty did: nothing more");
         settle(&mut app, true);
-        assert_eq!((app.current.as_deref(), app.messages.selected.clone()), (Some("C1"), Some(top_ts(5))));
+        assert_eq!((app.current.as_deref(), app.messages.selected().cloned()), (Some("C1"), Some(top_ts(5))));
         assert_eq!(app.mode(), super::Mode::Normal);
         app.jump_to("C2");
         settle(&mut app, true);
@@ -11825,7 +12638,7 @@ mod tests {
         assert!(super::take_click(&mut app, click), "the system's bubble: the window is brought forward");
         assert_eq!(app.notifier.raise_due(), None, "at once, nothing waits");
         settle(&mut app, true);
-        assert_eq!((app.current.as_deref(), app.messages.selected.clone()), (Some("C1"), Some(top_ts(5))));
+        assert_eq!((app.current.as_deref(), app.messages.selected().cloned()), (Some("C1"), Some(top_ts(5))));
         // Another workspace's bubble: switched there, and brought forward too.
         app.workspaces = vec!["one".into(), "two".into()];
         app.workspace = 1;
@@ -12198,7 +13011,7 @@ mod tests {
         assert!(app.open_after.lock().unwrap().as_ref().is_some_and(|(i, _)| *i == 0), "kept for the boot");
         super::handle_net(&mut app, Net::Boot { boot: serde_json::json!({}), users: vec![], counts: None });
         settle(&mut app, true);
-        assert_eq!((app.current.as_deref(), app.messages.selected.clone()), (Some("C1"), Some(top_ts(5))), "the click wins over the remembered conversation");
+        assert_eq!((app.current.as_deref(), app.messages.selected().cloned()), (Some("C1"), Some(top_ts(5))), "the click wins over the remembered conversation");
         assert!(app.open_after.lock().unwrap().is_none());
     }
 
@@ -12211,7 +13024,7 @@ mod tests {
         app.composer.set("half typed");
         app.open_target(Target { channel: "C1".into(), ts: Some(reply_ts(3)), thread_ts: Some(top_ts(1)) });
         assert_eq!(app.thread, Some(("C1".into(), top_ts(1))));
-        assert_eq!(app.thread_pane.selected, Some(reply_ts(3)));
+        assert_eq!(app.thread_pane.selected().cloned(), Some(reply_ts(3)));
         assert!(matches!(app.focus, super::Focus::Thread));
         assert_eq!(app.mode(), super::Mode::Normal);
         assert_eq!(app.composer.text(), "half typed");
@@ -12247,16 +13060,16 @@ mod tests {
         drawn(&mut app);
         go(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
         assert_eq!(app.thread, Some(("C1".into(), top_ts(1))));
-        assert_eq!(app.thread_pane.selected, Some(reply_ts(20)), "the same reply selected");
+        assert_eq!(app.thread_pane.selected().cloned(), Some(reply_ts(20)), "the same reply selected");
         let shown = drawn(&mut app);
         assert!(shown.iter().any(|l| l.contains("reply number 020")), "and on screen:\n{}", shown.join("\n"));
         // A thread left at its newest (no reply selected) opens at its newest again, not at its parent.
-        app.thread_pane.selected = None;
+        app.thread_pane.select(None);
         settle(&mut app, false);
         app.jump_to("C2");
         settle(&mut app, true);
         go(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
-        assert_eq!((app.thread.is_some(), app.thread_pane.selected.clone()), (true, None));
+        assert_eq!((app.thread.is_some(), app.thread_pane.selected().cloned()), (true, None));
         assert!(drawn(&mut app).iter().any(|l| l.contains("reply number 060")));
     }
 
@@ -12266,7 +13079,7 @@ mod tests {
         let (mut app, _net) = with_channels(&["C1", "C2"]);
         long_c1(&mut app, 120, 0);
         app.focus = super::Focus::Messages;
-        app.messages.selected = Some(top_ts(10));
+        app.messages.select(Some(top_ts(10)));
         settle(&mut app, false);
         drawn(&mut app);
         app.jump_to("C2");
@@ -12284,7 +13097,7 @@ mod tests {
         settle(&mut app, false);
         super::handle_net(&mut app, super::Net::History { channel: "C1".into(), page: page(1, 20, false), older: true });
         settle(&mut app, false);
-        assert_eq!(app.messages.selected, Some(top_ts(10)), "the message you were on");
+        assert_eq!(app.messages.selected().cloned(), Some(top_ts(10)), "the message you were on");
         let shown = drawn(&mut app);
         assert!(shown.iter().any(|l| l.contains("message number 010")), "on screen:\n{}", shown.join("\n"));
         // Forward and back again at once: still there.
@@ -12292,7 +13105,7 @@ mod tests {
         assert_eq!(app.current.as_deref(), Some("C2"));
         drawn(&mut app);
         go(&mut app, KeyCode::Left, KeyModifiers::ALT);
-        assert_eq!((app.current.as_deref(), app.messages.selected.clone()), (Some("C1"), Some(top_ts(10))));
+        assert_eq!((app.current.as_deref(), app.messages.selected().cloned()), (Some("C1"), Some(top_ts(10))));
     }
 
     #[test]
@@ -12310,14 +13123,14 @@ mod tests {
         let (mut app, _net) = with_channels(&["C1", "C2"]);
         long_c1(&mut app, 30, 40);
         app.focus = super::Focus::Messages;
-        app.messages.selected = Some(top_ts(15));
+        app.messages.select(Some(top_ts(15)));
         settle(&mut app, false);
         drawn(&mut app);
         app.jump_to("C2");
         settle(&mut app, true);
         app.ws.timelines.get_mut("C1").unwrap().messages.retain(|m| m.ts != top_ts(15));
         go(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
-        assert_eq!((app.current.as_deref(), app.messages.selected.clone()), (Some("C1"), Some(top_ts(14))), "the nearest one");
+        assert_eq!((app.current.as_deref(), app.messages.selected().cloned()), (Some("C1"), Some(top_ts(14))), "the nearest one");
         assert_eq!(app.status, super::HISTORY_GONE);
         // A reply deleted meanwhile: the reply before it, said so too.
         app.open_in_app(Target::Message { channel: "C1".into(), ts: reply_ts(30), thread_ts: Some(top_ts(1)) }, true);
@@ -12328,7 +13141,7 @@ mod tests {
         app.status.clear();
         app.ws.threads.get_mut(&super::super::state::thread_key("C1", &top_ts(1))).unwrap().messages.retain(|m| m.ts != reply_ts(30));
         go(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
-        assert_eq!((app.thread.is_some(), app.thread_pane.selected.clone()), (true, Some(reply_ts(29))));
+        assert_eq!((app.thread.is_some(), app.thread_pane.selected().cloned()), (true, Some(reply_ts(29))));
         assert_eq!(app.status, super::HISTORY_GONE);
     }
 
@@ -12404,18 +13217,18 @@ mod tests {
         settle(&mut app, true);
         drawn(&mut app);
         go(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
-        assert_eq!((app.current.as_deref(), app.messages.selected.clone()), (Some("C1"), None), "no stale selection");
+        assert_eq!((app.current.as_deref(), app.messages.selected().cloned()), (Some("C1"), None), "no stale selection");
         let shown = drawn(&mut app);
         assert!(shown.iter().any(|l| l.contains("message number 120")), "back at the newest:\n{}", shown.join("\n"));
         // The newest message selected: back at the newest, following new ones.
         app.focus = super::Focus::Messages;
         go(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
-        assert_eq!(app.messages.selected, Some(top_ts(120)));
         drawn(&mut app);
+        assert_eq!(app.messages.selected().cloned(), Some(top_ts(120)));
         app.jump_to("C2");
         settle(&mut app, true);
         go(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
-        assert_eq!(app.messages.selected, None);
+        assert_eq!(app.messages.selected().cloned(), None);
         // The thread pane: a reply far up selected, then a reply sent there.
         app.open_in_app(super::super::applink::Target::Message { channel: "C1".into(), ts: reply_ts(20), thread_ts: Some(top_ts(1)) }, true);
         settle(&mut app, true);
@@ -12427,7 +13240,7 @@ mod tests {
         settle(&mut app, true);
         drawn(&mut app);
         go(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
-        assert_eq!((app.thread.is_some(), app.thread_pane.selected.clone()), (true, None), "the thread at its newest");
+        assert_eq!((app.thread.is_some(), app.thread_pane.selected().cloned()), (true, None), "the thread at its newest");
         assert!(drawn(&mut app).iter().any(|l| l.contains("reply number 060")));
     }
 
@@ -12445,7 +13258,7 @@ mod tests {
         let all = app.ws.timelines.remove("C1").unwrap().messages;
         app.ws.threads.get_mut(&super::super::state::thread_key("C1", &top_ts(1))).unwrap().messages.retain(|m| m.ts != reply_ts(30));
         go(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
-        assert_eq!(app.thread_pane.selected, Some(reply_ts(29)));
+        assert_eq!(app.thread_pane.selected().cloned(), Some(reply_ts(29)));
         let page = |from: usize, to: usize, has_more: bool| HistoryPage { messages: all[from - 1..to].iter().rev().cloned().collect::<Vec<Message>>(), has_more, ..Default::default() };
         super::handle_net(&mut app, super::Net::History { channel: "C1".into(), page: page(71, 120, true), older: false });
         settle(&mut app, false);
@@ -12686,7 +13499,7 @@ mod tests {
         let (mut app, _net) = with_channels(&["C1", "C2"]);
         long_c1(&mut app, 120, 0);
         app.focus = super::Focus::Messages;
-        app.messages.selected = Some(top_ts(10));
+        app.messages.select(Some(top_ts(10)));
         settle(&mut app, false);
         drawn(&mut app);
         app.jump_to("C2");
@@ -12696,7 +13509,7 @@ mod tests {
         go(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
         go(&mut app, KeyCode::Right, KeyModifiers::ALT);
         go(&mut app, KeyCode::Left, KeyModifiers::ALT);
-        assert_eq!((app.current.as_deref(), app.messages.selected.clone()), (Some("C1"), Some(top_ts(10))));
+        assert_eq!((app.current.as_deref(), app.messages.selected().cloned()), (Some("C1"), Some(top_ts(10))));
         // While its history is still on its way (drawn meanwhile), forward and back: still there.
         app.jump_to("C2");
         settle(&mut app, true);
@@ -12707,7 +13520,7 @@ mod tests {
         go(&mut app, KeyCode::Right, KeyModifiers::ALT);
         drawn(&mut app);
         go(&mut app, KeyCode::Left, KeyModifiers::ALT);
-        assert_eq!((app.current.as_deref(), app.messages.selected.clone()), (Some("C1"), Some(top_ts(10))));
+        assert_eq!((app.current.as_deref(), app.messages.selected().cloned()), (Some("C1"), Some(top_ts(10))));
         // Sending then: at the newest again.
         long_c1(&mut app, 120, 0);
         drawn(&mut app);
@@ -12716,7 +13529,7 @@ mod tests {
         app.jump_to("C2");
         settle(&mut app, true);
         go(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
-        assert_eq!(app.messages.selected, None);
+        assert_eq!(app.messages.selected().cloned(), None);
     }
 
     /// The messages `pane` showed at the last draw, top to bottom.
@@ -12750,23 +13563,27 @@ mod tests {
         go(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
         drawn(&mut app);
         let shown = on_screen(&app.messages);
-        assert_eq!(app.messages.selected.as_ref(), shown.last(), "PgUp: the bottom one");
-        assert_ne!(app.messages.selected, Some(top_ts(200)));
+        assert_eq!(app.messages.selected(), shown.last(), "PgUp: the bottom one");
+        assert_ne!(app.messages.selected().cloned(), Some(top_ts(200)));
         go(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
         drawn(&mut app);
-        assert_eq!((app.messages.selected.as_ref(), on_screen(&app.messages)), (shown.get(shown.len() - 2), shown.clone()), "k: the one above, the view stays");
+        assert_eq!((app.messages.selected(), on_screen(&app.messages)), (shown.get(shown.len() - 2), shown.clone()), "k: the one above, the view stays");
         // Twice up and once down: the top message on screen; j moves from there.
         go(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
         drawn(&mut app);
         go(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
         drawn(&mut app);
+        // (Half a view each: the second takes the selection off the top.)
+        go(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        drawn(&mut app);
+        assert!(on_screen(&app.messages).contains(app.messages.selected().unwrap()), "PgDn: still on screen, it stays");
         go(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
         drawn(&mut app);
         let shown = on_screen(&app.messages);
-        assert_eq!(app.messages.selected.as_ref(), shown.first(), "PgDn: the top one");
+        assert_eq!(app.messages.selected(), shown.first(), "PgDn: the top one");
         go(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
         drawn(&mut app);
-        assert_eq!((app.messages.selected.as_ref(), on_screen(&app.messages)), (shown.get(1), shown.clone()), "j: the next one, the view stays");
+        assert_eq!((app.messages.selected(), on_screen(&app.messages)), (shown.get(1), shown.clone()), "j: the next one, the view stays");
         // The wheel up, then down, over the conversation.
         let (x, y) = (app.messages.area.x + 5, app.messages.area.y + 5);
         for _ in 0..16 {
@@ -12774,23 +13591,23 @@ mod tests {
         }
         drawn(&mut app);
         let shown = on_screen(&app.messages);
-        assert_eq!(app.messages.selected.as_ref(), shown.last(), "the wheel up: the bottom one");
+        assert_eq!(app.messages.selected(), shown.last(), "the wheel up: the bottom one");
         for _ in 0..16 {
             wheel(&mut app, true, x, y);
         }
         drawn(&mut app);
         let shown = on_screen(&app.messages);
-        assert_eq!(app.messages.selected.as_ref(), shown.first(), "the wheel down: the top one");
+        assert_eq!(app.messages.selected(), shown.first(), "the wheel down: the top one");
         go(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
         drawn(&mut app);
-        assert!(on_screen(&app.messages).contains(app.messages.selected.as_ref().unwrap()), "k from there: on screen");
-        // Ctrl+U / Ctrl+D move it too (as before).
+        assert!(on_screen(&app.messages).contains(app.messages.selected().unwrap()), "k from there: on screen");
+        // Ctrl+U / Ctrl+D: half a view, the selection on screen.
         go(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
         drawn(&mut app);
-        assert!(on_screen(&app.messages).contains(app.messages.selected.as_ref().unwrap()), "Ctrl+U");
+        assert!(on_screen(&app.messages).contains(app.messages.selected().unwrap()), "Ctrl+U");
         go(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
         drawn(&mut app);
-        assert!(on_screen(&app.messages).contains(app.messages.selected.as_ref().unwrap()), "Ctrl+D");
+        assert!(on_screen(&app.messages).contains(app.messages.selected().unwrap()), "Ctrl+D");
         // None of that was a step: back is C2, forward C1.
         go(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
         assert_eq!(app.current.as_deref(), Some("C2"), "one step back: where you came from");
@@ -12806,30 +13623,67 @@ mod tests {
         go(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
         drawn(&mut app);
         let shown = on_screen(&app.thread_pane);
-        assert_eq!(app.thread_pane.selected.as_ref(), shown.last(), "the thread, PgUp: the bottom one");
+        assert_eq!(app.thread_pane.selected(), shown.last(), "the thread, PgUp: the bottom one");
         go(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
         drawn(&mut app);
-        assert_eq!((app.thread_pane.selected.as_ref(), on_screen(&app.thread_pane)), (shown.get(shown.len() - 2), shown.clone()), "k from there");
+        assert_eq!((app.thread_pane.selected(), on_screen(&app.thread_pane)), (shown.get(shown.len() - 2), shown.clone()), "k from there");
         let (x, y) = (app.thread_pane.area.x + 5, app.thread_pane.area.y + 5);
         // A little: the selection still on screen stays.
-        let kept = app.thread_pane.selected.clone();
+        let kept = app.thread_pane.selected().cloned();
         wheel(&mut app, true, x, y);
         drawn(&mut app);
-        assert_eq!(app.thread_pane.selected, kept, "the thread, still on screen: kept");
+        assert_eq!(app.thread_pane.selected().cloned(), kept, "the thread, still on screen: kept");
         for _ in 0..15 {
             wheel(&mut app, false, x, y);
         }
         drawn(&mut app);
-        assert_eq!(app.thread_pane.selected.as_ref(), on_screen(&app.thread_pane).last(), "the thread, the wheel up: the bottom one");
+        assert_eq!(app.thread_pane.selected(), on_screen(&app.thread_pane).last(), "the thread, the wheel up: the bottom one");
         for _ in 0..15 {
             wheel(&mut app, true, x, y);
         }
         drawn(&mut app);
         let shown = on_screen(&app.thread_pane);
-        assert_eq!(app.thread_pane.selected.as_ref(), shown.first(), "the thread, the wheel down: the top one");
+        assert_eq!(app.thread_pane.selected(), shown.first(), "the thread, the wheel down: the top one");
         go(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
         drawn(&mut app);
-        assert_eq!(app.thread_pane.selected.as_ref(), shown.get(1), "j from there");
+        assert_eq!(app.thread_pane.selected(), shown.get(1), "j from there");
+    }
+
+    #[tokio::test]
+    async fn ctrl_d_keeps_focus_on_screen() {
+        use super::Focus;
+        let (mut app, _net) = with_channels(&["C2", "C1"]);
+        long_c1(&mut app, 200, 0);
+        app.jump_to("C1");
+        settle(&mut app, true);
+        app.focus = Focus::Messages;
+        drawn(&mut app);
+        // Up the conversation, then onto a message in the lower half of the view.
+        for _ in 0..3 {
+            go(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+            drawn(&mut app);
+        }
+        let shown = on_screen(&app.messages);
+        let at = shown.len() - 4;
+        app.messages.pick(shown[at].clone());
+        drawn(&mut app);
+        // Ctrl+D: the view half a page on; the selection, still on screen, where it was (not half the messages on).
+        go(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        drawn(&mut app);
+        assert_ne!(on_screen(&app.messages), shown, "the view moved");
+        assert_eq!(app.messages.selected(), Some(&shown[at]), "the selection stays");
+        assert!(on_screen(&app.messages).contains(&shown[at]));
+        // Shift+↓ / Shift+↑: one line, the selection as it was.
+        let before = on_screen(&app.messages);
+        go(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        drawn(&mut app);
+        go(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        drawn(&mut app);
+        let after = on_screen(&app.messages);
+        assert_eq!((after[..after.len() - 2].to_vec(), app.messages.selected()), (before[2..].to_vec(), Some(&shown[at])), "two lines on (a message a line)");
+        go(&mut app, KeyCode::Up, KeyModifiers::SHIFT);
+        drawn(&mut app);
+        assert_eq!(on_screen(&app.messages)[1..], after[..after.len() - 1], "one line back");
     }
 
     #[tokio::test]
@@ -12845,7 +13699,7 @@ mod tests {
         settle(&mut app, true);
         drawn(&mut app);
         go(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
-        assert_eq!((app.thread_pane.selected.clone(), app.messages.selected.clone()), (Some(reply_ts(20)), Some(top_ts(1))));
+        assert_eq!((app.thread_pane.selected().cloned(), app.messages.selected().cloned()), (Some(reply_ts(20)), Some(top_ts(1))));
         drawn(&mut app);
         assert!(on_screen(&app.messages).contains(&top_ts(1)), "the parent on screen beside the thread, unfocused");
         assert!(on_screen(&app.thread_pane).contains(&reply_ts(20)));
@@ -12892,7 +13746,7 @@ mod tests {
             wheel(&mut app, false, x, y);
         }
         drawn(&mut app);
-        assert_eq!(app.threads.selected.as_ref(), feed_shown(&app).last(), "the wheel up: the bottom one");
+        assert!(feed_shown(&app).contains(app.threads.selected.as_ref().unwrap()), "the wheel up: still on screen");
         // Activity: forty items; PgDn, the wheel, j.
         go(&mut app, KeyCode::Char('a'), KeyModifiers::CONTROL);
         let dm = |n: usize| serde_json::json!({"feed_ts": format!("{}.0", 1000 - n), "is_unread": false, "key": format!("k{n}"), "item": {"type": "dm", "bundle_info": {"payload": {"dm_entry": {"latest_message": {"channel": "DU2", "ts": format!("{n}.0")}}}}}});
@@ -12946,7 +13800,7 @@ mod tests {
             go(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
         }
         drawn(&mut app);
-        let parent = app.messages.selected.clone().unwrap();
+        let parent = app.messages.selected().cloned().unwrap();
         let root = messages.iter().find(|x| x.ts == parent).unwrap().clone();
         let reply = Message { ts: format!("{}1", &parent[..parent.len() - 1]), text: "a reply".into(), ..root.clone() };
         app.ws.threads.insert(super::super::state::thread_key("C1", &parent), super::super::state::Timeline { messages: vec![root, reply], loaded: true, ..Default::default() });
@@ -12960,13 +13814,13 @@ mod tests {
             drawn(&mut app);
         }
         assert!(drawn(&mut app).iter().any(|l| l.contains("a brand new arrival 29")), "the new messages show");
-        assert_eq!(app.messages.selected.as_ref(), Some(&parent), "the parent still selected");
+        assert_eq!(app.messages.selected(), Some(&parent), "the parent still selected");
         // The thread closed: still at the newest, the parent still selected.
         go(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         drawn(&mut app);
         arrives(&mut app, "1900000100.000000", "a second arrival");
         assert!(drawn(&mut app).iter().any(|l| l.contains("a second arrival")));
-        assert_eq!(app.messages.selected.as_ref(), Some(&parent));
+        assert_eq!(app.messages.selected(), Some(&parent));
     }
 
     /// C1 at its newest, the top message on screen clicked (the view still following), then a message arriving: the
@@ -12985,7 +13839,7 @@ mod tests {
         click(&mut app, a.x + 3, y);
         settle(&mut app, true);
         drawn(&mut app);
-        assert_eq!(app.messages.selected.as_ref(), Some(&first), "clicked");
+        assert_eq!(app.messages.selected(), Some(&first), "clicked");
         arrives(&mut app, "1900000000.000000", "one arrival");
         drawn(&mut app);
         assert!(!on_screen(&app.messages).contains(&first), "pushed off the top");
@@ -13075,14 +13929,14 @@ mod tests {
         settle(&mut app, true);
         let history = steps(&app);
         // The conversation: the parent's pill adds yours, and selects it as a click on it does.
-        app.messages.selected = Some(top_ts(2));
+        app.messages.select(Some(top_ts(2)));
         let (x, y) = cell_in(&mut app, "👀", |a| a.messages.area);
         click(&mut app, x, y);
         let req = asked_for(&mut asked, "reactions.add").await;
         answered(&mut app, &mut net).await;
         assert!(req.contains("channel=C1") && req.contains(&format!("timestamp={}", top_ts(1))) && req.contains("name=eyes"), "{req}");
         assert_eq!(reacted(&app, &top_ts(1), "eyes"), (vec!["U2".to_string(), "U0".to_string()], 2), "shown at once");
-        assert_eq!((app.messages.selected.clone(), app.focus), (Some(top_ts(1)), Focus::Messages), "the message clicked selected");
+        assert_eq!((app.messages.selected().cloned(), app.focus), (Some(top_ts(1)), Focus::Messages), "the message clicked selected");
         // Again: yours taken off.
         let (x, y) = cell_in(&mut app, "👀", |a| a.messages.area);
         click(&mut app, x + 2, y);
@@ -13111,7 +13965,7 @@ mod tests {
         answered(&mut app, &mut net).await;
         assert!(req.contains(&format!("timestamp={}", reply_ts(1))) && req.contains("name=tada"), "{req}");
         assert_eq!(reacted(&app, &reply_ts(1), "tada"), (vec!["U2".to_string()], 1));
-        assert_eq!((app.thread_pane.selected.clone(), app.focus), (Some(reply_ts(1)), Focus::Thread));
+        assert_eq!((app.thread_pane.selected().cloned(), app.focus), (Some(reply_ts(1)), Focus::Thread));
         click(&mut app, x + 5, y);
         assert_eq!(reacted(&app, &reply_ts(1), "tada"), (vec!["U2".to_string()], 1), "beside a pill in the thread pane");
         let (x, y) = cell_in(&mut app, "🎉", |a| a.thread_pane.area);
@@ -13384,7 +14238,7 @@ mod tests {
         let (mut app, _net) = with_channels(&["C1", "C2"]);
         long_c1(&mut app, 120, 0);
         app.focus = super::Focus::Messages;
-        app.messages.selected = Some(top_ts(10));
+        app.messages.select(Some(top_ts(10)));
         settle(&mut app, false);
         drawn(&mut app);
         app.jump_to("C2");
@@ -13408,13 +14262,13 @@ mod tests {
         go(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
         go(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
         drawn(&mut app);
-        let picked = app.messages.selected.clone();
+        let picked = app.messages.selected().cloned();
         assert!(picked.is_some() && app.seeking.is_none(), "the seek given up");
         // The older page that was on its way comes: the selection stays on what you picked, nothing said.
         super::handle_net(&mut app, super::Net::History { channel: "C1".into(), page: page(1, 70, false), older: true });
         settle(&mut app, false);
         drawn(&mut app);
-        assert_eq!(app.messages.selected, picked);
+        assert_eq!(app.messages.selected().cloned(), picked);
         assert_ne!(app.status, super::super::i18n::tr(super::HISTORY_GONE));
     }
 
@@ -13529,7 +14383,51 @@ mod tests {
         assert!(!app.ws.timelines["C1"].loading);
         new_line_above(&drawn(&mut app), 73);
         new_line_above(&drawn(&mut app), 73);
-        assert_eq!(app.messages.selected, Some(top_ts(73)), "the first new message selected");
+        assert_eq!(app.messages.selected().cloned(), Some(top_ts(73)), "the first new message selected");
+    }
+
+    #[tokio::test]
+    async fn enter_on_an_unread_conversation_keeps_the_jump_to_new() {
+        let (mut app, _net) = with_channels(&["C2", "C1"]);
+        long_c1(&mut app, 120, 0);
+        let all = app.ws.timelines.remove("C1").unwrap().messages;
+        app.ws.conversations.get_mut("C1").unwrap().last_read = Some(top_ts(72));
+        app.ws.unread.insert("C1".into(), super::super::state::Unread { has_unreads: true, mentions: 0 });
+        let page = |from: usize, to: usize, has_more: bool| slack_core::types::HistoryPage { messages: all[from - 1..to].iter().rev().cloned().collect(), has_more, ..Default::default() };
+        app.start = Some(("C1".into(), None));
+        app.jump_to("C1");
+        app.focus = super::Focus::Sidebar;
+        settle(&mut app, false);
+        c1_page(&mut app, page(71, 120, true), false);
+        // Enter on the conversation (the sidebar had it open): before anything was drawn.
+        go(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.focus, super::Focus::Messages);
+        new_line_above(&drawn(&mut app), 73);
+        assert_ne!(app.messages.selected().cloned(), Some(top_ts(120)), "not the newest, which is off the view");
+        // The first key picks on the view and reads on from the new line.
+        go(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        let screen = drawn(&mut app);
+        let selected = app.messages.selected().cloned().expect("a message selected");
+        assert!(on_screen(&app.messages).contains(&selected), "on screen");
+        assert!(screen.iter().any(|r| r.contains(" new ") || r.contains("— new —")), "the new line stays: {screen:?}");
+    }
+
+    #[tokio::test]
+    async fn enter_while_the_history_is_on_its_way_selects_what_the_jump_lands_on() {
+        let (mut app, _net) = with_channels(&["C2", "C1"]);
+        long_c1(&mut app, 120, 0);
+        let all = app.ws.timelines.remove("C1").unwrap().messages;
+        app.ws.conversations.get_mut("C1").unwrap().last_read = Some(top_ts(72));
+        app.ws.unread.insert("C1".into(), super::super::state::Unread { has_unreads: true, mentions: 0 });
+        let page = |from: usize, to: usize, has_more: bool| slack_core::types::HistoryPage { messages: all[from - 1..to].iter().rev().cloned().collect(), has_more, ..Default::default() };
+        app.start = Some(("C1".into(), None));
+        app.jump_to("C1");
+        app.focus = super::Focus::Sidebar;
+        settle(&mut app, false);
+        go(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        c1_page(&mut app, page(71, 120, true), false);
+        new_line_above(&drawn(&mut app), 73);
+        assert_eq!(app.messages.selected().cloned(), Some(top_ts(73)));
     }
 
     #[tokio::test]
@@ -13546,7 +14444,7 @@ mod tests {
         settle(&mut app, false);
         c1_page(&mut app, page(71, 120, true), false);
         drawn(&mut app);
-        assert_eq!(app.messages.selected, Some(top_ts(120)), "landed on the newest");
+        assert_eq!(app.messages.selected().cloned(), Some(top_ts(120)), "landed on the newest");
         // Message 121 comes live while the page before is on its way.
         app.ws.timelines.get_mut("C1").unwrap().upsert(all[120].clone());
         drawn(&mut app);
@@ -13590,9 +14488,10 @@ mod tests {
         app.open_hit_from(Hit { channel: "C1".into(), ts: top_ts(121), ..Default::default() }, true);
         assert!(app.ws.timelines["C1"].loading, "the newest page asked for again");
         c1_page(&mut app, page(72, 121, true), false);
-        assert_eq!(app.messages.selected, Some(top_ts(121)));
+        assert_eq!(app.messages.selected().cloned(), Some(top_ts(121)));
         assert!(!app.ws.timelines["C1"].has_more, "the start is still loaded");
-        app.messages.select(Some(top_ts(1)));
+        // (Home: up to the start of the conversation.)
+        app.messages.push(super::super::viewport::Intent::Edge(super::super::viewport::Edge::Top));
         let shown = drawn(&mut app);
         let note = super::super::i18n::tr(super::super::messages::MORE_NEW_ABOVE).into_owned();
         assert!(!shown.iter().any(|l| l.contains(&note)), "{}", shown.join("\n"));
@@ -13639,7 +14538,7 @@ mod tests {
         settle(&mut app, true);
         assert_eq!(app.current.as_deref(), Some("C1"));
         c1_page(&mut app, page(71, 120, true), false);
-        assert_eq!(app.messages.selected, Some(top_ts(120)));
+        assert_eq!(app.messages.selected().cloned(), Some(top_ts(120)));
         let note = super::super::i18n::tr(super::super::messages::MORE_NEW_ABOVE).into_owned();
         for _ in 0..2 {
             let shown = drawn(&mut app);
@@ -13648,7 +14547,7 @@ mod tests {
         // The note still stands at the top of what is loaded.
         app.messages.select(Some(top_ts(71)));
         drawn(&mut app);
-        app.messages.scroll_up(5);
+        app.messages.push(super::super::viewport::Intent::Lines(-5));
         let shown = drawn(&mut app);
         assert!(shown.iter().any(|l| l.contains(&note)), "{}", shown.join("\n"));
     }
@@ -13664,9 +14563,9 @@ mod tests {
         app.menu = None;
         c1_page(&mut app, page(21, 70, true), true);
         assert!(!app.ws.timelines["C1"].loading, "given up: no further page");
-        assert!(app.seeking.is_none() && !app.messages.jump_to_new);
+        assert!(app.seeking.is_none() && !app.messages.untouched());
         drawn(&mut app);
-        assert_eq!(app.messages.selected, Some(top_ts(118)), "the message picked stays selected");
+        assert_eq!(app.messages.selected().cloned(), Some(top_ts(118)), "the message picked stays selected");
     }
 
     #[tokio::test]
@@ -13681,7 +14580,7 @@ mod tests {
             } else {
                 send(&mut app, "hi");
             }
-            assert!(app.seeking.is_none() && !app.messages.jump_to_new, "thread {thread}: given up at once");
+            assert!(app.seeking.is_none() && !app.messages.untouched(), "thread {thread}: given up at once");
             assert_eq!(app.status, "", "thread {thread}: its note gone");
             c1_page(&mut app, page(21, 70, true), true);
             assert!(!app.ws.timelines["C1"].loading, "thread {thread}: no further page");
@@ -13709,7 +14608,7 @@ mod tests {
         app.load_history("C1", true);
         c1_page(&mut app, page(51, 100, true), true);
         assert!(!app.ws.timelines["C1"].loading);
-        app.messages.scroll_up(10_000);
+        app.messages.push(super::super::viewport::Intent::Lines(-10_000));
         assert!(drawn(&mut app).iter().any(|l| l.contains(&note)));
         app.load_history("C1", true);
         c1_page(&mut app, page(1, 50, false), true);
@@ -13755,17 +14654,19 @@ mod tests {
         app.focus = super::Focus::Messages;
         // (The first `k` lands on the newest, as landing on the messages does; the second moves.)
         go(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        drawn(&mut app);
         go(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
-        let picked = app.messages.selected.clone();
+        drawn(&mut app);
+        let picked = app.messages.selected().cloned();
         assert_ne!(picked, Some(top_ts(120)));
         assert!(picked.is_some());
         c1_page(&mut app, page(21, 70, true), true);
         assert!(!app.ws.timelines["C1"].loading, "given up: no further page");
         assert!(app.seeking.is_none());
         assert_eq!(app.status, "");
-        assert!(!app.messages.jump_to_new, "the view stays yours");
+        assert!(!app.messages.untouched(), "the view stays yours");
         drawn(&mut app);
-        assert_eq!(app.messages.selected, picked);
+        assert_eq!(app.messages.selected().cloned(), picked);
     }
 
     /// `c` (no Ctrl/Alt), as the terminal sends it, through the whole key path (sequences held).
@@ -13950,5 +14851,485 @@ mod tests {
         app.which_key = Some(Default::default());
         assert!(super::handle_terminal(&mut app, ctrl_v()));
         assert!(app.search.is_some(), "search opened, no paging");
+    }
+
+    /// The next snippet text the app asked for (other answers of the fake workspace pass).
+    async fn snippet_text(net: &mut tokio::sync::mpsc::UnboundedReceiver<super::Net>) -> super::Net {
+        loop {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(10), net.recv()).await.expect("the text").unwrap();
+            if matches!(msg, super::Net::SnippetText { .. }) {
+                return msg;
+            }
+        }
+    }
+
+    /// C1 with eighty short messages, the 10th a snippet of 40 lines (its preview the first five; its text at `url`).
+    fn snippet_c1(app: &mut super::App, url: &str) {
+        use slack_core::types::{File, Message};
+        let mut messages: Vec<Message> = (1..=80).map(|k| Message { ts: top_ts(k), user: Some("U2".into()), text: format!("message number {k:03}"), ..Default::default() }).collect();
+        messages[9].files = vec![File { id: "F1".into(), name: "run.rs".into(), title: "run.rs".into(), mode: "snippet".into(), filetype: "text".into(), preview: Some("p1\np2\np3\np4\np5".into()), lines: Some(40), url_private_download: Some(format!("{url}files/F1")), ..Default::default() }];
+        app.ws.timelines.insert("C1".into(), super::super::state::Timeline { messages, loaded: true, ..Default::default() });
+        app.focus = super::Focus::Messages;
+        app.messages.select(Some(top_ts(10)));
+    }
+
+    fn shown(app: &mut super::App, what: &str) -> bool {
+        drawn(app).iter().any(|r| r.contains(what))
+    }
+
+    #[tokio::test]
+    async fn search_hit_under_cut_expands() {
+        use super::super::search::Hit;
+        let (mut app, _net) = with_channels(&["C1"]);
+        long_c1(&mut app, 80, 3);
+        let at = |n: usize, k: usize| (1..=30).map(|r| if r == k { format!("a needle {n}") } else { format!("row {r:02}") }).collect::<Vec<_>>().join("\n");
+        {
+            let messages = &mut app.ws.timelines.get_mut("C1").unwrap().messages;
+            (messages[9].text, messages[19].text, messages[29].text) = (at(10, 25), at(20, 3), at(30, 25));
+        }
+        let hit = |n: usize, query: &str| Hit { channel: "C1".into(), ts: top_ts(n), query: query.into(), ..Default::default() };
+        app.open_hit(hit(10, "needle"));
+        settle(&mut app, true);
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert!(app.messages.expanded.contains(&top_ts(10)), "the match is under the cut: shown whole");
+        assert!(shown(&mut app, "a needle 10"));
+        app.open_hit(hit(20, "needle"));
+        settle(&mut app, true);
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert!(!app.messages.expanded.contains(&top_ts(20)), "the match is above the cut: left collapsed");
+        app.open_hit(hit(30, ""));
+        settle(&mut app, true);
+        drawn(&mut app);
+        assert!(!app.messages.expanded.contains(&top_ts(30)), "a link has no match to show");
+    }
+
+    /// A conversation `C2`'s history of 30 messages, message 5 of 30 lines with "a needle" on line 25.
+    fn history_c2(app: &mut super::App) {
+        let messages: Vec<slack_core::types::Message> = (1..=30)
+            .map(|k| {
+                let text = if k == 5 { (1..=30).map(|r| if r == 25 { "a needle".to_string() } else { format!("row {r:02}") }).collect::<Vec<_>>().join("\n") } else { format!("message number {k:03}") };
+                slack_core::types::Message { ts: top_ts(k), user: Some("U2".into()), text, ..Default::default() }
+            })
+            .collect();
+        app.ws.timelines.insert("C2".into(), super::super::state::Timeline { messages, loaded: true, ..Default::default() });
+    }
+
+    #[tokio::test]
+    async fn a_hit_in_a_conversation_whose_history_comes_later_expands_it() {
+        use super::super::search::Hit;
+        let (mut app, _net) = with_channels(&["C1", "C2"]);
+        long_c1(&mut app, 20, 0);
+        drawn(&mut app);
+        app.open_hit(Hit { channel: "C2".into(), ts: top_ts(5), query: "needle".into(), ..Default::default() });
+        settle(&mut app, true);
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert!(app.messages.expanded.is_empty(), "nothing loaded yet");
+        history_c2(&mut app);
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert_eq!(app.current.as_deref(), Some("C2"));
+        assert!(app.messages.expanded.contains(&top_ts(5)), "the history came: the match is under the cut, shown whole");
+        assert!(shown(&mut app, "a needle"));
+    }
+
+    #[tokio::test]
+    async fn a_hit_whose_message_never_loads_expands_nothing_later() {
+        use super::super::search::Hit;
+        let (mut app, _net) = with_channels(&["C1", "C2"]);
+        long_c1(&mut app, 20, 0);
+        drawn(&mut app);
+        app.open_hit(Hit { channel: "C2".into(), ts: top_ts(5), query: "needle".into(), ..Default::default() });
+        settle(&mut app, true);
+        // The history comes whole, without the message: the seek ends.
+        history_c2(&mut app);
+        let gone = app.ws.timelines.get_mut("C2").unwrap().messages.remove(4);
+        // (As the history's arrival does.)
+        app.continue_seek();
+        drawn(&mut app);
+        settle(&mut app, true);
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert!(app.match_wanted.is_none(), "the seek is over: the hit is not waited for any more");
+        // It turns up much later (paged back by hand): nothing expands.
+        app.ws.timelines.get_mut("C2").unwrap().upsert(gone);
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert!(app.messages.expanded.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_hit_on_a_thread_reply_whose_replies_come_later_expands_it() {
+        use super::super::search::Hit;
+        let (mut app, _net) = with_channels(&["C1"]);
+        long_c1(&mut app, 20, 0);
+        app.ws.threads.clear();
+        drawn(&mut app);
+        app.open_hit(Hit { channel: "C1".into(), ts: reply_ts(1), thread_ts: Some(top_ts(1)), query: "needle".into(), ..Default::default() });
+        settle(&mut app, true);
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert!(app.thread_pane.expanded.is_empty());
+        let text: String = (1..=30).map(|r| if r == 25 { "a needle".to_string() } else { format!("row {r:02}") }).collect::<Vec<_>>().join("\n");
+        let key = super::super::state::thread_key("C1", &top_ts(1));
+        let parent = app.ws.timelines["C1"].messages[0].clone();
+        let reply = slack_core::types::Message { ts: reply_ts(1), user: Some("U2".into()), text, thread_ts: Some(top_ts(1)), ..Default::default() };
+        app.ws.threads.insert(key, super::super::state::Timeline { messages: vec![parent, reply], loaded: true, ..Default::default() });
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert!(app.thread_pane.expanded.contains(&reply_ts(1)), "the replies came: the reply is shown whole");
+    }
+
+    #[tokio::test]
+    async fn z_expands_the_selected_message_and_leaving_collapses_it() {
+        let (mut app, _net) = with_channels(&["C1", "C2"]);
+        long_c1(&mut app, 80, 3);
+        app.ws.timelines.get_mut("C1").unwrap().messages[9].text = (1..=20).map(|n| format!("row {n:02}")).collect::<Vec<_>>().join("\n");
+        app.focus = super::Focus::Messages;
+        app.messages.select(Some(top_ts(10)));
+        assert!(shown(&mut app, "row 12") && !shown(&mut app, "row 13") && shown(&mut app, "+8 more lines"), "collapsed: 12 lines and the note");
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert!(shown(&mut app, "row 20") && !shown(&mut app, "more lines"), "z expands it");
+        assert_eq!(app.messages.selected(), Some(&top_ts(10)), "the message stays selected");
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert!(!shown(&mut app, "row 20") && shown(&mut app, "+8 more lines"), "z again collapses it");
+        // Expanded, then another conversation, and back: collapsed again.
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        app.jump_to("C2");
+        settle(&mut app, true);
+        assert!(app.messages.expanded.is_empty(), "left the conversation");
+        app.jump_to("C1");
+        settle(&mut app, true);
+        assert!(!shown(&mut app, "row 20"));
+        // A view in between.
+        app.focus = super::Focus::Messages;
+        app.messages.select(Some(top_ts(10)));
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert!(!app.messages.expanded.is_empty());
+        app.open_view(super::View::Threads);
+        assert!(app.messages.expanded.is_empty(), "left for a view");
+        // The thread pane: closed, collapsed again.
+        app.close_view();
+        app.open_thread(&top_ts(1));
+        app.thread_pane.toggle(top_ts(1));
+        assert!(!app.thread_pane.expanded.is_empty());
+        app.close_thread();
+        assert!(app.thread_pane.expanded.is_empty(), "the thread closed");
+    }
+
+    #[tokio::test]
+    async fn z_on_snippet_fetches_once() {
+        let (url, mut asked) = fake_slack(&[]).await;
+        let (mut app, mut net) = test_app_at(&url);
+        app.ws.conversations.insert("C1".into(), slack_core::types::Conversation { id: "C1".into(), name: "chan1".into(), is_channel: true, is_member: true, ..Default::default() });
+        app.loading = false;
+        app.jump_to("C1");
+        settle(&mut app, false);
+        snippet_c1(&mut app, &url);
+        assert!(shown(&mut app, "p5") && shown(&mut app, "35 more lines"), "the preview first");
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert!(shown(&mut app, "loading…"), "a row while the text comes");
+        let req = loop {
+            let req = tokio::time::timeout(std::time::Duration::from_secs(10), asked.recv()).await.expect("a request").unwrap();
+            if req.contains("/files/F1") {
+                break req;
+            }
+        };
+        assert!(req.starts_with("GET "), "{req}");
+        let msg = snippet_text(&mut net).await;
+        assert!(matches!(&msg, super::Net::SnippetText { id, result: Ok(_) } if id == "F1"), "the text, not another answer");
+        super::handle_net(&mut app, msg);
+        assert!(shown(&mut app, "\"ok\"") && !shown(&mut app, "loading…") && !shown(&mut app, "p5"), "the text, in place of the preview: {:?}", drawn(&mut app));
+        // Collapsed, then expanded again: the held text, no request.
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert!(shown(&mut app, "p5") && !shown(&mut app, "\"ok\""));
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert!(shown(&mut app, "\"ok\""), "shown again at once");
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(300), asked.recv()).await.is_err(), "asked once");
+    }
+
+    #[tokio::test]
+    async fn snippet_fetch_error_row() {
+        let (mut app, mut net) = with_channels(&["C1"]);
+        snippet_c1(&mut app, "http://127.0.0.1:9/");
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        let msg = snippet_text(&mut net).await;
+        assert!(matches!(&msg, super::Net::SnippetText { result: Err(_), .. }), "a refused fetch");
+        super::handle_net(&mut app, msg);
+        assert!(shown(&mut app, "could not load run.rs"), "an error row: {:?}", drawn(&mut app));
+        assert!(!shown(&mut app, "loading…"));
+    }
+
+    #[tokio::test]
+    async fn late_snippet_text_expands_nothing() {
+        let (mut app, mut net) = with_channels(&["C1", "C2"]);
+        snippet_c1(&mut app, "http://127.0.0.1:9/");
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        let _refused = snippet_text(&mut net).await;
+        // Within the visit: collapsed again while the fetch is on its way, the text comes: nothing expands.
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert!(app.messages.expanded.is_empty());
+        super::handle_net(&mut app, super::Net::SnippetText { id: "F1".into(), result: Ok("early late text".into()) });
+        assert!(app.messages.expanded.is_empty(), "the text of a collapsed message expands nothing");
+        assert!(!shown(&mut app, "early late text") && shown(&mut app, "p5"));
+        app.snippet_texts.remove("F1");
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        let _again = snippet_text(&mut net).await;
+        app.jump_to("C2");
+        settle(&mut app, true);
+        super::handle_net(&mut app, super::Net::SnippetText { id: "F1".into(), result: Ok("late text".into()) });
+        assert_eq!(app.snippet_texts.get("F1"), Some(&Ok("late text".to_string())), "kept for the session");
+        app.jump_to("C1");
+        settle(&mut app, true);
+        assert!(app.messages.expanded.is_empty());
+        app.messages.select(Some(top_ts(10)));
+        assert!(!shown(&mut app, "late text") && shown(&mut app, "p5"), "still the preview: nothing expanded by it");
+    }
+
+    #[tokio::test]
+    async fn late_text_keeps_the_top_of_the_message_where_it_was() {
+        let (mut app, mut net) = with_channels(&["C1"]);
+        snippet_c1(&mut app, "http://127.0.0.1:9/");
+        let top = |app: &mut super::App| drawn(app).iter().position(|r| r.contains("run.rs"));
+        let before = top(&mut app);
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert_eq!(top(&mut app), before, "expanded in place");
+        let _refused = snippet_text(&mut net).await;
+        let text: String = (1..=60).map(|n| format!("text {n}")).collect::<Vec<_>>().join("\n");
+        super::handle_net(&mut app, super::Net::SnippetText { id: "F1".into(), result: Ok(text) });
+        assert_eq!(top(&mut app), before, "and the text arriving grows it downward");
+        assert!(shown(&mut app, "text 3"));
+    }
+
+    #[tokio::test]
+    async fn viewer_and_z_share_the_text() {
+        let (mut app, _net) = with_channels(&["C1"]);
+        snippet_c1(&mut app, "http://127.0.0.1:9/");
+        // The viewer's download is kept: z shows it without asking.
+        let file = app.ws.timelines["C1"].messages[9].files[0].clone();
+        app.open_thing("C1", &top_ts(10), super::super::open::Thing::Snippet(file));
+        super::handle_net(&mut app, super::Net::SnippetText { id: "F1".into(), result: Ok("from the viewer".into()) });
+        assert_eq!(app.snippet.as_ref().map(|v| v.file.id.as_str()), Some("F1"));
+        app.snippet = None;
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert!(shown(&mut app, "from the viewer") && !shown(&mut app, "loading…"), "{:?}", drawn(&mut app));
+        // And the other way: the viewer opened on a text z fetched is shown it at once.
+        let file = app.ws.timelines["C1"].messages[9].files[0].clone();
+        app.open_thing("C1", &top_ts(10), super::super::open::Thing::Snippet(file));
+        assert!(app.snippet.as_ref().is_some_and(|v| v.text.is_some()), "no fetch for the viewer");
+    }
+
+    #[tokio::test]
+    async fn a_late_text_after_moving_off_keeps_the_view_where_it_was() {
+        let (mut app, mut net) = with_channels(&["C1"]);
+        snippet_c1(&mut app, "http://127.0.0.1:9/");
+        let top = |app: &mut super::App| drawn(app).iter().position(|r| r.contains("run.rs"));
+        let before = top(&mut app);
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        // The next message is selected before the text comes.
+        go(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+        drawn(&mut app);
+        let before_text = top(&mut app);
+        assert!(before_text.is_some() && before.is_some());
+        let _refused = snippet_text(&mut net).await;
+        let text: String = (1..=60).map(|n| format!("text {n}")).collect::<Vec<_>>().join("\n");
+        super::handle_net(&mut app, super::Net::SnippetText { id: "F1".into(), result: Ok(text) });
+        assert_eq!(top(&mut app), before_text, "the text arriving grows it downward: the view stays");
+    }
+
+    #[tokio::test]
+    async fn details_takes_the_view_keys() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let (mut app, _net) = test_app();
+        let topic = (1..=120).map(|n| format!("topic word {n}")).collect::<Vec<_>>().join(" ");
+        app.ws.conversations.insert("C1".into(), slack_core::types::Conversation { id: "C1".into(), name: "general".into(), is_channel: true, topic: slack_core::types::TextValue { value: topic, ..Default::default() }, ..Default::default() });
+        let mut d = super::super::details::Details::new("C1".into());
+        d.members = Some((0..60).map(|n| format!("U{n}")).collect());
+        d.tab = super::super::details::Tab::Members;
+        app.details = Some(d);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 16)).unwrap();
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let selected = |app: &super::App| app.details.as_ref().unwrap().selected;
+        press(&mut app, KeyCode::End, KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(selected(&app), 59, "End: the last member");
+        press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(selected(&app), 0, "Home: the first");
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let first_row = |app: &super::App| app.details.as_ref().unwrap().first;
+        assert!(first_row(&app) > 0, "Ctrl+D: half a page on ({})", first_row(&app));
+        let at = first_row(&app);
+        press(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert!(first_row(&app) < at, "Ctrl+U: back");
+        let before = app.details.as_ref().unwrap().first;
+        press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(app.details.as_ref().unwrap().first, before + 2, "Shift+Down: a line");
+        // About: lines.
+        press(&mut app, KeyCode::Left, KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let list = app.details.as_ref().unwrap().list;
+        let start = drawn_rows(&terminal, list);
+        press(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let one = drawn_rows(&terminal, list);
+        assert_eq!(one[..one.len() - 1], start[1..], "About, Shift+Down: a line");
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_ne!(drawn_rows(&terminal, list), one, "About, Ctrl+D: half pages");
+        press(&mut app, KeyCode::Home, KeyModifiers::NONE);
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        assert_eq!(drawn_rows(&terminal, list), start, "About, Home: the top");
+    }
+
+    #[tokio::test]
+    async fn a_seek_over_at_its_first_step_leaves_no_match_waiting() {
+        use super::super::search::Hit;
+        let (mut app, _net) = with_channels(&["C1"]);
+        long_c1(&mut app, 20, 0);
+        drawn(&mut app);
+        // The conversation is loaded whole and has not this message: the seek ends at once.
+        app.open_hit(Hit { channel: "C1".into(), ts: "999.000000".into(), query: "needle".into(), ..Default::default() });
+        settle(&mut app, true);
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert!(app.match_wanted.is_none(), "nothing to wait for");
+    }
+
+    #[tokio::test]
+    async fn a_thread_hit_the_loaded_replies_lack_leaves_no_match_waiting() {
+        use super::super::search::Hit;
+        let (mut app, _net) = with_channels(&["C1"]);
+        long_c1(&mut app, 20, 2);
+        drawn(&mut app);
+        app.open_hit(Hit { channel: "C1".into(), ts: "1001.999999".into(), thread_ts: Some(top_ts(1)), query: "needle".into(), ..Default::default() });
+        settle(&mut app, true);
+        drawn(&mut app);
+        settle(&mut app, true);
+        assert!(app.match_wanted.is_none(), "the thread is loaded and does not hold it");
+    }
+
+    #[tokio::test]
+    async fn the_switcher_and_the_picker_page_by_half_a_list() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let (mut app, _net) = with_channels(&["C1"]);
+        for n in 0..60 {
+            app.ws.conversations.insert(format!("C{n:02}x"), slack_core::types::Conversation { id: format!("C{n:02}x"), name: format!("room{n:02}"), is_channel: true, is_member: true, ..Default::default() });
+        }
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        app.switcher = Some(super::super::switcher::Switcher::default());
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let height = app.switcher.as_ref().unwrap().height;
+        assert!(height > 3, "a list to page ({height})");
+        press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        assert_eq!(app.switcher.as_ref().unwrap().selected, (height / 2).max(1), "the switcher: half the list's height");
+        press(&mut app, KeyCode::PageUp, KeyModifiers::NONE);
+        assert_eq!(app.switcher.as_ref().unwrap().selected, 0);
+        app.switcher = None;
+        app.picker = Some((super::super::picker::EmojiPicker::default(), "C1".into(), "1.0".into()));
+        terminal.draw(|f| super::draw(f, &mut app)).unwrap();
+        let half = app.picker.as_ref().unwrap().0.half_page();
+        assert!(half > 0 && half != 10, "half of the visible rows, not ten ({half})");
+        press(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+        assert_eq!(app.picker.as_ref().unwrap().0.selected, half as usize, "the picker: half the list's height");
+    }
+
+    #[tokio::test]
+    async fn z_on_a_following_snippet_keeps_its_top() {
+        use slack_core::types::{File, Message};
+        let (mut app, _net) = with_channels(&["C1"]);
+        let mut messages: Vec<Message> = (1..=80).map(|k| Message { ts: top_ts(k), user: Some("U2".into()), text: format!("message number {k:03}"), ..Default::default() }).collect();
+        messages[79].files = vec![File { id: "FN".into(), name: "newest.rs".into(), title: "newest.rs".into(), mode: "snippet".into(), filetype: "text".into(), preview: Some("p1\np2\np3\np4\np5".into()), lines: Some(80), url_private_download: Some("http://127.0.0.1:9/f".into()), ..Default::default() }];
+        app.ws.timelines.insert("C1".into(), super::super::state::Timeline { messages, loaded: true, ..Default::default() });
+        app.focus = super::Focus::Messages;
+        app.messages.pick(top_ts(80));
+        let top = |app: &mut super::App| drawn(app).iter().position(|r| r.contains("newest.rs"));
+        let before = top(&mut app);
+        assert!(before.is_some());
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert!(shown(&mut app, "loading…"));
+        assert_eq!(top(&mut app), before, "the loading row: the message's top stays on its row");
+        let text: String = (1..=80).map(|n| format!("text {n}")).collect::<Vec<_>>().join("\n");
+        super::handle_net(&mut app, super::Net::SnippetText { id: "FN".into(), result: Ok(text) });
+        assert_eq!(top(&mut app), before, "and when the text arrives");
+        assert!(shown(&mut app, "text 3"));
+    }
+
+    /// A snippet (`FN`, a 5-line preview of 80) as the newest message of `messages`.
+    fn newest_snippet(mut messages: Vec<slack_core::types::Message>) -> Vec<slack_core::types::Message> {
+        let last = messages.len() - 1;
+        messages[last].files = vec![slack_core::types::File { id: "FN".into(), name: "newest.rs".into(), title: "newest.rs".into(), mode: "snippet".into(), filetype: "text".into(), preview: Some("p1\np2\np3\np4\np5".into()), lines: Some(80), url_private_download: Some("http://127.0.0.1:9/f".into()), ..Default::default() }];
+        messages
+    }
+
+    #[tokio::test]
+    async fn the_error_row_of_a_following_snippet_keeps_its_top() {
+        let (mut app, mut net) = with_channels(&["C1"]);
+        let messages = newest_snippet((1..=80).map(|k| slack_core::types::Message { ts: top_ts(k), user: Some("U2".into()), text: format!("message number {k:03}"), ..Default::default() }).collect());
+        app.ws.timelines.insert("C1".into(), super::super::state::Timeline { messages, loaded: true, ..Default::default() });
+        app.focus = super::Focus::Messages;
+        app.messages.pick(top_ts(80));
+        let top = |app: &mut super::App| drawn(app).iter().position(|r| r.contains("newest.rs"));
+        let before = top(&mut app);
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        let refused = snippet_text(&mut net).await;
+        super::handle_net(&mut app, refused);
+        assert!(shown(&mut app, "could not load newest.rs"));
+        assert_eq!(top(&mut app), before, "the error row: the top stays on its row");
+    }
+
+    #[tokio::test]
+    async fn z_on_a_following_snippet_in_the_thread_keeps_its_top() {
+        use slack_core::types::Message;
+        let (mut app, _net) = with_channels(&["C1"]);
+        long_c1(&mut app, 5, 0);
+        let parent = app.ws.timelines["C1"].messages[0].clone();
+        let mut thread = vec![parent];
+        thread.extend((1..=60).map(|r| Message { ts: reply_ts(r), user: Some("U2".into()), text: format!("reply number {r:03}"), thread_ts: Some(top_ts(1)), ..Default::default() }));
+        let thread = newest_snippet(thread);
+        app.ws.threads.insert(super::super::state::thread_key("C1", &top_ts(1)), super::super::state::Timeline { messages: thread, loaded: true, ..Default::default() });
+        app.open_thread(&top_ts(1));
+        app.focus = super::Focus::Thread;
+        app.thread_pane.pick(reply_ts(60));
+        let top = |app: &mut super::App| drawn(app).iter().position(|r| r.contains("newest.rs"));
+        let before = top(&mut app);
+        assert!(before.is_some(), "the thread's newest reply is drawn");
+        go(&mut app, KeyCode::Char('z'), KeyModifiers::NONE);
+        assert!(shown(&mut app, "loading…"));
+        assert_eq!(top(&mut app), before, "the thread pane: the loading row keeps the top");
+    }
+
+    #[tokio::test]
+    async fn enter_on_a_conversation_focuses_the_messages_not_the_box() {
+        let (mut app, _net) = with_channels(&["C1", "C2"]);
+        long_c1(&mut app, 40, 0);
+        app.focus = super::Focus::Sidebar;
+        app.sidebar.select_id(&app.ws, "C1");
+        go(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.focus, super::Focus::Messages, "the message pane, not typing");
+        assert_eq!(app.mode(), super::Mode::Normal);
+        assert_eq!(app.messages.selected(), Some(&top_ts(40)), "the newest message selected");
+        // `i` is the way to the box.
+        app.focus = super::Focus::Sidebar;
+        go(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+        assert_eq!((app.focus, app.mode()), (super::Focus::Composer, super::Mode::Insert));
+    }
+
+    #[tokio::test]
+    async fn a_huddles_thread_opens_in_the_thread_pane_not_its_box() {
+        let (mut app, _net) = with_channels(&["C1"]);
+        long_c1(&mut app, 10, 2);
+        app.ws.huddles.insert("C1".into(), super::super::state::Huddle { room: "R".into(), participants: vec![], thread: Some(top_ts(1)), start: 0 });
+        app.open_huddle_thread();
+        settle(&mut app, true);
+        assert_eq!(app.focus, super::Focus::Thread);
+        assert_eq!(app.mode(), super::Mode::Normal);
     }
 }

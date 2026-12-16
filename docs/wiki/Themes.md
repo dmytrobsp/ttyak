@@ -35,6 +35,11 @@ values in F6), `danger` (errors, delete questions), `own` (the bar along your ow
 (mention counts), `pin`, `call_bg` (the call bar), `authors` (a list of ten colours for author names) and `syntax` (the
 syntect theme for snippets).
 
+Keep `dim` different from `selection`: dim text (times, "Sent using …", "(edited)", thread summaries) on a selected
+message would vanish into its background. ttyak then draws that text in the theme's `strong` colour (or light grey) on
+the selected message, and the theme picker warns when a custom theme does it. The built-in `terminal` theme has both
+at the terminal's bright black and relies on this.
+
 ## If it doesn't work
 
 - [Colours look wrong](Troubleshooting#colours-look-wrong)

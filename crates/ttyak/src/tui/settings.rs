@@ -163,11 +163,15 @@ pub struct Messages {
     /// How pictures are drawn: "auto" (asked from the terminal) or one of
     /// [`super::media::GRAPHICS`]; `TTYAK_GRAPHICS` wins over it.
     pub graphics: String,
+    /// Keys move the views in short eased glides; off, every move lands at once (the same places either way).
+    pub smooth_scrolling: bool,
+    /// A message whose text runs longer than this many lines shows that many, the rest behind a key; 0: never.
+    pub collapse_lines: u32,
 }
 
 impl Default for Messages {
     fn default() -> Self {
-        Messages { inline_images: true, avatars: true, large_avatars: false, preview_refresh_secs: 15, status_refresh_secs: 600, emoji_as_names: false, custom_emoji_pictures: true, save_dir: String::new(), graphics: "auto".into() }
+        Messages { inline_images: true, avatars: true, large_avatars: false, preview_refresh_secs: 15, status_refresh_secs: 600, emoji_as_names: false, custom_emoji_pictures: true, save_dir: String::new(), graphics: "auto".into(), smooth_scrolling: true, collapse_lines: 12 }
     }
 }
 
@@ -365,6 +369,20 @@ mod tests {
         s.audio.output = Some("USB".into());
         s.audio.speaking_threshold_db = Some(-45);
         assert_eq!(Settings::parse(&s.to_toml()).unwrap(), s);
+    }
+
+    #[test]
+    fn messages_defaults() {
+        let s = Settings::default();
+        assert_eq!((s.messages.smooth_scrolling, s.messages.collapse_lines), (true, 12));
+        // A file from before them still loads, with them on.
+        let s = Settings::parse("[messages]\navatars = false\n").unwrap();
+        assert_eq!((s.messages.avatars, s.messages.smooth_scrolling, s.messages.collapse_lines), (false, true, 12));
+        let mut s = Settings::default();
+        (s.messages.smooth_scrolling, s.messages.collapse_lines) = (false, 0);
+        let text = s.to_toml();
+        assert!(text.contains("smooth_scrolling = false\n") && text.contains("collapse_lines = 0\n"), "{text}");
+        assert_eq!(Settings::parse(&text).unwrap(), s);
     }
 
     #[test]

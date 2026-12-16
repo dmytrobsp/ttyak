@@ -66,6 +66,9 @@ pub struct Menu {
     pub area: Rect,
     /// An opener's things, by `Item::Thing` number.
     pub things: Vec<super::open::Thing>,
+    /// The items' view (a menu taller than the screen), following the selection, and the first item drawn.
+    pub view: super::listview::Follow,
+    first: usize,
 }
 
 /// Longest line of an opener (a long address is cut).
@@ -173,7 +176,7 @@ impl Menu {
                 (keys.resolve(&[Context::Menu], Mode::Dialog, &[], last) == Resolved::None).then_some(last)
             })
             .collect();
-        Menu { target, items, run_keys, selected: 0, at, area: Rect::default(), things: Vec::new() }
+        Menu { target, items, run_keys, selected: 0, at, area: Rect::default(), things: Vec::new(), view: Default::default(), first: 0 }
     }
 
     /// A list of what message `message` holds (`labels` beside `things`), to open one.
@@ -195,7 +198,7 @@ impl Menu {
             items.push((Item::Thing(n), l, String::new()));
         }
         let selected = items.iter().position(|i| i.0 != Item::Heading).unwrap_or(0);
-        Menu { target: Target::Opener(message), run_keys: vec![None; items.len()], items, selected, at, area: Rect::default(), things }
+        Menu { target: Target::Opener(message), run_keys: vec![None; items.len()], items, selected, at, area: Rect::default(), things, view: Default::default(), first: 0 }
     }
 
     /// The item a press runs in the open menu, if any: the first of the keys it stands for (as typed, then the US key
@@ -217,7 +220,7 @@ impl Menu {
     /// The item drawn at a terminal position.
     pub fn item_at(&self, column: u16, row: u16) -> Option<usize> {
         let inner = self.area.inner(ratatui::layout::Margin { horizontal: 1, vertical: 1 });
-        inner.contains((column, row).into()).then(|| (row - inner.y) as usize).filter(|n| self.items.get(*n).is_some_and(|i| i.0 != Item::Heading))
+        inner.contains((column, row).into()).then(|| self.first + (row - inner.y) as usize).filter(|n| self.items.get(*n).is_some_and(|i| i.0 != Item::Heading))
     }
 
     pub fn chosen(&self) -> Option<Item> {
@@ -235,17 +238,22 @@ impl Menu {
         let y = self.at.1.min(screen.bottom().saturating_sub(height));
         self.area = Rect { x, y, width, height };
         super::media::clear_modal(f, self.area);
+        // The items that fit, the view following the selection.
+        let room = height.saturating_sub(2) as usize;
+        self.first = self.view.top(super::listview::ListLayout::rows(self.items.len(), 1, room), self.selected);
         let lines: Vec<Line> = self
             .items
             .iter()
             .enumerate()
+            .skip(self.first)
+            .take(room)
             .map(|(n, (item, label, key))| {
                 if *item == Item::Heading {
                     return Line::from(Span::styled(format!(" {label}"), Style::default().fg(p.dim).add_modifier(Modifier::BOLD)));
                 }
                 let pad = " ".repeat(label_w - unicode_width::UnicodeWidthStr::width(label.as_str()));
                 let line = Line::from(vec![Span::raw(format!(" {label}{pad} ")), Span::styled(format!("{key:>key_w$} "), Style::default().fg(p.dim))]);
-                if n == self.selected { line.style(Style::default().bg(p.selection).add_modifier(Modifier::BOLD)) } else { line }
+                if n == self.selected { super::theme::on_selection(line).patch_style(Style::default().add_modifier(Modifier::BOLD)) } else { line }
             })
             .collect();
         f.render_widget(Paragraph::new(lines).block(Block::default().borders(Borders::ALL).border_style(Style::default().fg(p.accent))), self.area);

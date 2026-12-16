@@ -27,6 +27,9 @@ pub struct ThemePicker {
     pub list: Rect,
     /// The row the pointer is over (not the selection), at the last `Moved`.
     pub hover: Option<usize>,
+    /// The themes' view, following the selection, and the first theme drawn.
+    pub view: super::listview::Follow,
+    first: usize,
 }
 
 impl ThemePicker {
@@ -56,7 +59,7 @@ impl ThemePicker {
 
     /// The theme drawn at a terminal position.
     pub fn row_at(&self, column: u16, row: u16) -> Option<usize> {
-        let n = row.checked_sub(self.list.y)? as usize;
+        let n = self.first + row.checked_sub(self.list.y)? as usize;
         (self.list.contains((column, row).into()) && n < self.shown().len()).then_some(n)
     }
 
@@ -79,7 +82,7 @@ impl ThemePicker {
     /// one that does not load leaves the screen as it is and says why.
     pub fn preview(&mut self, base: &str) {
         let Some(name) = self.highlighted().map(|n| if n == COLOUR_THEME { base.to_string() } else { n.to_string() }) else { return };
-        self.problem = super::theme::set(&name).err();
+        self.problem = super::theme::set(&name).err().or_else(|| super::theme::dim_warning(&super::theme::p()).map(|w| super::i18n::tr(w).into_owned()));
     }
 
     pub fn draw(&mut self, f: &mut Frame, area: Rect, base: &str) {
@@ -87,7 +90,8 @@ impl ThemePicker {
         let [popup] = Layout::horizontal([Constraint::Length(40.min(area.width))]).flex(Flex::Center).areas(area);
         let [popup] = Layout::vertical([Constraint::Length(rows.min(area.height))]).flex(Flex::Center).areas(popup);
         self.area = popup;
-        let shown = self.shown();
+        let names: Vec<String> = self.shown().into_iter().map(String::from).collect();
+        let shown: Vec<&str> = names.iter().map(String::as_str).collect();
         super::media::clear_popup(f, popup);
         let p = super::theme::p();
         let mut lines = vec![Line::from(vec![Span::styled(" › ", Style::default().fg(p.dim)), Span::styled(self.filter.clone(), Style::default().add_modifier(Modifier::BOLD))]), Line::raw("")];
@@ -95,7 +99,11 @@ impl ThemePicker {
             lines.push(Line::styled(" no theme matches", Style::default().fg(p.dim)));
         }
         let width = popup.width.saturating_sub(2) as usize;
-        for (n, name) in shown.iter().enumerate() {
+        // The themes that fit, the view following the selection.
+        let room = (popup.height.saturating_sub(4) as usize).saturating_sub(usize::from(self.problem.is_some()));
+        let count = shown.len();
+        self.first = self.view.top(super::listview::ListLayout::rows(count, 1, room), self.selected);
+        for (n, name) in shown.iter().enumerate().skip(self.first).take(room) {
             // A few of the theme's own colours beside its name.
             let palette = super::theme::palette(if *name == COLOUR_THEME { base } else { name }).ok();
             let swatch: Vec<Span> = palette.map(|t| [t.accent, t.own, t.mention, t.good, t.danger].map(|c| Span::styled("█", Style::default().fg(c))).into()).unwrap_or_else(|| vec![Span::styled("can't load", Style::default().fg(p.danger))]);
@@ -105,7 +113,7 @@ impl ThemePicker {
             let mut spans = vec![Span::raw(label), Span::raw(" ".repeat(pad))];
             spans.extend(swatch);
             let line = Line::from(spans);
-            lines.push(if n == self.selected { line.style(Style::default().bg(p.selection)) } else if self.hover == Some(n) { line.style(super::theme::hover_style()) } else { line });
+            lines.push(if n == self.selected { super::theme::on_selection(line) } else if self.hover == Some(n) { line.style(super::theme::hover_style()) } else { line });
         }
         if let Some(problem) = &self.problem {
             lines.push(Line::styled(format!(" {problem}"), Style::default().fg(p.danger)));
@@ -118,7 +126,7 @@ impl ThemePicker {
             .title_bottom(Line::styled(format!(" {} ", super::i18n::tr("type to filter")), Style::default().fg(p.dim)).right_aligned());
         let inner = block.inner(popup);
         f.render_widget(Paragraph::new(lines).block(block), popup);
-        self.list = Rect { y: inner.y + 2, height: inner.height.saturating_sub(2).min(shown.len() as u16), ..inner };
+        self.list = Rect { y: inner.y + 2, height: inner.height.saturating_sub(2).min(shown.len().saturating_sub(self.first) as u16), ..inner };
         f.set_cursor_position((inner.x + 3 + self.filter.chars().count() as u16, inner.y));
     }
 }

@@ -24,6 +24,8 @@ pub struct Hit {
     pub preview: String,
     /// The first attachment's fallback/title/text, for posts with neither text nor files.
     pub attachment: String,
+    /// What was searched for, once the hit is picked from the results (empty: a link, a notification).
+    pub query: String,
 }
 
 /// Shown when a hit has nothing else to say.
@@ -62,6 +64,7 @@ pub fn parse_hits(v: &Value) -> Vec<Hit> {
                 files: m["files"].as_array().into_iter().flatten().filter_map(|f| f["title"].as_str().filter(|t| !t.is_empty()).or(f["name"].as_str())).map(String::from).collect(),
                 attachment: m["attachments"].as_array().into_iter().flatten().find_map(|a| ["fallback", "title", "text"].into_iter().filter_map(|k| a[k].as_str()).map(|t| t.trim().replace('\n', " ")).find(|t| !t.is_empty())).unwrap_or_default(),
                 preview: m["files"].as_array().into_iter().flatten().find_map(|f| f["preview"].as_str()).and_then(|p| p.lines().find(|l| !l.trim().is_empty())).unwrap_or_default().trim().to_string(),
+                query: String::new(),
             })
         })
         .collect()
@@ -89,10 +92,12 @@ pub struct Search {
     pub loading_more: bool,
     /// Last drawn area, for clicks.
     pub area: Rect,
-    /// The list's rows at the last draw, the first hit shown and how many are.
+    /// The list's rows at the last draw, its line drawn on the first row (two to a hit) and how many rows are drawn.
     pub list: Rect,
     pub first: usize,
     pub shown: usize,
+    /// The list's view, following the selection.
+    pub view: super::listview::Follow,
     /// The row the pointer is over (not the selection), at the last `Moved`.
     pub hover: Option<usize>,
 }
@@ -104,7 +109,8 @@ impl Search {
 
     /// The hit drawn at a terminal position (each takes two rows).
     pub fn row_at(&self, column: u16, row: u16) -> Option<usize> {
-        self.list.contains((column, row).into()).then(|| self.first + (row - self.list.y) as usize / 2).filter(|n| *n < self.first + self.shown)
+        let drawn = (row.checked_sub(self.list.y)? as usize) < self.shown;
+        (self.list.contains((column, row).into()) && drawn).then(|| (self.first + (row - self.list.y) as usize) / 2)
     }
 
     /// The pointer moved to a position: hover the hit there (none off the list).
@@ -164,12 +170,14 @@ impl Search {
         f.render_widget(Paragraph::new(Line::from(vec![Span::styled("🔍 ", Style::default().fg(super::theme::p().dim)), Span::raw(self.query.clone())])), input);
         f.set_cursor_position((input.x + 3 + self.query.chars().count() as u16, input.y));
         let width = list.width as usize;
-        // Two rows per hit: where/who/when, then the text.
+        // Two rows per hit: where/who/when, then the text. The view follows the selection (it may start at a hit's
+        // second row while it glides).
         let per_page = (list.height as usize / 2).max(1);
-        let start = self.selected.saturating_sub(per_page - 1);
-        (self.list, self.first, self.shown) = (list, start, self.hits.len().saturating_sub(start).min(per_page));
+        let top = self.view.top(super::listview::ListLayout::rows(self.hits.len(), 2, list.height as usize), self.selected);
+        let start = top / 2;
+        (self.list, self.first, self.shown) = (list, top, (2 * self.hits.len()).saturating_sub(top).min(list.height as usize));
         let mut lines = Vec::new();
-        for (n, hit) in self.hits.iter().enumerate().skip(start).take(per_page) {
+        for (n, hit) in self.hits.iter().enumerate().skip(start).take(per_page + 1) {
             let when = hit.ts.parse::<f64>().ok().and_then(|t| super::clock::at(t as i64)).map(|d| d.format(&format!("%b %e {}", ws.settings.time_format())).to_string()).unwrap_or_default();
             let who = hit.user.as_deref().map(|u| ws.user_name(u)).unwrap_or_else(|| "bot".into());
             let place = ws.channel_label(&hit.channel);
@@ -181,9 +189,13 @@ impl Search {
             let mut used = 0;
             let body: String = body.chars().take_while(|c| { used += unicode_width::UnicodeWidthChar::width(*c).unwrap_or(0); used <= width.saturating_sub(5) }).collect();
             let style = if n == self.selected { Style::default().bg(super::theme::p().selection) } else if self.hover == Some(n) { super::theme::hover_style() } else { Style::default() };
-            lines.push(Line::from(vec![Span::styled(format!(" {who}"), Style::default().fg(text::user_color(hit.user.as_deref().unwrap_or("")))), Span::styled(format!(" · {place} · {when}{thread}"), Style::default().fg(super::theme::p().dim))]).style(style));
-            lines.push(Line::styled(format!("   {body}"), if dim { style.fg(super::theme::p().dim) } else { style }));
+            let pair = [
+                Line::from(vec![Span::styled(format!(" {who}"), Style::default().fg(text::user_color(hit.user.as_deref().unwrap_or("")))), Span::styled(format!(" · {place} · {when}{thread}"), Style::default().fg(super::theme::p().dim))]).style(style),
+                Line::styled(format!("   {body}"), if dim { style.fg(super::theme::p().dim) } else { style }),
+            ];
+            lines.extend(pair.map(|l| if n == self.selected { super::theme::on_selection(l) } else { l }));
         }
+        let mut lines: Vec<Line> = lines.into_iter().skip(top % 2).collect();
         if lines.is_empty() && !self.searched.is_empty() && !self.busy {
             lines.push(Line::styled(" no messages found", Style::default().fg(super::theme::p().dim)));
         }
@@ -289,18 +301,21 @@ mod tests {
 
     #[test]
     fn a_click_maps_to_the_hit_drawn_there() {
-        // Two rows per hit; hit 7 is the first shown, three are.
-        let s = Search { list: Rect::new(5, 10, 80, 20), first: 7, shown: 3, ..Default::default() };
+        // Two rows per hit; hit 7 is the first shown (its first line, 14, on the top row), three are.
+        let s = Search { list: Rect::new(5, 10, 80, 20), first: 14, shown: 6, ..Default::default() };
         assert_eq!((s.row_at(6, 10), s.row_at(6, 11)), (Some(7), Some(7)), "both rows of a hit");
         assert_eq!(s.row_at(6, 14), Some(9));
         assert_eq!(s.row_at(6, 16), None, "below the last hit");
         assert_eq!(s.row_at(6, 9), None, "the query line");
+        // Gliding, the top row may be a hit's second.
+        let s = Search { list: Rect::new(5, 10, 80, 20), first: 15, shown: 5, ..Default::default() };
+        assert_eq!((s.row_at(6, 10), s.row_at(6, 11), s.row_at(6, 15)), (Some(7), Some(8), None));
         assert_eq!(s.row_at(4, 10), None, "the border");
     }
 
     #[test]
     fn hover_follows_the_pointer_and_leaves_the_selection() {
-        let mut s = Search { list: Rect::new(5, 10, 80, 20), first: 7, shown: 3, selected: 8, ..Default::default() };
+        let mut s = Search { list: Rect::new(5, 10, 80, 20), first: 14, shown: 6, selected: 8, ..Default::default() };
         s.hover_at(6, 13);
         assert_eq!((s.hover, s.selected), (Some(8), 8));
         s.hover_at(6, 14);

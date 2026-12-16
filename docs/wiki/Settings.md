@@ -7,7 +7,7 @@ you are kept on Slack, as in Slack's own app. A few environment variables change
 |---|---|---|
 | Availability | your status, Appear away, Notifications (on, or paused until when: Enter pauses for 30 minutes or resumes, + / - change a pause's length) and the Notification schedule (off, every day, weekdays or custom, with the hours you receive notifications in; for custom, per day: hours, receive all day or paused all day) — kept on Slack | [Notifications and attention](Notifications-and-attention#do-not-disturb) |
 | Appearance | Colour theme, Theme for this workspace, Compact, Hide conversations quiet for | [Themes](Themes), [The screen](The-screen#the-sidebar) |
-| Messages & media | Show image thumbnails, Show profile pictures, Two-row profile pictures, Refresh previewed channels, Refresh people's statuses, Mark feed threads read, Draw pictures with, Show emoji as :names:, Custom emoji as pictures, Save files to | [Images and video](Images-and-video), [The screen](The-screen#statuses) |
+| Messages & media | Show image thumbnails, Show profile pictures, Two-row profile pictures, Refresh previewed channels, Refresh people's statuses, Mark feed threads read, Draw pictures with, Show emoji as :names:, Custom emoji as pictures, Smooth scrolling, Collapse long messages after, Save files to | [Images and video](Images-and-video), [The screen](The-screen#statuses), [Keys](Keys#in-the-conversation-and-the-thread) (smooth scrolling), [The screen](The-screen#long-messages-and-snippets) (collapsing) |
 | Language & region | 24-hour clock, Date format, Time zone, Language | [Translations](Translations) |
 | Notifications | what notifies you (kept on Slack), how you are told (desktop notifications, sound and its volume, the bell, the mark in the tab title), quiet hours, what this machine does, a test notification | [Notifications and attention](Notifications-and-attention#settings-in-f6) |
 | Audio & video | Microphone, Speaker, Huddle volume, Microphone gain, Speaking threshold, Noise suppression, Echo cancellation, Camera | [Huddles](Huddles#audio-f6--audio--video) |
@@ -30,6 +30,8 @@ F6 saves what you change at once, in `settings.toml` next to `keys.toml`:
 One file serves every profile. ttyak reads it at start and at each switch of workspace. You can edit it by hand: an
 entry left out keeps its default. A file that does not parse is not used — ttyak runs with the defaults and says why
 in the status line at start — and F6 writes the whole file again when you change something (comments are not kept).
+In the `[messages]` table, `collapse_lines = 12` is the number of lines after which a long message collapses
+(`0`: never; see [The screen](The-screen#long-messages-and-snippets)).
 
 ## Environment variables
 

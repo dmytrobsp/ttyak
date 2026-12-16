@@ -28,6 +28,9 @@ pub struct MovePicker {
     pub list: Rect,
     /// The row the pointer is over (not the selection), at the last `Moved`.
     pub hover: Option<usize>,
+    /// The choices' view, following the selection, and the first choice drawn.
+    pub view: super::listview::Follow,
+    first: usize,
 }
 
 impl MovePicker {
@@ -37,7 +40,7 @@ impl MovePicker {
         choices.extend(ws.sections.iter().filter(|s| s.kind == "standard").map(|s| Choice::Section { id: s.id.clone(), name: s.name.clone() }));
         choices.push(Choice::New);
         let selected = choices.iter().position(|c| matches!(c, Choice::Section { id, .. } if Some(id) == current.as_ref())).unwrap_or(0);
-        MovePicker { channel, choices, selected, naming: None, area: Rect::default(), list: Rect::default(), hover: None }
+        MovePicker { channel, choices, selected, naming: None, area: Rect::default(), list: Rect::default(), hover: None, view: Default::default(), first: 0 }
     }
 
     pub fn move_by(&mut self, delta: isize) {
@@ -46,7 +49,7 @@ impl MovePicker {
 
     /// The choice drawn at a terminal position (none while naming a section).
     pub fn row_at(&self, column: u16, row: u16) -> Option<usize> {
-        (self.naming.is_none() && self.list.contains((column, row).into())).then(|| (row - self.list.y) as usize).filter(|n| *n < self.choices.len())
+        (self.naming.is_none() && self.list.contains((column, row).into())).then(|| self.first + (row - self.list.y) as usize).filter(|n| *n < self.choices.len())
     }
 
     /// The pointer moved to a position: hover the choice there (none off the list).
@@ -68,10 +71,15 @@ impl MovePicker {
         let name = c.map(|c| if c.is_dm() { ws.conversation_label(c) } else { format!("#{}", c.name) }).unwrap_or_default();
         let current = ws.section_of(&self.channel).map(|s| s.id.as_str());
         let default = if c.is_some_and(|c| c.is_dm()) { "Direct messages" } else { "Channels" };
+        // The choices that fit (the name being typed under them), the view following the selection.
+        let room = (popup.height.saturating_sub(2) as usize).saturating_sub(usize::from(self.naming.is_some()));
+        self.first = self.view.top(super::listview::ListLayout::rows(self.choices.len(), 1, room), self.selected);
         let mut lines: Vec<Line> = self
             .choices
             .iter()
             .enumerate()
+            .skip(self.first)
+            .take(room)
             .map(|(n, choice)| {
                 let (label, here) = match choice {
                     Choice::NoSection => (format!(" {default} (no section)"), current.is_none()),
@@ -83,7 +91,7 @@ impl MovePicker {
                     spans.push(Span::styled("  ✓", Style::default().fg(super::theme::p().good)));
                 }
                 let line = Line::from(spans);
-                if n == self.selected { line.style(Style::default().bg(super::theme::p().selection)) } else if self.hover == Some(n) { line.style(super::theme::hover_style()) } else { line }
+                if n == self.selected { super::theme::on_selection(line) } else if self.hover == Some(n) { line.style(super::theme::hover_style()) } else { line }
             })
             .collect();
         if let Some(text) = &self.naming {
@@ -94,10 +102,11 @@ impl MovePicker {
             .border_style(Style::default().fg(super::theme::p().accent))
             .title(format!(" Move {name} to… "));
         let inner = block.inner(popup);
-        self.list = Rect { height: (self.choices.len() as u16).min(inner.height), ..inner };
+        let shown = self.choices.len().saturating_sub(self.first).min(room) as u16;
+        self.list = Rect { height: shown, ..inner };
         f.render_widget(Paragraph::new(lines).block(block), popup);
         if let Some(text) = &self.naming {
-            f.set_cursor_position((inner.x + 8 + text.chars().count() as u16, inner.y + self.choices.len() as u16));
+            f.set_cursor_position((inner.x + 8 + text.chars().count() as u16, inner.y + shown));
         }
     }
 }

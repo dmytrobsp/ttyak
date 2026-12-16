@@ -68,6 +68,8 @@ pub struct EmojiPicker {
     pub area: Rect,
     list: Rect,
     first: usize,
+    /// The list's view, following the selection.
+    pub view: super::listview::Follow,
     /// The row the pointer is over (not the selection), at the last `Moved`.
     pub hover: Option<usize>,
     /// The message's reactions when the picker opened, in its order.
@@ -138,6 +140,11 @@ impl EmojiPicker {
         out.into_iter().take(200).map(|(_, c)| c).collect()
     }
 
+    /// Half the rows of the list at the last draw (at least one): what PgUp / PgDn move.
+    pub fn half_page(&self) -> isize {
+        (self.list.height as isize / 2).max(1)
+    }
+
     pub fn move_by(&mut self, delta: isize, len: usize) {
         if len == 0 {
             self.selected = 0;
@@ -181,7 +188,7 @@ impl EmojiPicker {
         f.set_cursor_position((input.x + 8 + self.query.chars().count() as u16, input.y));
         let cands = self.candidates(custom);
         let height = list.height as usize;
-        let start = self.selected.saturating_sub(height.saturating_sub(1));
+        let start = self.view.top(super::listview::ListLayout::rows(cands.len(), 1, height), self.selected);
         (self.list, self.first) = (Rect { height: list.height.min(cands.len().saturating_sub(start) as u16), ..list }, start);
         let lines: Vec<Line> = cands
             .iter()
@@ -209,7 +216,7 @@ impl EmojiPicker {
                     spans.push(Span::styled(hint, Style::default().fg(pal.dim)));
                 }
                 let line = Line::from(spans);
-                if n == self.selected { line.style(Style::default().bg(super::theme::p().selection).add_modifier(Modifier::BOLD)) } else if self.hover == Some(n) { line.style(super::theme::hover_style()) } else { line }
+                if n == self.selected { super::theme::on_selection(line).patch_style(Style::default().add_modifier(Modifier::BOLD)) } else if self.hover == Some(n) { line.style(super::theme::hover_style()) } else { line }
             })
             .collect();
         let lines = if lines.is_empty() { vec![Line::styled(" no matching emoji", Style::default().fg(super::theme::p().dim))] } else { lines };

@@ -29,13 +29,20 @@ pub struct SaveDialog {
     first: usize,
     /// The row the pointer is over (not the selection), at the last `Moved`.
     pub hover: Option<usize>,
+    /// The file rows' view, following the selection.
+    pub view: super::listview::Follow,
 }
 
 impl SaveDialog {
     /// Every file ticked, going to `folder` (shown with `~` for home).
     pub fn new(files: Vec<File>, folder: &std::path::Path) -> SaveDialog {
         let ticked = vec![true; files.len()];
-        SaveDialog { files, ticked, selected: 0, folder: shown_folder(folder), editing: false, area: Rect::default(), rows: Rect::default(), first: 0, hover: None }
+        SaveDialog { files, ticked, selected: 0, folder: shown_folder(folder), editing: false, area: Rect::default(), rows: Rect::default(), first: 0, hover: None, view: Default::default() }
+    }
+
+    /// Files half a page moves (half the file rows shown at the last draw).
+    pub fn half_page(&self) -> isize {
+        (self.rows.height as isize / 2).max(1)
     }
 
     pub fn move_by(&mut self, delta: isize) {
@@ -101,7 +108,9 @@ impl SaveDialog {
         let block = Block::default().borders(Borders::ALL).border_style(Style::default().fg(p.accent)).title(title);
         let inner = block.inner(popup);
         f.render_widget(block, popup);
-        self.first = self.selected.saturating_sub(shown.saturating_sub(1));
+        // The file rows that fit over the folder lines (a short screen), the view following the selection.
+        let shown = shown.min((inner.height as usize).saturating_sub(2 + hints.len().min(SUGGESTIONS)).max(1));
+        self.first = self.view.top(super::listview::ListLayout::rows(self.files.len(), 1, shown), self.selected);
         self.rows = Rect { height: shown as u16, ..inner };
         let width = inner.width as usize;
         let mut lines: Vec<Line> = self
@@ -118,7 +127,7 @@ impl SaveDialog {
                 let name: String = if name.chars().count() > room { name.chars().take(room.saturating_sub(1)).chain(['…']).collect() } else { name };
                 let pad = " ".repeat(room.saturating_sub(name.chars().count()));
                 let line = Line::from(vec![Span::raw(format!(" [{}] ", if *ticked { "x" } else { " " })), Span::raw(name), Span::raw(pad), Span::styled(format!("  {size}"), Style::default().fg(p.dim))]);
-                if n == self.selected && !self.editing { line.style(Style::default().bg(p.selection).add_modifier(Modifier::BOLD)) } else if self.hover == Some(n) { line.style(super::theme::hover_style()) } else { line }
+                if n == self.selected && !self.editing { super::theme::on_selection(line).patch_style(Style::default().add_modifier(Modifier::BOLD)) } else if self.hover == Some(n) { line.style(super::theme::hover_style()) } else { line }
             })
             .collect();
         lines.push(Line::raw(""));

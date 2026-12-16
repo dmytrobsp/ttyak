@@ -83,7 +83,7 @@ pub fn translatable() -> Vec<String> {
 }
 
 /// Overlay titles that go through `tr`.
-pub const TITLES: &[&str] = &["Preferences", "Keys", "Jump to…", "Activity", "Threads", "Profile", "Add reaction", "Search messages", "Commands (type in a composer)", "close", "F6 → Keys · ttyak ctl keys-template", "Direct keys", "everywhere", "sidebar", "messages and thread", "huddle view", "on a message", "on a conversation", "Typing (INSERT)", "Unbound", "workspace 1…9", "(no leader here)", "switch to the profile's workspace 1 … 9", "the leader while typing or in a dialog", "if your system takes it (macOS input source, IME), rebind it in F6 → Keys", "type to filter", "keep", "back", "remove"];
+pub const TITLES: &[&str] = &["Preferences", "Keys", "Jump to…", "Activity", "Threads", "Profile", "Add reaction", "Search messages", "Commands (type in a composer)", "close", "F6 → Keys · ttyak ctl keys-template", "Direct keys", "everywhere", "sidebar", "messages and thread", "huddle view", "on a message", "on a conversation", "Typing (INSERT)", "Unbound", "workspace 1…9", "(no leader here)", "switch to the profile's workspace 1 … 9", "the leader while typing or in a dialog", "if your system takes it (macOS input source, IME), rebind it in F6 → Keys", "type to filter", "keep", "back", "remove", "dim is the same colour as selection: dim text on a selected message is drawn in another colour"];
 
 /// A locale file with every string untranslated (`"text" = ""`).
 pub fn template() -> String {
