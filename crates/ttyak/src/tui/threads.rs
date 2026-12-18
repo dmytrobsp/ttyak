@@ -437,14 +437,9 @@ impl Threads {
         self.dirty = true;
     }
 
-    /// The links to messages drawn now whose author is worth asking for.
-    pub fn authors_wanted(&self) -> impl Iterator<Item = &AppLink> {
+    /// The links drawn now that Slack is worth asking about ([`wants_name`](super::applink::wants_name)).
+    pub fn names_wanted(&self) -> impl Iterator<Item = &AppLink> {
         self.links.iter().filter(|l| l.3).filter_map(|(_, _, app, _)| app.as_ref())
-    }
-
-    /// The links into the profile's workspaces drawn now.
-    pub fn app_links(&self) -> impl Iterator<Item = &AppLink> {
-        self.links.iter().filter_map(|(_, _, app, _)| app.as_ref())
     }
 
     /// Any link drawn at a terminal position: its address and where it goes in ttyak.
@@ -566,7 +561,7 @@ impl Threads {
             let (x, y) = (inner.x + spot.col, inner.y + (spot.line - start) as u16);
             let width = spot.width.min(inner.right().saturating_sub(x));
             super::messages::hyperlink(f.buffer_mut(), x, y, width, &spot.url);
-            self.links.push((Rect { x, y, width, height: 1 }, spot.url.clone(), spot.app.clone(), spot.wants_author));
+            self.links.push((Rect { x, y, width, height: 1 }, spot.url.clone(), spot.app.clone(), spot.wants_name));
         }
         for spot in self.feed_pills.iter().filter(|s| (start..end).contains(&s.line)) {
             let (x, y) = (inner.x + spot.col, inner.y + (spot.line - start) as u16);

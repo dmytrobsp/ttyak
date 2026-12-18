@@ -358,6 +358,8 @@ struct App {
     viewer: Option<super::viewer::Viewer>,
     /// Open snippet view.
     snippet: Option<super::snippet::SnippetView>,
+    /// The file a link leads to, asked about: what it opens comes up only if you did nothing since.
+    file_asked: Option<String>,
     /// Open canvas.
     canvas: Option<super::canvas::CanvasView>,
     /// The snippets' full texts of the session, by file id (what the viewer's or `z`'s fetch brought).
@@ -2839,6 +2841,8 @@ impl App {
         use super::open::Thing;
         let carrier = self.ws.timelines.values().chain(self.ws.threads.values()).flat_map(|t| t.messages.iter()).find(|m| m.files.iter().any(|f| f.id == id));
         let Some(files) = carrier.map(|m| m.files.clone()) else {
+            self.file_asked = Some(id.to_string());
+            self.status = super::i18n::tr(FILE_ASKED).into_owned();
             let (client, tx, id) = (self.client.clone(), self.net.clone(), id.to_string());
             tokio::spawn(async move {
                 let file = client.file_info(&id).await.inspect_err(|e| tracing::debug!("a linked file: {e:#}")).ok();
@@ -2875,6 +2879,15 @@ impl App {
         }
         let (url, app) = self.thread.as_ref().and_then(|_| self.thread_pane.link_under(column, row)).or_else(|| self.messages.link_under(column, row)).or_else(|| self.threads.link_under(column, row)).or_else(|| self.activity.link_under(column, row))?;
         Some(self.link_note_for(&url, app.as_ref()))
+    }
+
+    /// The file asked about (`id`; None: any) is waited for no more, nor is its note shown. Whether it was.
+    fn file_waited(&mut self, id: Option<&str>) -> bool {
+        let waited = self.file_asked.take_if(|asked| id.is_none_or(|id| asked == id)).is_some();
+        if waited && self.status == super::i18n::tr(FILE_ASKED) {
+            self.status.clear();
+        }
+        waited
     }
 
     /// The hover note for a link: where it goes in ttyak, or its address.
@@ -4872,10 +4885,10 @@ impl App {
         let shown = self.workspace;
         let wanted: Vec<_> = self
             .messages
-            .authors_wanted()
-            .chain(self.thread_pane.authors_wanted())
-            .chain(self.threads.authors_wanted())
-            .chain(self.activity.authors_wanted())
+            .names_wanted()
+            .chain(self.thread_pane.names_wanted())
+            .chain(self.threads.names_wanted())
+            .chain(self.activity.names_wanted())
             .filter(|l| super::applink::workspace_of(l, &self.addresses, shown) == Some(shown))
             .filter_map(|l| match &l.target {
                 super::applink::Target::Message { channel, ts, thread_ts } => Some((channel.clone(), ts.clone(), thread_ts.clone())),
@@ -4901,7 +4914,7 @@ impl App {
     /// Ask for the titles of the canvases that are drawn now without one (this workspace's only), a few at a time.
     fn request_canvas_titles(&mut self) {
         let shown = self.workspace;
-        let links = self.messages.app_links().chain(self.thread_pane.app_links()).chain(self.threads.app_links()).chain(self.activity.app_links());
+        let links = self.messages.names_wanted().chain(self.thread_pane.names_wanted()).chain(self.threads.names_wanted()).chain(self.activity.names_wanted());
         let drawn: Vec<String> = links
             .filter(|l| super::applink::workspace_of(l, &self.addresses, shown) == Some(shown))
             .filter_map(|l| match &l.target {
@@ -5307,6 +5320,7 @@ const UNREAD_PAGES: usize = 5;
 const SEEK_STOPPED: &str = "stopped looking for the message";
 
 /// The note when a file link's file is not one ttyak shows.
+const FILE_ASKED: &str = "looking for the file…";
 const FILE_NOT_SHOWN: &str = "ttyak can't show that file here";
 
 /// Slack refused a reaction (`{why}`: its reason): it is shown as before.
@@ -5335,7 +5349,7 @@ fn spawn_leave(client: slack_core::api::Client, params: Vec<(&'static str, Strin
 }
 
 /// The status notes of links into ttyak and of the seeks paging back, for `ctl locale-template`.
-pub const LINK_NOTES: &[&str] = &[LINK_GONE, HISTORY_GONE, CONVERSATION_GONE, SEEKING, UNREAD_SEEKING, SEEK_STOPPED, UNREAD_STOPPED, FILE_NOT_SHOWN, super::applink::OPENS_IN_TTYAK, REACTION_REFUSED, REACTION_UNREACHED, REACTION_WAITING];
+pub const LINK_NOTES: &[&str] = &[LINK_GONE, HISTORY_GONE, CONVERSATION_GONE, SEEKING, UNREAD_SEEKING, SEEK_STOPPED, UNREAD_STOPPED, FILE_ASKED, FILE_NOT_SHOWN, super::applink::OPENS_IN_TTYAK, REACTION_REFUSED, REACTION_UNREACHED, REACTION_WAITING];
 
 /// A history request for a conversation (`tl`) failed: it may be asked again (no longer loading). The note to show:
 /// a link's seek in it (`seeking`) ends with its not-found note, anything else says what failed.
@@ -5692,6 +5706,7 @@ impl App {
             media,
             viewer: None,
             snippet: None,
+            file_asked: None,
             canvas: None,
             snippet_texts: Default::default(),
             snippet_asked: Default::default(),
@@ -6106,6 +6121,7 @@ fn handle_event(app: &mut App, ev: Event) -> bool {
     if !passive(&ev) {
         (app.activity.want, app.threads.want) = (None, None);
         app.give_up_step_seek();
+        app.file_waited(None);
     }
     match &ev {
         Event::Mouse(m) => app.pointer = Some((m.column, m.row)),
@@ -6560,8 +6576,7 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 Some(Action::Close) => app.snippet = None,
                 Some(Action::Copy) => {
                     if let Some(Ok(text)) = &v.text {
-                        let how = app.clipboard.copy(text);
-                        app.status = format!("copied the snippet to the {how}");
+                        app.status = app.clipboard.copy_saying(text, super::clipboard::COPIED_SNIPPET);
                     }
                 }
                 Some(action) => {
@@ -6583,8 +6598,7 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 }
                 Some(Action::Copy) => {
                     if let Some(text) = v.plain_text(&app.ws) {
-                        let how = app.clipboard.copy(&text);
-                        app.status = format!("copied the canvas to the {how}");
+                        app.status = app.clipboard.copy_saying(&text, super::clipboard::COPIED_CANVAS);
                     }
                 }
                 Some(action) => {
@@ -7891,10 +7905,14 @@ fn handle_net(app: &mut App, msg: Net) {
         }
         Net::SnippetText { id, result } => app.snippet_arrived(&id, result),
         Net::Canvas { id, file, content } => app.canvas_arrived(&id, file, content),
-        Net::LinkedFile { id, file } => match file {
-            Some(f) if f.is_canvas() => app.open_canvas(&id),
-            _ => app.status = super::i18n::tr(FILE_NOT_SHOWN).into_owned(),
-        },
+        Net::LinkedFile { id, file } => {
+            if app.file_waited(Some(&id)) && app.overlay().is_none() {
+                match file {
+                    Some(f) if f.is_canvas() => app.open_canvas(&id),
+                    _ => app.status = super::i18n::tr(FILE_NOT_SHOWN).into_owned(),
+                }
+            }
+        }
         Net::FullImage { id, result } => {
             if let Some(v) = app.viewer.as_mut() {
                 v.set_image(&id, result);
@@ -15381,6 +15399,45 @@ mod tests {
             infos += usize::from(req.contains("/api/users.info "));
         }
         assert_eq!(infos, 3);
+    }
+
+    #[tokio::test]
+    async fn an_attached_canvas_with_a_title_is_not_asked_about() {
+        let (url, _asked) = fake_slack(&[]).await;
+        let (mut app, _net) = canvas_c1(&url);
+        app.ws.timelines.get_mut("C1").unwrap().messages[2].blocks.clear();
+        assert!(said(&mut app, "Attached"));
+        app.request_canvas_titles();
+        assert_eq!(app.ws.canvases.next_requests(["F1"].into_iter(), std::time::Instant::now()), ["F1"], "nobody asked");
+        // A title that could not be had changes no line.
+        let look = app.ws.look;
+        app.ws.canvas_titled("F1", Ok(None), std::time::Instant::now());
+        assert_eq!(app.ws.look, look);
+        app.ws.canvases = Default::default();
+        app.ws.canvases.next_requests(["F1"].into_iter(), std::time::Instant::now());
+        app.ws.canvas_titled("F1", Ok(Some("Plan".into())), std::time::Instant::now());
+        assert!(app.ws.look > look);
+    }
+
+    #[tokio::test]
+    async fn a_linked_canvas_opens_only_while_it_is_waited_for() {
+        let (url, _asked) = fake_slack(&[("files.info", CANVAS_FILE)]).await;
+        let link = super::super::applink::parse("https://acme.slack.com/files/U1/F1x/a").unwrap();
+        let file: slack_core::types::File = slack_core::types::File { id: "F1x".into(), mode: "quip".into(), ..Default::default() };
+        let answer = || super::Net::LinkedFile { id: "F1x".into(), file: Some(file.clone()) };
+        let (mut app, _net) = canvas_c1(&url);
+        app.open_app_link(&link);
+        assert_eq!(app.status, super::FILE_ASKED);
+        // Something pressed meanwhile: it is given up, with its note.
+        press(&mut app, KeyCode::Char('k'), KeyModifiers::NONE);
+        assert_eq!(app.status, "");
+        super::handle_net(&mut app, answer());
+        assert!(app.canvas.is_none() && app.status.is_empty());
+        // The pointer moving is nothing.
+        app.open_app_link(&link);
+        super::handle_event(&mut app, crossterm::event::Event::FocusGained);
+        super::handle_net(&mut app, answer());
+        assert!(app.canvas.is_some() && app.status.is_empty());
     }
 
     #[tokio::test]

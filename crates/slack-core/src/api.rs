@@ -8,6 +8,7 @@ use anyhow::{Context, Result, anyhow};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::canvas::CanvasError;
 use crate::dnd::{Schedule, ScheduleDays, ScheduleEdit};
 use crate::session::{USER_AGENT, WorkspaceSession};
 use crate::types::*;
@@ -736,18 +737,18 @@ impl Client {
     }
 
     async fn canvas_blocks(&self, file: &File) -> Result<Vec<crate::canvas::Block>> {
-        anyhow::ensure!(file.is_canvas(), NotACanvas);
+        anyhow::ensure!(file.is_canvas(), CanvasError::NotACanvas);
         let html = self.canvas_request(file)?.send().await.map_err(reqwest::Error::without_url)?.error_for_status().map_err(reqwest::Error::without_url)?;
         // (A redirect away from Slack: not the canvas.)
-        anyhow::ensure!(is_slack_url(html.url(), "https"), "Slack sent something else than the canvas");
+        anyhow::ensure!(is_slack_url(html.url(), "https"), CanvasError::Unexpected);
         let html = read_capped(html, crate::canvas::MAX_BYTES).await?;
-        Ok(tokio::task::spawn_blocking(move || crate::canvas::parse(&String::from_utf8_lossy(&html))).await?)
+        Ok(tokio::task::spawn_blocking(move || crate::canvas::read(&String::from_utf8_lossy(&html))).await??)
     }
 
     /// The request for a canvas' content: from the address Slack gave for the file, on Slack's own https hosts only.
     fn canvas_request(&self, file: &File) -> Result<reqwest::RequestBuilder> {
         let url = file.url_private_download.as_deref().or(file.url_private.as_deref()).filter(|u| slack_https_url(u).is_some());
-        self.download_request(url.ok_or_else(|| anyhow!("Slack gave no address for its content"))?)
+        self.download_request(url.ok_or(CanvasError::NoAddress)?)
     }
 
     /// Upload a file to a conversation (new external upload flow). With `snippet_type` (a
@@ -968,14 +969,9 @@ fn upload_address(v: &Value) -> Result<reqwest::Url> {
     slack_https_url(url).ok_or_else(|| anyhow!("files.getUploadURLExternal: not a Slack address"))
 }
 
-/// The file asked for as a canvas is something else.
-#[derive(Debug, thiserror::Error)]
-#[error("it is not a canvas")]
-pub struct NotACanvas;
-
 /// The body of an answer, `cap` bytes at most: a longer one fails as soon as that is clear.
 async fn read_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>> {
-    let over = || anyhow!("it is too large to show here");
+    let over = || CanvasError::TooLarge.into();
     if resp.content_length().is_some_and(|n| n > cap as u64) {
         return Err(over());
     }
@@ -1264,7 +1260,7 @@ mod tests {
         let client = super::Client::new(crate::session::WorkspaceSession { url, ..Default::default() }).unwrap();
         let (file, blocks) = client.canvas("F1").await;
         assert_eq!(file.map(|f| f.title).as_deref(), Some("notes"));
-        assert!(blocks.unwrap_err().is::<super::NotACanvas>());
+        assert!(blocks.unwrap_err().is::<super::CanvasError>());
         assert_eq!(asked.recv().await.as_deref(), Some("files.info"));
     }
 

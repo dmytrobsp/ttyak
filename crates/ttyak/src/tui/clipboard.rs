@@ -16,6 +16,15 @@ pub enum Pasted {
     Nothing(&'static str),
 }
 
+/// How a text was copied, and what is said of it (`{how}`).
+const SYSTEM: &str = "clipboard";
+const TERMINAL: &str = "terminal clipboard (OSC 52)";
+pub const COPIED_CANVAS: &str = "copied the canvas to the {how}";
+pub const COPIED_SNIPPET: &str = "copied the snippet to the {how}";
+
+/// For `ctl locale-template`.
+pub const WORDS: &[&str] = &[SYSTEM, TERMINAL, COPIED_CANVAS, COPIED_SNIPPET];
+
 #[derive(Default)]
 pub struct Clipboard {
     /// Kept alive: on Linux the owning instance serves the contents to other apps.
@@ -41,13 +50,19 @@ impl Clipboard {
             match cb.set_text(text) {
                 Ok(()) => {
                     self.last = Some(text.to_string());
-                    return "clipboard";
+                    return SYSTEM;
                 }
                 Err(e) => tracing::warn!("clipboard copy failed: {e}"),
             }
         }
         osc52(text);
-        "terminal clipboard (OSC 52)"
+        TERMINAL
+    }
+
+    /// [`Clipboard::copy`], and `note` to show for it ([`COPIED_CANVAS`], …).
+    pub fn copy_saying(&mut self, text: &str, note: &str) -> String {
+        let how = self.copy(text);
+        super::i18n::tr(note).replace("{how}", &super::i18n::tr(how))
     }
 
     /// Read the clipboard for a paste: files first (a file manager offers their paths as text

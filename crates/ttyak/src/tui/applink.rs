@@ -388,10 +388,14 @@ pub fn canvas_link(here: &Here, id: &str) -> Option<AppLink> {
     Some(AppLink { team: Team::Id(team.clone()), target: Target::File { file: id.to_string(), canvas: true } })
 }
 
-/// Whether the author of the message `link` points to is worth asking Slack for: a link to a message whose own
-/// message's link preview does not name them already (`here.message`: the message the link is in).
-pub fn wants_author(link: &AppLink, here: &Here) -> bool {
-    matches!(link.target, Target::Message { .. }) && preview_author(here, link).is_none()
+/// Whether what `link` is shown as is worth asking Slack for: the author of a message whose link preview in the link's
+/// own message (`here.message`) does not name them already, the title of a canvas that is not known.
+pub fn wants_name(link: &AppLink, here: &Here) -> bool {
+    match &link.target {
+        Target::Message { .. } => preview_author(here, link).is_none(),
+        Target::File { file, canvas: true } => canvas_title(here, file).is_none(),
+        _ => false,
+    }
 }
 
 /// The author's own words for a link, `label`, unless it is only the address again (Slack's label for a pasted link;
@@ -853,10 +857,10 @@ mod tests {
         let url = "https://acme.slack.com/archives/C1/p1729440000000500";
         let link = parse(url).unwrap();
         let mut m = Message { ts: "9.0".into(), text: format!("<{url}>"), ..Default::default() };
-        assert!(wants_author(&link, &here.of(&m)), "no preview: asked for");
+        assert!(wants_name(&link, &here.of(&m)), "no preview: asked for");
         m.attachments = vec![serde_json::json!({"from_url": url, "author_name": "Bob", "is_msg_unfurl": true})];
-        assert!(!wants_author(&link, &here.of(&m)), "the preview names the author");
-        assert!(!wants_author(&parse("https://acme.slack.com/archives/C1").unwrap(), &here), "a conversation has no author");
+        assert!(!wants_name(&link, &here.of(&m)), "the preview names the author");
+        assert!(!wants_name(&parse("https://acme.slack.com/archives/C1").unwrap(), &here), "a conversation has no author");
     }
 
     #[test]

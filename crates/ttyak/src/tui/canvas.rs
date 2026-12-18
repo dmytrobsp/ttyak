@@ -26,13 +26,16 @@ const USE_BROWSER: &str = "{key} opens it in the browser";
 const GONE: &str = "it was deleted, or you can't see it";
 const NO_ACCESS: &str = "you can't see it";
 const NOT_A_CANVAS: &str = "it is not a canvas";
+const TOO_LARGE: &str = "it is too large to show here";
+const NO_ADDRESS: &str = "Slack gave no address for its content";
+const UNEXPECTED: &str = "Slack sent something else than the canvas";
 /// What stands for something in a canvas that is not drawn.
 const PICTURE: &str = "picture";
 const EMBEDDED: &str = "embedded file";
 const CUT: &str = "the canvas goes on: it is too long to show whole here";
 
 /// The reader's words, for `ctl locale-template`.
-pub const WORDS: &[&str] = &[LOADING, FAILED, USE_BROWSER, GONE, NO_ACCESS, NOT_A_CANVAS, PICTURE, EMBEDDED, CUT];
+pub const WORDS: &[&str] = &[LOADING, FAILED, USE_BROWSER, GONE, NO_ACCESS, NOT_A_CANVAS, TOO_LARGE, NO_ADDRESS, UNEXPECTED, PICTURE, EMBEDDED, CUT];
 
 /// The narrowest a canvas is laid out (a narrower window cuts its lines).
 const MIN_WIDTH: usize = 24;
@@ -81,8 +84,11 @@ pub fn why(e: &anyhow::Error) -> String {
     match code {
         Some("file_not_found" | "file_deleted" | "files_not_found") => tr(GONE).into_owned(),
         Some("access_denied" | "not_visible" | "no_permission" | "not_allowed") => tr(NO_ACCESS).into_owned(),
-        _ if e.is::<slack_core::api::NotACanvas>() => tr(NOT_A_CANVAS).into_owned(),
-        _ => format!("{e:#}"),
+        _ => match e.downcast_ref::<canvas::CanvasError>() {
+            // (Its words are those above.)
+            Some(e) => tr(&e.to_string()).into_owned(),
+            None => format!("{e:#}"),
+        },
     }
 }
 
@@ -261,12 +267,13 @@ impl Laid {
                     self.add(shaded.by_ref().take(count).collect(), vec![]);
                 }
             }
-            Block::Item { indent, marker, text } => {
+            Block::Item { indent, marker, quoted, text } => {
                 let pad = " ".repeat((*indent as usize * 2).min(width / 3));
                 let sign = marker.sign();
                 let hang = " ".repeat(pad.width() + if sign.is_empty() { 2 } else { sign.width() + 1 });
                 let first = if sign.is_empty() { hang.clone() } else { format!("{pad}{sign} ") };
-                let (lines, links) = wrapped(here, text, Style::default(), width, vec![Span::raw(first)], vec![Span::raw(hang)]);
+                let prefix = |s: String| if *quoted { vec![Span::styled("▎ ", Style::default().fg(p.quote_bar)), Span::raw(s)] } else { vec![Span::raw(s)] };
+                let (lines, links) = wrapped(here, text, Style::default(), width, prefix(first), prefix(hang));
                 self.add(lines, links);
             }
             Block::Rule => self.add(vec![Line::styled("─".repeat(width), dim)], vec![]),
@@ -294,7 +301,13 @@ impl Laid {
             // More columns than the window has room for: the cells of a row one after another.
             for (n, row) in rows.iter().enumerate() {
                 let between = [Inline::Text { text: BETWEEN.into(), style: Default::default() }];
-                let items: Vec<Inline> = row.join(&between[..]);
+                // (In one piece: a line break in a cell is a space.)
+                let mut items: Vec<Inline> = row.join(&between[..]);
+                for i in &mut items {
+                    if let Inline::Text { text, .. } = i {
+                        *text = text.replace('\n', " ");
+                    }
+                }
                 let (lines, links) = wrapped(here, &items, base(n), width, vec![], vec![]);
                 self.add(lines, links);
             }
@@ -538,6 +551,27 @@ mod tests {
     }
 
     #[test]
+    fn a_table_too_wide_for_its_window_keeps_a_row_in_one_piece() {
+        let html = "<table><tr><th>Who</th><th>What</th><th>When</th><th>Where</th></tr><tr><td><p>Team one</p><p>Team two</p></td><td>The queue grows</td><td>in winter</td><td>everywhere</td></tr></table>";
+        assert_eq!(shown(html, 34, 12), [" Who │ What │ When │ Where", " Team one Team two │ The queue", " grows │ in winter │ everywhere"]);
+    }
+
+    #[test]
+    fn a_list_in_a_quote_keeps_its_bar() {
+        assert_eq!(shown("<blockquote><ul><li>one that wraps onto a second row</li></ul></blockquote><ul><li><blockquote>said</blockquote></li></ul>", 30, 10), [" ▎ • one that wraps onto a", " ▎   second row", " ▎ • said"]);
+    }
+
+    #[test]
+    fn every_reason_goes_through_tr() {
+        for e in canvas::CanvasError::ALL {
+            assert!(WORDS.contains(&e.to_string().as_str()), "{e}");
+        }
+        for w in ["copied the canvas to the {how}", "copied the snippet to the {how}", "clipboard"] {
+            assert!(crate::tui::i18n::template().contains(&format!("\"{w}\" = ")), "{w}");
+        }
+    }
+
+    #[test]
     fn people_channels_and_emoji_by_name() {
         let mut ws = Workspace::default();
         let html = "<p><control><a>@U2EXAMPLE</a></control> in <control><a>#C1EXAMPLE</a></control> <control><img alt=\"tada\" data-is-slack>:tada:</img></control> <control><img alt=\"piggy\" data-is-slack>:piggy:</img></control></p>";
@@ -612,7 +646,7 @@ mod tests {
         let api = |error: &str| why(&anyhow::Error::from(slack_core::api::ApiError { method: "files.info".into(), error: error.into() }));
         assert_eq!((api("file_not_found"), api("file_deleted"), api("access_denied")), (GONE.into(), GONE.into(), NO_ACCESS.into()));
         assert_eq!(api("novel_error"), "files.info: novel_error");
-        assert_eq!(why(&slack_core::api::NotACanvas.into()), NOT_A_CANVAS);
+        assert_eq!(why(&canvas::CanvasError::NotACanvas.into()), NOT_A_CANVAS);
         assert_eq!(why(&anyhow::anyhow!("connection refused")), "connection refused");
     }
 

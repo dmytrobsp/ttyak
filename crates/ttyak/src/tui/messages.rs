@@ -560,14 +560,9 @@ impl MessagePane {
         self.rows.get((row - inner.y) as usize).cloned().flatten()
     }
 
-    /// The links to messages drawn now whose author is worth asking for (their message's preview does not name them).
-    pub fn authors_wanted(&self) -> impl Iterator<Item = &AppLink> {
+    /// The links drawn now that Slack is worth asking about ([`wants_name`](super::applink::wants_name)).
+    pub fn names_wanted(&self) -> impl Iterator<Item = &AppLink> {
         self.links.iter().filter(|l| l.3).filter_map(|(_, _, app, _)| app.as_ref())
-    }
-
-    /// The links into the profile's workspaces drawn now.
-    pub fn app_links(&self) -> impl Iterator<Item = &AppLink> {
-        self.links.iter().filter_map(|(_, _, app, _)| app.as_ref())
     }
 
     #[cfg(test)]
@@ -927,7 +922,7 @@ impl MessagePane {
             let x = inner.x + spot.col;
             let width = spot.width.min(inner.right().saturating_sub(x));
             hyperlink(f.buffer_mut(), x, y, width, &spot.url);
-            self.links.push((Rect { x, y, width, height: 1 }, spot.url.clone(), spot.app.clone(), spot.wants_author));
+            self.links.push((Rect { x, y, width, height: 1 }, spot.url.clone(), spot.app.clone(), spot.wants_name));
         }
         for spot in l.pills.iter().filter(|s| (start..end).contains(&s.line)) {
             let (x, y) = (inner.x + spot.col, inner.y + (pad + spot.line - start) as u16);
@@ -1237,8 +1232,8 @@ pub struct LinkSpot {
     pub width: u16,
     pub url: String,
     pub app: Option<AppLink>,
-    /// A link to a message whose author is worth asking for.
-    pub wants_author: bool,
+    /// What it is shown as is worth asking Slack for.
+    pub wants_name: bool,
 }
 
 /// The row of a canvas attached to a message (its name is clicked as a link), with the link it is, from the row's start.
@@ -1252,7 +1247,7 @@ fn canvas_row(here: &Here, file: &File) -> (Line<'static>, LinkSpot) {
     ]);
     let width = (line.spans[0].width() + line.spans[1].width()) as u16;
     let url = super::applink::canvas_address(here, &file.id, file.permalink.as_deref().unwrap_or_default());
-    (line, LinkSpot { line: 0, col: 0, width, url, app: super::applink::canvas_link(here, &file.id), wants_author: false })
+    (line, LinkSpot { line: 0, col: 0, width, url, app: super::applink::canvas_link(here, &file.id), wants_name: false })
 }
 
 /// Where `links` ((address, the text shown, where it goes in ttyak) each, in the order drawn) are in the `lines` drawn
@@ -1269,7 +1264,7 @@ pub fn link_pieces<'a>(links: Vec<(String, String, Option<AppLink>)>, lines: imp
             let width = unicode_width::UnicodeWidthStr::width(span.content.as_ref()) as u16;
             if link_fg.contains(&span.style.fg) && span.style.add_modifier.contains(Modifier::UNDERLINED) && letters(&span.content) > 0 {
                 let Some((url, app, left)) = links.peek_mut() else { return out };
-                out.push(LinkSpot { line, col, width, url: url.clone(), app: app.clone(), wants_author: false });
+                out.push(LinkSpot { line, col, width, url: url.clone(), app: app.clone(), wants_name: false });
                 *left = left.saturating_sub(letters(&span.content));
                 if *left == 0 {
                     links.next();
@@ -1302,19 +1297,19 @@ pub fn link_spots<M: std::borrow::Borrow<Message>>(here: &Here, messages: &[M], 
                     links.extend(text::links_shown(&here, &format::from_mrkdwn(detail)));
                 }
             }
-            let wants = |app: &Option<AppLink>| app.as_ref().is_some_and(|a| super::applink::wants_author(a, &here));
+            let wants = |app: &Option<AppLink>| app.as_ref().is_some_and(|a| super::applink::wants_name(a, &here));
             // Its canvas files' rows first, by what they say: with the text cut above them, a hidden link must not be taken
             // for one.
             let rows: Vec<(Line, LinkSpot)> = m.files.iter().filter(|f| f.is_canvas()).map(|f| canvas_row(&here, f)).collect();
             let (files, text): (Vec<_>, Vec<_>) = lines[n..end].iter().enumerate().partition(|(_, l)| rows.iter().any(|(row, _)| l.spans.ends_with(&row.spans)));
             for mut spot in link_pieces(links, text) {
-                (spot.line, spot.wants_author) = (spot.line + n, wants(&spot.app));
+                (spot.line, spot.wants_name) = (spot.line + n, wants(&spot.app));
                 out.push(spot);
             }
             for (k, line) in files {
                 if let Some((row, spot)) = rows.iter().find(|(row, _)| line.spans.ends_with(&row.spans)) {
                     let before = line.width().saturating_sub(row.width()) as u16;
-                    out.push(LinkSpot { line: n + k, col: before, ..spot.clone() });
+                    out.push(LinkSpot { line: n + k, col: before, wants_name: wants(&spot.app), ..spot.clone() });
                 }
             }
         }
@@ -1496,7 +1491,7 @@ pub fn build_shown(here: &Here, shown: &[&Message], from: usize, to: usize, widt
                 owners.resize(out.len(), None);
             }
             let color = m.user.as_deref().map(text::user_color).unwrap_or(super::theme::p().dim);
-            let mut header = vec![Span::styled(ws.author(m), Style::default().fg(color).add_modifier(Modifier::BOLD))];
+            let mut header = vec![Span::styled(text::without_cells(ws, &ws.author(m)), Style::default().fg(color).add_modifier(Modifier::BOLD))];
             // The person's status emoji (a custom one's picture goes over its cells, below).
             if let Some(status) = m.user.as_deref().and_then(|u| text::status_span(ws, u, now)) {
                 header.push(Span::raw(format!(" {status}")));
@@ -1583,7 +1578,7 @@ pub fn message_body(here: &Here, m: &Message, width: usize, summary: bool, thumb
         let title = att["title"].as_str().or_else(|| att["fallback"].as_str().filter(|_| detail.is_empty())).unwrap_or("");
         let bar = Span::styled("▍ ", Style::default().fg(attachment_color(att).unwrap_or(super::theme::p().quote_bar)));
         if !title.is_empty() {
-            out.extend(text::wrap(vec![Span::styled(format::unescape(title), Style::default().add_modifier(Modifier::BOLD))], width, vec![bar.clone()], vec![bar.clone()]));
+            out.extend(text::wrap(vec![Span::styled(text::without_cells(ws, &format::unescape(title)), Style::default().add_modifier(Modifier::BOLD))], width, vec![bar.clone()], vec![bar.clone()]));
         }
         if !detail.is_empty() {
             let doc = format::from_mrkdwn(detail);
@@ -1624,7 +1619,7 @@ pub fn message_body(here: &Here, m: &Message, width: usize, summary: bool, thumb
         let name = if file.title.is_empty() { &file.name } else { &file.title };
         out.push(Line::from(vec![
             Span::raw(icon),
-            Span::styled(name.clone(), Style::default().fg(super::theme::p().link)),
+            Span::styled(text::without_cells(ws, name), Style::default().fg(super::theme::p().link)),
             Span::styled(format!("  {}", text::human_size(file.size)), Style::default().fg(super::theme::p().dim)),
         ]));
         if file.is_snippet() {
@@ -3718,12 +3713,12 @@ mod tests {
         let mut pane = MessagePane::default();
         terminal.draw(|f| pane.draw(f, f.area(), &here, "t", Some(&t), true, &media)).unwrap();
         assert_eq!(pane.app_links_drawn(), 2, "both drawn");
-        let mut wanted: Vec<_> = pane.authors_wanted().cloned().collect();
+        let mut wanted: Vec<_> = pane.names_wanted().cloned().collect();
         wanted.dedup();
         assert_eq!(wanted, [crate::tui::applink::parse(bare).unwrap()], "the previewed link names its author already");
         // Hidden (the thread or the huddle view in its place, or the thread closed): nothing of it is drawn any more.
         pane.hide();
-        assert_eq!(pane.authors_wanted().count(), 0);
+        assert_eq!(pane.names_wanted().count(), 0);
         assert_eq!(pane.app_links_drawn(), 0);
         assert_eq!(pane.area, Rect::default());
     }

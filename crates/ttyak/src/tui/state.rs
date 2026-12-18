@@ -569,7 +569,9 @@ impl Workspace {
     /// lines that show it are built again.
     pub fn canvas_titled(&mut self, id: &str, result: Result<Option<String>, ()>, now: std::time::Instant) {
         self.canvases.finish(id, result, now);
-        self.look += 1;
+        if self.canvases.get(id).is_some() {
+            self.look += 1;
+        }
     }
 
     /// Person `u` came (`users.info`, `user_change`, `team_join`): known from now on, in the name index too (no

@@ -42,13 +42,17 @@ fn text(s: &str, style: Style) -> Inline {
     Inline::Text { text: s.to_string(), style }
 }
 
-/// Another person's text as it can be drawn: without control characters, the characters that reorder text and the
-/// invisible ones; a line break or a tab is a space.
+/// The character the terminal draws pictures with (kitty's placeholder): never text.
+pub const PICTURE_CELL: char = '\u{10EEEE}';
+
+/// Another person's text as it can be drawn: without control characters, the characters that reorder text, the
+/// invisible ones and [`PICTURE_CELL`]; a line break or a tab is a space.
 pub fn printable(s: &str) -> String {
     s.chars()
         .filter_map(|c| match c {
             '\n' | '\t' | '\u{2028}' | '\u{2029}' => Some(' '),
             '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{200B}' | '\u{2060}' | '\u{FEFF}' => None,
+            PICTURE_CELL => None,
             c if c.is_control() => None,
             c => Some(c),
         })
@@ -72,6 +76,18 @@ fn style_of(v: &Value) -> Style {
     }
 }
 
+/// An element of a kind not known here (or a known one without what it should have): what it says for itself.
+fn unknown(el: &Value) -> Inline {
+    let s = |k: &str| el[k].as_str().filter(|v| !v.is_empty());
+    match (s("text"), s("url")) {
+        (None, Some(url)) => Inline::Link { url: unescape(url), label: None, style: style_of(el) },
+        (said, _) => match said.or(s("name")).or(s("fallback")) {
+            Some(said) => text(said, style_of(el)),
+            None => Inline::Unknown(s("type").unwrap_or("?").to_string()),
+        },
+    }
+}
+
 fn rich_inlines(elements: &Value) -> Vec<Inline> {
     let mut out = Vec::new();
     for el in elements.as_array().into_iter().flatten() {
@@ -91,11 +107,7 @@ fn rich_inlines(elements: &Value) -> Vec<Inline> {
             "canvas" if has("file_id") => out.push(Inline::Canvas { id: s("file_id").unwrap_or_default(), url: unescape(el["url"].as_str().unwrap_or("")) }),
             // A link to a message (its `text`: the author's words, or the address again).
             "message_mention" if has("url") => out.push(Inline::Link { url: unescape(el["url"].as_str().unwrap_or("")), label: s("text").filter(|t| !t.is_empty()), style: style_of(el) }),
-            kind => out.push(match ["text", "url", "name", "fallback"].into_iter().find(|k| has(k)) {
-                Some("url") => Inline::Link { url: unescape(el["url"].as_str().unwrap_or("")), label: None, style: style_of(el) },
-                Some(k) => text(el[k].as_str().unwrap_or(""), style_of(el)),
-                None => Inline::Unknown(if kind.is_empty() { "?" } else { kind }.to_string()),
-            }),
+            _ => out.push(unknown(el)),
         }
     }
     out
@@ -138,7 +150,7 @@ pub fn from_rich_text(blocks: &[Value]) -> Option<Vec<Block>> {
                     });
                 }
                 _ if el["elements"].is_array() => out.push(Block::Paragraph(rich_inlines(&el["elements"]))),
-                _ => {}
+                _ => out.push(Block::Paragraph(vec![unknown(el)])),
             }
         }
     }
@@ -618,6 +630,13 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_part_without_elements_shows_what_it_has() {
+        let part = |p: Value| from_rich_text(&[serde_json::json!({"type": "rich_text", "elements": [p]})]).unwrap();
+        assert_eq!(part(serde_json::json!({"type": "rich_text_novelty", "fallback": "instead"})), [Block::Paragraph(vec![text("instead", Style::default())])]);
+        assert_eq!(part(serde_json::json!({"type": "rich_text_novelty"})), [Block::Paragraph(vec![Inline::Unknown("rich_text_novelty".into())])]);
+    }
+
+    #[test]
     fn a_code_block_keeps_every_element() {
         let blocks = [serde_json::json!({"type": "rich_text", "elements": [{"type": "rich_text_preformatted", "elements": [
             {"type": "text", "text": "a "}, {"type": "canvas", "file_id": "F1", "url": "https://acme.slack.com/docs/T1/F1"}, {"type": "text", "text": " "},
@@ -686,6 +705,7 @@ mod tests {
     fn printable_text() {
         assert_eq!(printable("a\u{1b}[31mb\u{202e}c\u{2066}d\u{0}\u{9b}\u{200b}"), "a[31mbcd");
         assert_eq!(printable("one\ntwo\tthree\u{2028}four"), "one two three four", "breaks are spaces");
+        assert_eq!(printable("a\u{10eeee}\u{305}b\u{e0a0}"), "a\u{305}b\u{e0a0}", "what pictures are drawn with; an icon font's stays");
         assert_eq!(printable("👨\u{200d}💻 é"), "👨\u{200d}💻 é", "an emoji's joiner stays");
     }
 }

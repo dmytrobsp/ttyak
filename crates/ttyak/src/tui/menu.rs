@@ -92,9 +92,16 @@ pub struct Offers {
     pub reply: bool,
 }
 
+/// There is something to copy: text, or what only the blocks hold (a canvas).
+fn has_text(m: &slack_core::types::Message) -> bool {
+    use slack_core::format::{self, Inline};
+    let said = |i: &Inline| if let Inline::Text { text, .. } = i { text.clone() } else { "x".into() };
+    !m.text.trim().is_empty() || format::from_rich_text(&m.blocks).is_some_and(|b| !format::plain_text(&b, &said).trim().is_empty())
+}
+
 impl Offers {
     pub fn of(m: &slack_core::types::Message, self_id: &str) -> Offers {
-        Offers { own: m.user.as_deref() == Some(self_id), open: !super::open::things(m, None).is_empty(), save: !m.files.is_empty(), text: !m.text.trim().is_empty(), reply: m.is_reply() }
+        Offers { own: m.user.as_deref() == Some(self_id), open: !super::open::things(m, None).is_empty(), save: !m.files.is_empty(), text: has_text(m), reply: m.is_reply() }
     }
 
     /// Whether a messages action makes sense on the message (edit / delete yours, open, save
@@ -263,6 +270,14 @@ impl Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_that_is_only_a_canvas_can_be_copied() {
+        let with = |elements: serde_json::Value| slack_core::types::Message { blocks: vec![serde_json::json!({"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": elements}]})], ..Default::default() };
+        assert!(Offers::of(&with(serde_json::json!([{"type": "canvas", "file_id": "F1"}])), "U1").text);
+        assert!(!Offers::of(&with(serde_json::json!([{"type": "text", "text": " "}])), "U1").text);
+        assert!(!Offers::of(&slack_core::types::Message::default(), "U1").text);
+    }
 
     /// A message shown at `shown`.
     fn at(shown: Shown) -> MessageTarget {

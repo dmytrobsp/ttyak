@@ -38,8 +38,8 @@ pub enum Block {
     /// A line of a quote or a callout.
     Quote(Vec<Inline>),
     Code(String),
-    /// A list's item, `indent` levels in.
-    Item { indent: u8, marker: Marker, text: Vec<Inline> },
+    /// A list's item, `indent` levels in; `quoted`: in a quote, or with one in it.
+    Item { indent: u8, marker: Marker, quoted: bool, text: Vec<Inline> },
     Rule,
     /// `header`: the first row is one.
     Table { header: bool, rows: Vec<Vec<Vec<Inline>>> },
@@ -69,6 +69,29 @@ impl Marker {
             Marker::None => String::new(),
         }
     }
+}
+
+/// Why a canvas can't be read, when it is not Slack's refusal or the network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CanvasError {
+    #[error("it is not a canvas")]
+    NotACanvas,
+    #[error("it is too large to show here")]
+    TooLarge,
+    #[error("Slack gave no address for its content")]
+    NoAddress,
+    #[error("Slack sent something else than the canvas")]
+    Unexpected,
+}
+
+impl CanvasError {
+    pub const ALL: [CanvasError; 4] = [CanvasError::NotACanvas, CanvasError::TooLarge, CanvasError::NoAddress, CanvasError::Unexpected];
+}
+
+/// The blocks of what a canvas' address answered, when it is a canvas.
+pub fn read(html: &str) -> Result<Vec<Block>, CanvasError> {
+    // (A sign-in page, say, is none.)
+    if html.contains("quip-canvas-content") { Ok(parse(html)) } else { Err(CanvasError::Unexpected) }
 }
 
 /// The blocks of a canvas' HTML, in order.
@@ -108,7 +131,10 @@ pub fn plain_text(blocks: &[Block], name_of: &dyn Fn(&Inline) -> String) -> Stri
         Block::Heading { text, .. } | Block::Paragraph(text) => inline(text),
         Block::Quote(text) => format!("> {}", inline(text)).trim_end().to_string(),
         Block::Code(code) => code.clone(),
-        Block::Item { indent, marker, text } => format!("{}{} {}", "  ".repeat(*indent as usize), marker.sign(), inline(text)),
+        Block::Item { indent, marker, quoted, text } => {
+            let sign = if *marker == Marker::None { " ".into() } else { marker.sign() };
+            format!("{}{}{sign} {}", if *quoted { "> " } else { "" }, "  ".repeat(*indent as usize), inline(text))
+        }
         Block::Rule => "---".into(),
         Block::Table { rows, .. } => rows.iter().map(row).collect::<Vec<_>>().join("\n"),
         Block::Embed { picture, name } if name.is_empty() => if *picture { "[picture]" } else { "[file]" }.into(),
@@ -389,11 +415,11 @@ fn add(line: &mut Vec<Inline>, piece: Inline) -> bool {
     false
 }
 
-/// `@U…` / `#C…`, as a mention is written.
+/// `@U…`, `@S…` or `#C…`, as a mention is written.
 fn mention(text: &str) -> Option<Inline> {
     let id = |rest: &str, kinds: &[char]| (rest.len() > 2 && rest.starts_with(kinds) && rest.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())).then(|| rest.to_string());
     match text.strip_prefix('@') {
-        Some(rest) => id(rest, &['U', 'W']).map(|id| Inline::User { id }),
+        Some(rest) => id(rest, &['U', 'W']).map(|id| Inline::User { id }).or_else(|| id(rest, &['S']).map(|id| Inline::Usergroup { id, handle: None })),
         None => id(text.strip_prefix('#')?, &['C', 'G', 'D']).map(|id| Inline::Channel { id, name: None }),
     }
 }
@@ -480,6 +506,23 @@ impl Parser {
         }
     }
 
+    /// How deep in lists the line is.
+    fn indent(&self) -> u8 {
+        self.stack.iter().filter(|o| matches!(o.tag, Tag::List(_))).count().saturating_sub(1) as u8
+    }
+
+    /// An item whose first content is not text (code, a picture): its marker, before that.
+    fn begin_item(&mut self) {
+        if self.table.is_some() {
+            return;
+        }
+        let marker = self.stack.iter_mut().rev().find_map(|o| if let Tag::Item(marker) = &mut o.tag { Some(marker.take()) } else { None });
+        if let Some(marker) = marker.flatten() {
+            let (indent, quoted) = (self.indent(), self.within(&Tag::Quote));
+            self.emit(Block::Item { indent, marker, quoted, text: vec![] });
+        }
+    }
+
     /// `text` as far as the limit goes, counted.
     fn charged(&mut self, mut text: String) -> String {
         let (mut left, mut half) = (LIMIT.saturating_sub(self.spent), false);
@@ -516,9 +559,16 @@ impl Parser {
         if line.is_empty() {
             return;
         }
-        let indent = self.stack.iter().filter(|o| matches!(o.tag, Tag::List(_))).count().saturating_sub(1) as u8;
-        // The innermost element that says what the line is.
-        let place = self.stack.iter_mut().rev().find(|o| matches!(o.tag, Tag::Item(_) | Tag::Heading(_) | Tag::Code | Tag::Quote)).map(|o| &mut o.tag);
+        // The innermost element that says what the line is (a quote in an item: the item, quoted).
+        let mut place = self.stack.iter().rposition(|o| matches!(o.tag, Tag::Item(_) | Tag::Heading(_) | Tag::Code | Tag::Quote));
+        if let Some(n) = place.filter(|&n| self.stack[n].tag == Tag::Quote) {
+            place = self.stack[..n].iter().rposition(|o| matches!(o.tag, Tag::Item(_))).or(place);
+        }
+        if place.is_some_and(|n| matches!(self.stack[n].tag, Tag::Heading(_) | Tag::Code)) {
+            self.begin_item();
+        }
+        let (indent, quoted) = (self.indent(), self.within(&Tag::Quote));
+        let place = place.map(|n| &mut self.stack[n].tag);
         if let Some(table) = self.table.as_mut() {
             if let Some(Tag::Item(marker)) = place {
                 if let Some(m) = marker.take() {
@@ -540,7 +590,7 @@ impl Parser {
             return;
         }
         let block = match place {
-            Some(Tag::Item(marker)) => Block::Item { indent, marker: marker.take().unwrap_or(Marker::None), text: line },
+            Some(Tag::Item(marker)) => Block::Item { indent, marker: marker.take().unwrap_or(Marker::None), quoted, text: line },
             Some(Tag::Heading(level)) => Block::Heading { level: *level, text: line },
             Some(Tag::Quote) => Block::Quote(line),
             Some(Tag::Code) => Block::Code(
@@ -572,6 +622,7 @@ impl Parser {
             "hr" => {
                 self.end_line();
                 if self.table.is_none() {
+                    self.begin_item();
                     self.emit(Block::Rule);
                 }
                 return;
@@ -592,6 +643,7 @@ impl Parser {
                     self.add(Inline::Text { text: format!("{} {name}", if picture { "🖼" } else { "📎" }), style: Style::default() });
                 } else {
                     self.end_line();
+                    self.begin_item();
                     self.emit(Block::Embed { picture, name });
                 }
             }
@@ -773,8 +825,8 @@ impl Parser {
                     }
                 }
                 Tag::Item(Some(marker)) if self.table.is_none() => {
-                    let indent = self.stack.iter().filter(|o| matches!(o.tag, Tag::List(_))).count().saturating_sub(1) as u8;
-                    self.emit(Block::Item { indent, marker, text: vec![] });
+                    let (indent, quoted) = (self.indent(), self.within(&Tag::Quote));
+                    self.emit(Block::Item { indent, marker, quoted, text: vec![] });
                 }
                 Tag::Cell => {
                     if let Some(table) = self.table.as_mut() {
@@ -831,7 +883,7 @@ mod tests {
     }
 
     fn item(indent: u8, marker: Marker, s: &str) -> Block {
-        Block::Item { indent, marker, text: vec![t(s)] }
+        Block::Item { indent, marker, quoted: false, text: vec![t(s)] }
     }
 
     fn link(url: &str, label: &str) -> Inline {
@@ -872,7 +924,7 @@ mod tests {
     fn lists() {
         use Marker::*;
         let got = parse("<div data-section-style='5' class=\"list\"><ul id='a'><li id='1' value='1'><span>one</span><br/></li>\n<li><span>two</span><br/></li>\n<ul><li><span>deeper</span><br/></li>\n</ul>\n<li><span></span><br/></li></ul>\n</div>");
-        assert_eq!(got, [item(0, Bullet, "one"), item(0, Bullet, "two"), item(1, Bullet, "deeper"), Block::Item { indent: 0, marker: Bullet, text: vec![] }]);
+        assert_eq!(got, [item(0, Bullet, "one"), item(0, Bullet, "two"), item(1, Bullet, "deeper"), Block::Item { indent: 0, marker: Bullet, quoted: false, text: vec![] }]);
         let got = parse("<div data-section-style='6'><ul><li value='1'>a</li><li>b</li><ul><li>b1</li><li>b2</li></ul><li>c</li><li value='7'>d</li><li>e</li></ul></div><div data-section-style=\"6\"><ul><li>again</li></ul></div>");
         assert_eq!(got, [item(0, Number(1), "a"), item(0, Number(2), "b"), item(1, Number(1), "b1"), item(1, Number(2), "b2"), item(0, Number(3), "c"), item(0, Number(7), "d"), item(0, Number(8), "e"), item(0, Number(1), "again")]);
         let got = parse("<div data-section-style='7'><ul><li class='checked' value='1'><span>done</span><br/></li><li><span>open</span><br/></li></ul></div>");
@@ -889,6 +941,37 @@ mod tests {
             got,
             [Block::Quote(vec![t("quoted")]), Block::Quote(vec![]), Block::Code(" fn main() {\n   say(\"hi <there>\");\n   }".into()), Block::Rule, Block::Quote(vec![t("called out")]), Block::Code("a\n  b".into()), p("after")]
         );
+    }
+
+    #[test]
+    fn lists_and_quotes_in_each_other() {
+        use Marker::*;
+        let quoted = |indent, marker, s: &str| Block::Item { indent, marker, quoted: true, text: vec![t(s)] };
+        let got = parse("<blockquote><p>why</p><ul><li>one</li><ul><li>deeper</li></ul></ul></blockquote><ul><li>plain</li></ul>");
+        assert_eq!(got, [Block::Quote(vec![t("why")]), quoted(0, Bullet, "one"), quoted(1, Bullet, "deeper"), item(0, Bullet, "plain")]);
+        let got = parse("<ul><li><blockquote><p>said</p><p>more</p></blockquote></li><li><pre>code</pre></li><li><img alt='pic'></li></ul>");
+        let empty = Block::Item { indent: 0, marker: Bullet, quoted: false, text: vec![] };
+        assert_eq!(got, [quoted(0, Bullet, "said"), quoted(0, None, "more"), empty.clone(), Block::Code("code".into()), empty, Block::Embed { picture: true, name: "pic".into() }]);
+        assert_eq!(plain_text(&got[..2], &|i| if let Inline::Text { text, .. } = i { text.clone() } else { String::new() }), "> • said\n>   more");
+    }
+
+    #[test]
+    fn a_user_group_is_a_mention() {
+        assert_eq!(parse("<p><control><a>@S0EXAMPLE</a></control></p>"), [Block::Paragraph(vec![Inline::Usergroup { id: "S0EXAMPLE".into(), handle: None }])]);
+    }
+
+    #[test]
+    fn what_slack_writes_is_a_canvas_and_other_pages_are_not() {
+        let samples = [include_str!("../tests/fixtures/canvas-1.html"), include_str!("../tests/fixtures/canvas-2.html")];
+        for html in samples {
+            let blocks = read(html).expect("a canvas");
+            assert_eq!(blocks[0], Block::Heading { level: 1, text: vec![t("Reader sample")] });
+            assert!(blocks.contains(&item(0, Marker::Task(true), "open task")) && blocks.contains(&item(0, Marker::Task(false), "second task")));
+        }
+        assert!(read("<div class=\"quip-canvas-content\"></div>").is_ok_and(|b| b.is_empty()), "an empty one");
+        for html in ["", "<html><body><h1>Sign in to your workspace</h1><form></form></body></html>"] {
+            assert_eq!(read(html), Err(CanvasError::Unexpected), "{html}");
+        }
     }
 
     #[test]

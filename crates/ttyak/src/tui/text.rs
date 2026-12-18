@@ -100,6 +100,13 @@ pub fn conversation_title(ws: &Workspace, id: &str, now: i64) -> String {
     }
 }
 
+/// Another person's text without what pictures are drawn with: the terminal's own character for it and the cells of
+/// custom emoji ([`emoji_cell`]).
+pub fn without_cells(ws: &Workspace, text: &str) -> String {
+    let cell = |c: char| c == format::PICTURE_CELL || (c as u32).checked_sub(EMOJI_CELL).is_some_and(|n| (n as usize) < ws.emoji_ids.len());
+    text.chars().filter(|c| !cell(*c)).collect()
+}
+
 /// Take the custom emoji placeholders out of `lines` (blanks in their place): where each
 /// picture goes, as (line, column, emoji name).
 pub fn emoji_cells(ws: &Workspace, lines: &mut [Line<'static>]) -> Vec<(usize, u16, String)> {
@@ -196,10 +203,10 @@ fn link_shown(here: &Here, url: &str, label: Option<&str>) -> (String, Option<Ap
     let own = label.and_then(|l| super::applink::own_words(url, l));
     if let Some(app) = super::applink::parse(url) {
         if let Some(shown) = super::applink::label(&app, here, own) {
-            return (format!("↪ {shown}"), Some(app));
+            return (without_cells(here.ws, &format!("↪ {shown}")), Some(app));
         }
     }
-    (super::applink::without_bidi(label.unwrap_or_else(|| url.trim_start_matches("mailto:"))), None)
+    (without_cells(here.ws, &super::applink::without_bidi(label.unwrap_or_else(|| url.trim_start_matches("mailto:")))), None)
 }
 
 /// The word for a canvas: in place of a title not known, and of a canvas file's size.
@@ -215,7 +222,7 @@ pub fn inline_spans(here: &Here, i: &Inline) -> Vec<Span<'static>> {
     let ws = here.ws;
     let mention = Style::default().fg(super::theme::p().mention).add_modifier(Modifier::BOLD);
     match i {
-        Inline::Text { text, style } => vec![Span::styled(text.clone(), text_style(*style))],
+        Inline::Text { text, style } => vec![Span::styled(without_cells(ws, text), text_style(*style))],
         Inline::User { id } => {
             let st = if *id == ws.self_id { mention.add_modifier(Modifier::REVERSED) } else { mention };
             vec![Span::styled(format!("@{}", ws.user_name(id)), st)]
@@ -376,7 +383,7 @@ pub fn render_blocks(here: &Here, blocks: &[Block], width: usize) -> Vec<Line<'s
             }
             Block::Code(code) => {
                 let st = Style::default().fg(super::theme::p().code_fg);
-                let rows: Vec<Line<'static>> = code.lines().flat_map(|line| wrap(vec![Span::styled(line.to_string(), st)], width.saturating_sub(2), vec![], vec![])).collect();
+                let rows: Vec<Line<'static>> = code.lines().flat_map(|line| wrap(vec![Span::styled(without_cells(here.ws, line), st)], width.saturating_sub(2), vec![], vec![])).collect();
                 out.extend(shaded(rows, width));
             }
             Block::List { ordered, indent, items } => {
@@ -498,6 +505,19 @@ mod tests {
         let links = links_shown(&here, &blocks);
         assert_eq!(links, [("https://acme.slack.com/docs/T1/F1".to_string(), "📋 The plan".to_string(), Some(AppLink { team: Team::Id("T1".into()), target: Target::File { file: "F1".into(), canvas: true } }))]);
         assert_eq!(super::super::applink::hover_note(&links[0].0, links[0].2.as_ref(), &here), "↪ opens canvas The plan in ttyak");
+    }
+
+    #[test]
+    fn a_message_cannot_hold_what_pictures_are_drawn_with() {
+        let mut ws = Workspace::default();
+        ws.emoji_ids = vec!["piggy".into(), "crab".into()];
+        // The pictures' own character, and the cells of the two numbered emoji; an icon font's stay.
+        let s = "a\u{10eeee}\u{f0000}\u{f0001}\u{f0002}\u{e0a0}b";
+        let want = "a\u{f0002}\u{e0a0}b";
+        let blocks = [Block::Paragraph(vec![Inline::Text { text: s.into(), style: Default::default() }]), Block::Paragraph(vec![Inline::Link { url: "https://x.y/".into(), label: Some(s.into()), style: Default::default() }]), Block::Code(s.into())];
+        let mut lines = render_blocks(&Here::alone(&ws), &blocks, 40);
+        assert!(emoji_cells(&ws, &mut lines).is_empty());
+        assert_eq!(plain(&lines).iter().map(|l| l.trim().to_string()).collect::<Vec<_>>(), [want, want, want]);
     }
 
     #[test]
