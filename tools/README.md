@@ -50,3 +50,5 @@ Web client bundles: `ttyak ctl get https://app.slack.com/client/<TEAM> client.ht
   `click '[data-qa=huddle_invite_window_with_preview_content_join_button]'`; leave with
   `click '[data-qa=huddle_toolbar__leave_button]'`. Close Chrome (CDP `Browser.close`) and delete the profile folder afterwards.
   NEVER click the screen-share button there: the fake UI flag auto-picks the real screen.
+  With `--headless=new` (nothing on the screen; used to make a sample canvas, 2026-12-18) give it a plain Chrome
+  `--user-agent`: with ttyak's own (the desktop app's) the web client waits for the desktop app and stays blank.

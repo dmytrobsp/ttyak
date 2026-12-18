@@ -3,42 +3,47 @@
 The current state, in short. This page is rewritten when things change, never appended to; keep it near 100 lines.
 What happened before is in [history/](history/README.md), the plans' ledgers and `git log`.
 
-Last rewritten: 2026-12-16 (0.14.0 released — the navigation rework — without macOS).
+Last rewritten: 2026-12-18 (0.14.1 released — canvases open in ttyak — without macOS).
 
 ## Latest release
 
+- **0.14.1**, released 2026-12-18: [release page](https://github.com/dmytrobsp/ttyak/releases/tag/v0.14.1), an urgent
+  fix (#100, its record in the issue; design [2026-12-18-canvases-design.md](superpowers/specs/2026-12-18-canvases-design.md)):
+  a canvas in a message shows with its title and opens in ttyak, read-only; links to messages and unknown elements no
+  longer vanish from the text; an edit keeps the message's links; the session goes only to Slack's own hosts.
 - **0.14.0**, released 2026-12-16: [release page](https://github.com/dmytrobsp/ttyak/releases/tag/v0.14.0), from
   milestone 0.14.0, the navigation rework (design
   [2026-12-15-navigation-design.md](superpowers/specs/2026-12-15-navigation-design.md), ledger
   [2026-12-15-milestone-0.14.0.md](superpowers/ledgers/2026-12-15-milestone-0.14.0.md) with the release's record and
   the retro).
-- What it brought: one shared viewport (`viewport.rs`) owns every view's position — eased 160 ms glides, never a
+- What 0.14.0 brought: one shared viewport (`viewport.rs`) owns every view's position — eased 160 ms glides, never a
   snap or a second correction; ↑/↓ read through long messages with a two-line peek; Shift+↑/↓ one line; PgUp/PgDn
   half a page; long messages and snippets collapsed, `z` to expand in place; Enter focuses a conversation's messages,
   typing only with `i`; readable dim text on a selected row in the `terminal` theme (#2, #49, #86, #87). Two settings:
   `smooth_scrolling`, `collapse_lines`.
-- **No macOS build in 0.13.0 or 0.14.0**: `packaging/held_back.json` holds macOS back at 0.12.3 — not built, the
+- **No macOS build since 0.12.3**: `packaging/held_back.json` holds macOS back at 0.12.3 — not built, the
   Homebrew tap at 0.12.3, install.sh and the site give 0.12.3 on a Mac
   ([#85](https://github.com/dmytrobsp/ttyak/issues/85), [RELEASING.md](RELEASING.md) step 1).
 - Before it: 0.13.0 (2026-12-15), 0.12.3 (2026-10-29), 0.12.2, 0.12.1 and 0.12.0 (October).
-- The wiki was published at the v0.14.0 tag; the README is the short front door, the
+- The wiki was published at the v0.14.1 tag; the README is the short front door, the
   [wiki](https://github.com/dmytrobsp/ttyak/wiki) is the manual.
-- The whole `cargo test` passed for 0.14.0: in CI on Linux and macOS, and on Windows in a throwaway Windows 11 clone
+- The whole `cargo test` passed for 0.14.1: in CI on Linux and macOS, and on Windows in a throwaway Windows 11 clone
   (CI does not run the Windows tests: #61; the recipe in
   [live-testing.md](agents/live-testing.md#the-whole-cargo-test-in-a-clone)).
 - How a release is made: [RELEASING.md](RELEASING.md).
 
 ## In flight
 
-- Nothing: milestone 0.14.0 is merged, released and closed (its retro is in its ledger).
+- Nothing is being built. Milestone [0.15.0](https://github.com/dmytrobsp/ttyak/milestone/7) is open with the rest of what
+  canvases do ([#101](https://github.com/dmytrobsp/ttyak/issues/101), `size:l`: a start sitting and a design first).
 
 ## Outside waits
 
 - **macOS builds** wait for the maintainer to accept Apple's agreement, and that waits on the sign-in: Apple does not
   send the account holder its two-factor code (2026-12-15) — [#85](https://github.com/dmytrobsp/ttyak/issues/85). Until
   then every release keeps macOS held back (`packaging/held_back.json`).
-- **Package registries** (winget, Chocolatey): the 0.13.0 and 0.14.0 submissions wait for review (winget's CLA
-  agreed 2026-12-16) — tracked in
+- **Package registries** (winget, Chocolatey): winget's 0.13.0, 0.14.0 and 0.14.1 submissions and Chocolatey's
+  0.14.1 wait for review (Chocolatey lists 0.14.0) — tracked in
   [#40](https://github.com/dmytrobsp/ttyak/issues/40), updated at each release.
 - **The AUR**: publishing waits for its sign-up to reopen — [#4](https://github.com/dmytrobsp/ttyak/issues/4).
 - **The Apple Developer ID certificate** expires 2027-11-22: renew it before then —
