@@ -697,17 +697,27 @@ impl Client {
 
     // ---- files -----------------------------------------------------------------------------
 
-    /// Download a private file URL (needs the session cookie + token).
+    /// Download a file (a picture, a custom emoji, a snippet…) over https.
     pub async fn download(&self, url: &str) -> Result<Vec<u8>> {
-        let resp = self
-            .http
-            .get(url)
-            .header(reqwest::header::COOKIE, self.session.cookie_header())
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", self.session.token))
-            .send()
-            .await?
-            .error_for_status()?;
+        let resp = self.download_request(url)?.send().await?.error_for_status()?;
         Ok(resp.bytes().await?.to_vec())
+    }
+
+    /// The request [`Client::download`] sends: with the session to Slack's own https hosts ([`slack_https_url`]), without
+    /// it to any other (custom emoji and avatars are on Slack's CDN, which needs none).
+    fn download_request(&self, url: &str) -> Result<reqwest::RequestBuilder> {
+        if let Some(own) = slack_https_url(url) {
+            return Ok(self
+                .http
+                .get(own)
+                .header(reqwest::header::COOKIE, self.session.cookie_header())
+                .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", self.session.token)));
+        }
+        let other = reqwest::Url::parse(url).map_err(|_| anyhow!("not a web address"))?;
+        // Debug builds only: the tests' server on this machine has no certificate.
+        let local = cfg!(debug_assertions) && other.scheme() == "http" && other.host_str() == Some("127.0.0.1");
+        anyhow::ensure!(other.scheme() == "https" || local, "not an https address");
+        Ok(self.http.get(other))
     }
 
     /// Upload a file to a conversation (new external upload flow). With `snippet_type` (a
@@ -1093,6 +1103,50 @@ mod tests {
         }
         assert!(super::flannel_answer(&serde_json::json!({"ok": true})).is_err(), "no url");
         assert_eq!(super::flannel_answer(&serde_json::json!({"url": "https://edgeapi.slack.com/cache/T0"})).unwrap().1, 0, "no ttl: not kept");
+    }
+
+    fn download_client() -> super::Client {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        super::Client::new(crate::session::WorkspaceSession { url: "https://acme.slack.com/".into(), token: "xoxc-T".into(), cookie_d: "xoxd-D".into(), ..Default::default() }).unwrap()
+    }
+
+    #[test]
+    fn a_download_from_slacks_own_hosts_carries_the_session() {
+        let client = download_client();
+        for url in ["https://files.slack.com/files-pri/T0-F0/x.png", "https://acme.slack.com/files/x", "https://files.slack-gov.com/x", "https://FILES.slack.com:443/x"] {
+            let req = client.download_request(url).unwrap().build().unwrap();
+            assert_eq!(req.headers()["authorization"], "Bearer xoxc-T", "{url}");
+            assert!(req.headers()["cookie"].to_str().unwrap().contains("xoxd-D"), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_download_from_another_host_carries_no_session() {
+        let client = download_client();
+        for url in [
+            "https://emoji.slack-edge.com/T1/piggy/1.png",
+            "https://example.org/x.png",
+            "https://files.slack.com.example.org/x",
+            "https://notslack.com/x",
+            "https://example.org\\.slack.com/x",
+            "https://files.slack.com@example.org/x",
+            "https://u:p@files.slack.com/x",
+            "https://files.slack.com:8443/x",
+        ] {
+            let req = client.download_request(url).unwrap().build().unwrap();
+            assert!(!req.headers().contains_key("cookie"), "{url}");
+            // (What stands before `@` is the address' own.)
+            let auth = req.headers().get("authorization").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
+            assert!(!auth.contains("Bearer") && !auth.contains("xoxc"), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_download_is_over_https() {
+        let client = download_client();
+        for url in ["http://files.slack.com/x", "http://example.org/x", "ftp://files.slack.com/x", "file:///x", "not a url", ""] {
+            assert!(client.download_request(url).is_err(), "{url}");
+        }
     }
 
     #[test]
