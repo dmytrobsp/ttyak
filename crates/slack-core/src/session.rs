@@ -404,9 +404,16 @@ fn web_client_within(connect: std::time::Duration, total: std::time::Duration) -
     crate::api::http_client(|| reqwest::Client::builder().user_agent(USER_AGENT).redirect(crate::api::redirect_policy()).connect_timeout(connect).timeout(total))
 }
 
-/// [`session_from_cookie`] with the client `http`.
+/// [`session_from_cookie`] with the client `http`. The address must be on one of Slack's own https hosts (what
+/// [`workspace_url`] makes of a typed name is).
 pub async fn session_from_cookie_with(http: &reqwest::Client, workspace_url: &str, cookie_d: &str) -> Result<WorkspaceSession> {
-    let base = workspace_url.trim_end_matches('/');
+    let url = crate::api::slack_https_url(workspace_url).ok_or_else(|| anyhow!("{workspace_url} is not a Slack address"))?;
+    session_at(http, url.as_str(), cookie_d).await
+}
+
+/// The session of the workspace at `base`.
+async fn session_at(http: &reqwest::Client, base: &str, cookie_d: &str) -> Result<WorkspaceSession> {
+    let base = base.trim_end_matches('/');
     let html = http
         .get(format!("{base}/customize/emoji"))
         .header(reqwest::header::COOKIE, format!("d={cookie_d}"))
@@ -431,13 +438,18 @@ pub async fn session_from_cookie_with(http: &reqwest::Client, workspace_url: &st
     Ok(WorkspaceSession {
         team_id: s("team_id"),
         team_name: s("team"),
-        url: s("url"),
+        url: address_of(&s("url"), base),
         user_id: s("user_id"),
         user_name: s("user"),
         token,
         cookie_d: cookie_d.to_string(),
         source: None,
     })
+}
+
+/// The workspace's address as `auth.test` `given` it, else the one asked at (`base`).
+fn address_of(given: &str, base: &str) -> String {
+    if crate::api::slack_https_url(given).is_some() { given.to_string() } else { format!("{}/", base.trim_end_matches('/')) }
 }
 
 /// A workspace a `d` cookie is signed in to, as Slack's sign-in page lists it.
@@ -570,9 +582,29 @@ mod tests {
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let http = web_client_within(std::time::Duration::from_millis(300), std::time::Duration::from_millis(300)).unwrap();
         let started = std::time::Instant::now();
-        let r = session_from_cookie_with(&http, &format!("http://{}/", silent.local_addr().unwrap()), "x").await;
+        let r = session_at(&http, &format!("http://{}/", silent.local_addr().unwrap()), "x").await;
         assert!(r.is_err());
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_goes_to_slacks_own_https_hosts() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = web_client_within(std::time::Duration::from_millis(300), std::time::Duration::from_millis(300)).unwrap();
+        for url in [format!("http://{}/", listener.local_addr().unwrap()), "https://acme.slack.com.example.invalid/".into(), "http://acme.slack.com.invalid/".into(), "acme".into()] {
+            let e = session_from_cookie_with(&http, &url, "x").await.unwrap_err();
+            assert!(e.to_string().contains("not a Slack address"), "{url}: {e:#}");
+        }
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept()).await.is_err(), "nothing was sent");
+    }
+
+    #[test]
+    fn the_session_s_address_is_the_one_slack_gives_when_it_is_slacks() {
+        assert_eq!(address_of("https://acme-corp.enterprise.slack.com/", "https://acme.slack.com"), "https://acme-corp.enterprise.slack.com/");
+        for other in ["https://example.org/", "http://acme.slack.com/", ""] {
+            assert_eq!(address_of(other, "https://acme.slack.com"), "https://acme.slack.com/", "{other:?}");
+        }
     }
 
     #[test]

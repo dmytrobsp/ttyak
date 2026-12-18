@@ -816,10 +816,10 @@ impl Client {
             params.push(("snippet_type", t.into()));
         }
         let v = self.call_raw("files.getUploadURLExternal", &params).await?;
-        let upload_url = v["upload_url"].as_str().ok_or_else(|| anyhow!("no upload_url"))?.to_string();
+        let upload_url = upload_address(&v)?;
         let file_id = v["file_id"].as_str().ok_or_else(|| anyhow!("no file_id"))?.to_string();
         self.http
-            .post(&upload_url)
+            .post(upload_url)
             .header(reqwest::header::COOKIE, self.session.cookie_header())
             .multipart(reqwest::multipart::Form::new().part("file", part))
             .send()
@@ -892,7 +892,10 @@ impl Client {
 
     /// `rtm.connect` → websocket URL for live events.
     pub async fn rtm_url(&self) -> Result<String> {
-        self.call_field("rtm.connect", "url", &[("batch_presence_aware", "1".into()), ("presence_sub", "true".into())]).await
+        let url: String = self.call_field("rtm.connect", "url", &[("batch_presence_aware", "1".into()), ("presence_sub", "true".into())]).await?;
+        // (The session goes along.)
+        anyhow::ensure!(slack_wss_url(&url).is_some(), "rtm.connect: not a Slack address");
+        Ok(url)
     }
 
     /// The websocket to open: with `gateway`, Slack's own gateway (`client.getWebSocketURL`), as the web client
@@ -956,6 +959,13 @@ fn read_chunks(file: tokio::fs::File, offset: u64, total: u64, progress: std::sy
             }
         }
     })
+}
+
+/// Where `files.getUploadURLExternal`'s answer `v` says to send a file: the session goes along, so one of Slack's own
+/// https hosts.
+fn upload_address(v: &Value) -> Result<reqwest::Url> {
+    let url = v["upload_url"].as_str().ok_or_else(|| anyhow!("no upload_url"))?;
+    slack_https_url(url).ok_or_else(|| anyhow!("files.getUploadURLExternal: not a Slack address"))
 }
 
 /// The file asked for as a canvas is something else.
@@ -1154,6 +1164,30 @@ mod tests {
         }
         assert!(super::flannel_answer(&serde_json::json!({"ok": true})).is_err(), "no url");
         assert_eq!(super::flannel_answer(&serde_json::json!({"url": "https://edgeapi.slack.com/cache/T0"})).unwrap().1, 0, "no ttl: not kept");
+    }
+
+    #[test]
+    fn a_file_is_sent_to_slacks_own_https_hosts() {
+        let to = |url: &str| super::upload_address(&serde_json::json!({"upload_url": url})).map(|u| u.to_string()).ok();
+        assert_eq!(to("https://files.slack.com/upload/v1/ABC").as_deref(), Some("https://files.slack.com/upload/v1/ABC"));
+        for url in ["https://example.org/upload", "http://files.slack.com/upload", "https://files.slack.com.example.org/x", "https://files.slack.com:8443/x", "x", ""] {
+            assert_eq!(to(url), None, "{url}");
+        }
+        assert!(super::upload_address(&serde_json::json!({})).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_legacy_websocket_is_slacks_own_wss_host() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        for (answer, ok) in [
+            (&[("rtm.connect", r#"{"ok":true,"url":"wss://wss-primary.slack.com/websocket/LEGACY"}"#)], true),
+            (&[("rtm.connect", r#"{"ok":true,"url":"wss://example.org/websocket/LEGACY"}"#)], false),
+            (&[("rtm.connect", r#"{"ok":true,"url":"ws://wss-primary.slack.com/websocket/LEGACY"}"#)], false),
+        ] {
+            let (url, _asked) = fake_slack(answer).await;
+            let client = super::Client::new(crate::session::WorkspaceSession { url, ..Default::default() }).unwrap();
+            assert_eq!(client.socket_url(false).await.is_ok(), ok, "{answer:?}");
+        }
     }
 
     fn download_client() -> super::Client {
