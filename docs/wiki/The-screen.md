@@ -70,8 +70,8 @@ ttyak fetches it as it is now and shows it in a window of its own, to read. Head
 and tables show as such, with people and channels by name; a table's cells wrap inside their columns, and columns
 stand one under the other. A picture or an embedded file in it is one dim line with its name. A click on a link opens
 it; `y` copies the canvas' text, `o` opens the canvas in the browser, Esc closes it ([Keys](Keys#in-dialogs)). When a
-canvas can't be read, the window says why. What ttyak can't do with canvases: [Not supported
-yet](Not-supported-yet#the-list).
+canvas can't be read, the window says why. An edit of your message keeps its canvases, as links. What ttyak can't do
+with canvases: [Not supported yet](Not-supported-yet#the-list).
 
 The open conversation and thread (and the Threads feed, by its timer) are marked read only while the terminal window
 has focus. What comes while it does not stays unread until you are back. This needs a terminal that reports focus

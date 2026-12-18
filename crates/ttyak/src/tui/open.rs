@@ -48,7 +48,17 @@ pub fn things(m: &Message, here: Option<&Here>) -> Vec<Thing> {
             add_link(&mut out, url, att["title"].as_str().map(|t| format::unescape(t)).filter(|t| !t.is_empty()), here);
         }
     }
-    out.extend(canvases.iter().cloned().map(Thing::Canvas));
+    // A canvas once: the link to it, the one in the text and the file are one thing.
+    let mut seen = canvases.clone();
+    out.retain(|t| match t {
+        Thing::Link { url, app: Some(_), .. } => applink::canvas_of(url).is_none_or(|id| {
+            let new = !seen.contains(&id);
+            seen.push(id);
+            new
+        }),
+        _ => true,
+    });
+    out.extend(canvases.into_iter().map(Thing::Canvas));
     let mut pictures = 0;
     for f in &m.files {
         if f.is_image() {
@@ -58,7 +68,7 @@ pub fn things(m: &Message, here: Option<&Here>) -> Vec<Thing> {
             out.push(Thing::Video(f.clone()));
         } else if f.is_snippet() {
             out.push(Thing::Snippet(f.clone()));
-        } else if f.is_canvas() && !canvases.contains(&f.id) {
+        } else if f.is_canvas() && !seen.contains(&f.id) {
             out.push(Thing::Canvas(f.id.clone()));
         }
     }

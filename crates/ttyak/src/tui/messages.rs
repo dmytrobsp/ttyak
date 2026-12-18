@@ -1556,6 +1556,8 @@ pub fn message_body(here: &Here, m: &Message, width: usize, summary: bool, thumb
     let mut out = Vec::new();
     let blocks = format::message_blocks(&m.text, &m.blocks);
     let mut body = text::render_blocks(&here, &blocks, width);
+    // What the text shows already is not shown again below it.
+    let canvases = text::canvases_shown(&here, &blocks);
     if m.edited.is_some() {
         let mark = Span::styled(" (edited)", Style::default().fg(super::theme::p().dim));
         match body.last_mut() {
@@ -1571,7 +1573,7 @@ pub fn message_body(here: &Here, m: &Message, width: usize, summary: bool, thumb
     }
     let text_from = out.len();
     out.extend(body);
-    for att in &m.attachments {
+    for att in m.attachments.iter().filter(|att| !super::applink::only_names_canvas(&here, att, &canvases)) {
         let detail = att["text"].as_str().unwrap_or("");
         // `fallback` is a plain-text copy for clients that cannot show the rest: only when there is
         // nothing else (no title, no text).
@@ -1613,6 +1615,9 @@ pub fn message_body(here: &Here, m: &Message, width: usize, summary: bool, thumb
             "📎 "
         };
         if file.is_canvas() {
+            if canvases.contains(&file.id) {
+                continue;
+            }
             out.push(canvas_row(&here, file).0);
             continue;
         }
@@ -3670,6 +3675,42 @@ mod tests {
         let owners = vec![Some("1.0".to_string()); lines.len()];
         let got = link_spots(&Here::alone(&ws), &[&m], &lines, &owners);
         assert_eq!(got.iter().map(|s| s.url.as_str()).collect::<Vec<_>>(), ["https://c.example/"], "{:?}", plain(&lines));
+    }
+
+    #[test]
+    fn a_canvas_in_the_text_shows_once() {
+        let ws = Workspace::default();
+        let workspaces = vec![("https://acme.slack.com/".to_string(), "T1".to_string())];
+        let names = vec!["acme".to_string()];
+        let here = Here { workspaces: &workspaces, names: &names, ..Here::alone(&ws) };
+        let url = "https://acme.slack.com/docs/T1/F1";
+        let file = |id: &str, title: &str| File { id: id.into(), title: title.into(), mode: "quip".into(), ..Default::default() };
+        let blocks = |el: serde_json::Value| vec![serde_json::json!({"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": [{"type": "text", "text": "read "}, el]}]})];
+        let chip = serde_json::json!({"type": "canvas", "file_id": "F1", "url": url});
+        let base = Message { blocks: blocks(chip), files: vec![file("F1", "Plan")], ..msg("1.0", "U1", "read F1") };
+        let rows = |here: &Here, m: &Message| plain(&message_body(here, m, 60, false, &|_, _| None).0);
+        let with = |atts: serde_json::Value| Message { attachments: atts.as_array().unwrap().clone(), ..base.clone() };
+        // The title alone, known by its address or by its words.
+        for att in [serde_json::json!({"title": "Plan", "title_link": url, "fallback": "Plan"}), serde_json::json!({"title": "Plan", "from_url": url}), serde_json::json!({"title": "Plan"}), serde_json::json!({"fallback": "Plan", "from_url": url})] {
+            assert_eq!(rows(&here, &with(serde_json::json!([att]))), ["read 📋 Plan"], "{att}");
+        }
+        assert_eq!(rows(&Here::alone(&ws), &base), ["read 📋 Plan"]);
+        // With more in it, or of something else: it stays.
+        assert_eq!(rows(&here, &with(serde_json::json!([{"title": "Plan", "title_link": url, "text": "its first words"}]))), ["read 📋 Plan", "▍ Plan", "▍ its first words"]);
+        assert_eq!(rows(&here, &with(serde_json::json!([{"title": "Other", "title_link": "https://x.y/"}]))), ["read 📋 Plan", "▍ Other"]);
+        // Another canvas attached has its row; so has one that is not in the text.
+        let m = Message { files: vec![file("F1", "Plan"), file("F2", "Second")], ..base.clone() };
+        assert_eq!(rows(&here, &m), ["read 📋 Plan", "📋 Second  Canvas"]);
+        let m = Message { blocks: vec![], ..base.clone() };
+        assert_eq!(rows(&here, &m), ["read F1", "📋 Plan  Canvas"]);
+        // A link to it in the text is it, too.
+        let m = Message { blocks: blocks(serde_json::json!({"type": "link", "url": url})), ..with(serde_json::json!([{"title": "Plan", "title_link": url}])) };
+        assert_eq!(rows(&here, &m), ["read ↪ canvas Plan"]);
+        // And what opens is one thing.
+        let m = with(serde_json::json!([{"title": "Plan", "title_link": url}]));
+        assert_eq!(crate::tui::open::things(&m, Some(&here)).len(), 1);
+        let m = Message { blocks: blocks(serde_json::json!({"type": "link", "url": url})), ..base };
+        assert_eq!(crate::tui::open::things(&m, Some(&here)).len(), 1);
     }
 
     #[test]

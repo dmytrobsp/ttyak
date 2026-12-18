@@ -371,6 +371,29 @@ pub fn canvas_title(here: &Here, id: &str) -> Option<String> {
     carried.or_else(|| here.ws.canvases.get(id).map(str::to_string))
 }
 
+/// The canvas an address leads to.
+pub fn canvas_of(url: &str) -> Option<String> {
+    match parse(url)?.target {
+        Target::File { file, canvas: true } => Some(file),
+        _ => None,
+    }
+}
+
+/// Whether attachment `att` says nothing but the title of one of `canvases`, which the message's text shows already.
+pub fn only_names_canvas(here: &Here, att: &serde_json::Value, canvases: &[String]) -> bool {
+    let s = |k: &str| att[k].as_str().filter(|v| !v.is_empty());
+    if canvases.is_empty() || s("text").is_some() {
+        return false;
+    }
+    let title = s("title").or(s("fallback")).and_then(|t| titled(&slack_core::format::unescape(t)));
+    let leads = |id: &String| ["title_link", "from_url", "original_url"].iter().any(|k| s(k).and_then(canvas_of).as_ref() == Some(id));
+    canvases.iter().any(|id| match (canvas_title(here, id), &title) {
+        (Some(known), Some(title)) => known == *title,
+        // (Its title is not known yet.)
+        _ => leads(id),
+    })
+}
+
 /// The address of canvas `id` for a browser: `given` (the element's own) when it is Slack's, else made from the
 /// workspace shown.
 pub fn canvas_address(here: &Here, id: &str, given: &str) -> String {
