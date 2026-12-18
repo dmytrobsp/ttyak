@@ -267,20 +267,23 @@ pub fn links_shown(here: &Here, blocks: &[Block]) -> Vec<(String, String, Option
     out
 }
 
-/// The canvases a document shows: put into it, or linked (in this profile's workspaces).
+/// The canvases a document shows, each once: put into it, or linked (in this profile's workspaces).
 pub fn canvases_shown(here: &Here, blocks: &[Block]) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     for b in blocks {
         let items: Vec<&Inline> = match b {
             Block::Paragraph(items) | Block::Quote(items) => items.iter().collect(),
             Block::List { items, .. } => items.iter().flatten().collect(),
             Block::Code(_) => continue,
         };
-        out.extend(items.into_iter().filter_map(|i| match i {
-            Inline::Canvas { id, .. } => Some(id.clone()),
-            Inline::Link { url, .. } => super::applink::canvas_of(url).filter(|_| inline_link(here, i).is_some_and(|(_, _, app)| app.is_some())),
-            _ => None,
-        }));
+        for i in items {
+            let id = match i {
+                Inline::Canvas { id, .. } => Some(id.clone()),
+                Inline::Link { url, .. } => super::applink::canvas_of(url).filter(|_| inline_link(here, i).is_some_and(|(_, _, app)| app.is_some())),
+                _ => None,
+            };
+            out.extend(id.filter(|id| !out.contains(id)));
+        }
     }
     out
 }

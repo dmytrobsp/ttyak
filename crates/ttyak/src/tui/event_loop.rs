@@ -15440,6 +15440,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn z_takes_the_row_of_a_cut_canvas_away_and_the_view_stays() {
+        let (url, _asked) = fake_slack(&[("files.info", CANVAS_FILE)]).await;
+        let (mut app, mut net) = canvas_c1(&url);
+        let mut messages: Vec<slack_core::types::Message> = (1..=80).map(|k| slack_core::types::Message { ts: top_ts(k), user: Some("U2".into()), text: format!("message number {k:03}"), ..Default::default() }).collect();
+        let mut elements: Vec<serde_json::Value> = (1..=20).map(|n| serde_json::json!({"type": "text", "text": format!("row {n:02}\n")})).collect();
+        elements.push(serde_json::json!({"type": "canvas", "file_id": "F1", "url": "https://acme.slack.com/docs/T0/F1"}));
+        messages[39].blocks = vec![serde_json::json!({"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": elements}]})];
+        app.ws.timelines.insert("C1".into(), super::super::state::Timeline { messages, loaded: true, ..Default::default() });
+        app.messages.select(Some(top_ts(40)));
+        assert!(said(&mut app, "more lines") && said(&mut app, "Canvas"));
+        // Its title is asked for, as it is drawn.
+        app.request_canvas_titles();
+        let msg = next_net(&mut net, |m| matches!(m, super::Net::CanvasTitle { .. })).await;
+        super::handle_net(&mut app, msg);
+        assert!(said(&mut app, "The plan  Canvas"), "{:#?}", read_rows(&mut app));
+        let top = where_is(&mut app, "row 01");
+        app.expand(false);
+        assert!(!said(&mut app, "The plan  Canvas") && said(&mut app, "The plan"));
+        assert_eq!(where_is(&mut app, "row 01"), top, "expanded");
+        app.expand(false);
+        assert_eq!(where_is(&mut app, "row 01"), top, "cut again");
+        // A click on the row opens it.
+        let at = where_is(&mut app, "The plan  Canvas");
+        click_at(&mut app, at);
+        assert_eq!(app.canvas.as_ref().map(|v| v.id.as_str()), Some("F1"));
+    }
+
+    #[tokio::test]
     async fn an_attached_canvas_with_a_title_is_not_asked_about() {
         let (url, _asked) = fake_slack(&[]).await;
         let (mut app, _net) = canvas_c1(&url);
