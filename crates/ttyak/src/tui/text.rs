@@ -196,12 +196,19 @@ fn text_style(s: format::Style) -> Style {
 
 /// What a link shows: its label or its address; a link into the profile's workspaces `↪ ` and where it goes
 /// (or the author's label for it), with where that is.
+/// A canvas of the workspace shown, without words of the author's, shows as one put into the text does (Slack makes one
+/// of its address).
 /// Characters that reorder text are taken out.
 fn link_shown(here: &Here, url: &str, label: Option<&str>) -> (String, Option<AppLink>) {
     let label = label.filter(|l| !l.is_empty());
     // Slack's own label for a pasted link is the address itself: not the author's words.
     let own = label.and_then(|l| super::applink::own_words(url, l));
     if let Some(app) = super::applink::parse(url) {
+        if let (None, super::applink::Target::File { file, canvas: true }) = (own, &app.target) {
+            if super::applink::workspace_of(&app, here.workspaces, here.shown) == Some(here.shown) {
+                return (canvas_shown(here, file), Some(app));
+            }
+        }
         if let Some(shown) = super::applink::label(&app, here, own) {
             return (without_cells(here.ws, &format!("↪ {shown}")), Some(app));
         }
@@ -232,7 +239,8 @@ pub fn inline_spans(here: &Here, i: &Inline) -> Vec<Span<'static>> {
         Inline::Usergroup { id, handle } => vec![Span::styled(handle.clone().unwrap_or_else(|| format!("@{id}")), mention)],
         Inline::Link { url, label, style } => {
             let (shown, app) = link_shown(here, url, label.as_deref());
-            let fg = if app.is_some() { super::theme::p().app_link } else { super::theme::p().link };
+            // (A canvas looks as one put into the text does.)
+            let fg = if app.is_some() && shown.starts_with("↪ ") { super::theme::p().app_link } else { super::theme::p().link };
             vec![Span::styled(shown, text_style(*style).fg(fg).add_modifier(Modifier::UNDERLINED))]
         }
         Inline::Emoji { name, unicode } => vec![Span::raw(emoji_cell(ws, name, unicode.as_deref()))],

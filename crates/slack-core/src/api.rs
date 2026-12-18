@@ -90,6 +90,14 @@ fn search_params(query: &str, count: u32, page: u32) -> Vec<(&'static str, Strin
     vec![("query", query.into()), ("count", count.to_string()), ("page", page.to_string()), ("highlight", "false".into()), ("sort", "timestamp".into()), ("sort_dir", "desc".into())]
 }
 
+/// `chat.update`'s arguments. `parse=mrkdwn` (seen 2026-12-18, a client session): links, labels, mentions and canvases
+/// come out as in a posted message, and a bare address becomes a link. Without `parse`, and with `client` or `full`,
+/// Slack escapes `<https://…>` and `<https://…|label>` into plain text; with `none` a bare address stays text.
+/// `chat.postMessage` takes such links as they are.
+fn update_params(channel: &str, ts: &str, text: &str) -> Params<'static> {
+    vec![("channel", channel.into()), ("ts", ts.into()), ("text", text.into()), ("parse", "mrkdwn".into())]
+}
+
 /// `huddles.history`'s arguments: a page of `limit` (1–30, the most Slack's client asks for) from `cursor` on.
 fn history_params(cursor: Option<&str>, limit: u32) -> Params<'static> {
     let mut params: Params = vec![("limit", limit.clamp(1, 30).to_string())];
@@ -657,7 +665,7 @@ impl Client {
     }
 
     pub async fn update_message(&self, channel: &str, ts: &str, text: &str) -> Result<()> {
-        self.call_raw("chat.update", &[("channel", channel.into()), ("ts", ts.into()), ("text", text.into())]).await.map(|_| ())
+        self.call_raw("chat.update", &update_params(channel, ts, text)).await.map(|_| ())
     }
 
     pub async fn delete_message(&self, channel: &str, ts: &str) -> Result<()> {
@@ -1128,6 +1136,13 @@ mod tests {
         for other in [serde_json::json!({"status_emoji": ":x:"}), serde_json::json!({"huddle_state_expiration_ts": 1, "status_text": ""}), serde_json::json!({}), serde_json::json!(5)] {
             assert!(super::huddle_state_params(&other).is_err(), "{other}");
         }
+    }
+
+    #[test]
+    fn an_edit_is_sent_as_mrkdwn() {
+        let text = "see <https://x.y/|the page> &amp; <@U1>";
+        let want = [("channel", "C1"), ("ts", "1.0"), ("text", text), ("parse", "mrkdwn")];
+        assert_eq!(super::update_params("C1", "1.0", text), want.map(|(k, v)| (k, v.to_string())));
     }
 
     #[test]

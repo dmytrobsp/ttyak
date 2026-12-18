@@ -3705,7 +3705,9 @@ mod tests {
         assert_eq!(rows(&here, &m), ["read F1", "📋 Plan  Canvas"]);
         // A link to it in the text is it, too.
         let m = Message { blocks: blocks(serde_json::json!({"type": "link", "url": url})), ..with(serde_json::json!([{"title": "Plan", "title_link": url}])) };
-        assert_eq!(rows(&here, &m), ["read ↪ canvas Plan"]);
+        assert_eq!(rows(&here, &m), ["read 📋 Plan"]);
+        let look = |m: &Message| message_body(&here, m, 60, false, &|_, _| None).0[0].spans.iter().find(|s| s.content.starts_with("📋")).map(|s| s.style);
+        assert_eq!(look(&m), look(&base));
         // And what opens is one thing.
         let m = with(serde_json::json!([{"title": "Plan", "title_link": url}]));
         assert_eq!(crate::tui::open::things(&m, Some(&here)).len(), 1);

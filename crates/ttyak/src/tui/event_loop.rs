@@ -15300,7 +15300,13 @@ mod tests {
         let (mut app, _net) = canvas_c1(&url);
         app.ws.self_id = "U2".into();
         let m = &mut app.ws.timelines.get_mut("C1").unwrap().messages;
-        m[2].text = "read F1".into();
+        m[2].text = "read F1 and <https://x.y/?a=1&amp;b=2|thepage> or <https://acme.slack.com/archives/C1>".into();
+        m[2].blocks[0]["elements"][0]["elements"].as_array_mut().unwrap().extend([
+            serde_json::json!({"type": "text", "text": " and "}),
+            serde_json::json!({"type": "link", "url": "https://x.y/?a=1&amp;b=2", "text": "thepage"}),
+            serde_json::json!({"type": "text", "text": " or "}),
+            serde_json::json!({"type": "link", "url": "https://acme.slack.com/archives/C1"}),
+        ]);
         m[3].blocks = vec![serde_json::json!({"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": [{"type": "novelty", "text": "odd"}]}]})];
         let edit = |app: &mut super::App, k: u32| {
             app.messages.select(Some(top_ts(k as _)));
@@ -15309,11 +15315,16 @@ mod tests {
         };
         edit(&mut app, 4);
         assert_eq!((app.status.as_str(), app.composer.editing.is_some(), app.focus), (super::super::feed::EDIT_UNKNOWN, false, super::Focus::Messages));
+        app.ws.canvases.know("F1", "The plan");
+        let row = "read 📋 The plan and thepage or ↪ #chan1";
+        let read = |app: &mut super::App| read_rows(app).iter().map(|r| r.replace("📋  ", "📋 ")).any(|r| r.contains(row));
+        assert!(read(&mut app), "{:#?}", read_rows(&mut app));
         edit(&mut app, 3);
-        assert_eq!(app.composer.text(), "read <https://acme.slack.com/docs/T0/F1>");
+        assert_eq!(app.composer.text(), "read <https://acme.slack.com/docs/T0/F1> and <https://x.y/?a=1&amp;b=2|thepage> or <https://acme.slack.com/archives/C1>");
         app.save_edit(false);
+        assert!(read(&mut app), "the row reads as before until Slack's own comes: {:#?}", read_rows(&mut app));
         let sent = asked_for(&mut asked, "chat.update").await;
-        assert!(sent.contains("docs%2FT0%2FF1"), "{sent}");
+        assert!(sent.contains("docs%2FT0%2FF1") && sent.contains("&parse=mrkdwn"), "{sent}");
     }
 
     /// An open canvas with `html` in it.

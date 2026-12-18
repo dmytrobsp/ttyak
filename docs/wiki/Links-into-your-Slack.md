@@ -6,8 +6,8 @@ in ttyak, not in the browser.
 It is shown as `↪ <label>` in a colour of its own (`app_link` in the theme: see [Themes](Themes#your-own-theme)). The
 label is the link's own text when its author gave it one, else where it goes: `#deploys`,
 `#deploys › message from <author>` (once ttyak has looked the author up; `› message` until then), `› thread reply`,
-`<name>'s profile`, `file <name>`, `canvas <title>`. Where it goes into another workspace of the profile, the label
-starts with that workspace's name (`<workspace> · #deploys`).
+`<name>'s profile`, `file <name>`; a link to a canvas shows as the canvas does, `📋 <title>`. Where it goes into another
+workspace of the profile, the label starts with that workspace's name (`<workspace> · #deploys`).
 
 Hovering a link names where it goes in the status line ("↪ opens … in ttyak"); for any other link it shows the
 address.
