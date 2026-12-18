@@ -1241,13 +1241,51 @@ pub struct LinkSpot {
     pub wants_author: bool,
 }
 
+/// The row of a canvas attached to a message (its name is clicked as a link), with the link it is, from the row's start.
+fn canvas_row(here: &Here, file: &File) -> (Line<'static>, LinkSpot) {
+    let title = format::printable(if file.title.is_empty() { &file.name } else { &file.title });
+    let p = super::theme::p();
+    let line = Line::from(vec![
+        Span::raw("📋 "),
+        Span::styled(title, Style::default().fg(p.link).add_modifier(Modifier::UNDERLINED)),
+        Span::styled(format!("  {}", super::i18n::tr(text::CANVAS)), Style::default().fg(p.dim)),
+    ]);
+    let width = (line.spans[0].width() + line.spans[1].width()) as u16;
+    let url = super::applink::canvas_address(here, &file.id, file.permalink.as_deref().unwrap_or_default());
+    (line, LinkSpot { line: 0, col: 0, width, url, app: super::applink::canvas_link(here, &file.id), wants_author: false })
+}
+
+/// Where `links` ((address, the text shown, where it goes in ttyak) each, in the order drawn) are in the `lines` drawn
+/// (by number) with them: the underlined pieces in a link colour (a wrapped link is several).
+pub fn link_pieces<'a>(links: Vec<(String, String, Option<AppLink>)>, lines: impl IntoIterator<Item = (usize, &'a Line<'a>)>) -> Vec<LinkSpot> {
+    let link_fg = [Some(super::theme::p().link), Some(super::theme::p().app_link)];
+    let letters = |s: &str| s.chars().filter(|c| !c.is_whitespace()).count();
+    // (One that shows nothing is not drawn, or as spaces: the next one is not taken for it.)
+    let mut links = links.into_iter().map(|(url, shown, app)| (url, app, letters(&shown))).filter(|l| l.2 > 0).peekable();
+    let mut out = Vec::new();
+    for (line, l) in lines {
+        let mut col = 0u16;
+        for span in &l.spans {
+            let width = unicode_width::UnicodeWidthStr::width(span.content.as_ref()) as u16;
+            if link_fg.contains(&span.style.fg) && span.style.add_modifier.contains(Modifier::UNDERLINED) && letters(&span.content) > 0 {
+                let Some((url, app, left)) = links.peek_mut() else { return out };
+                out.push(LinkSpot { line, col, width, url: url.clone(), app: app.clone(), wants_author: false });
+                *left = left.saturating_sub(letters(&span.content));
+                if *left == 0 {
+                    links.next();
+                }
+            }
+            col += width;
+        }
+    }
+    out
+}
+
 /// Where the links of the messages in `lines` (`owners`: whose each line is) are: the
 /// underlined link pieces of each message (in the link colour, or the app-link colour for links into the profile's
 /// workspaces), matched in order to the links its text and its attachments' text hold (a wrapped link is several
 /// pieces).
 pub fn link_spots<M: std::borrow::Borrow<Message>>(here: &Here, messages: &[M], lines: &[Line], owners: &[Option<String>]) -> Vec<LinkSpot> {
-    let link_fg = [Some(super::theme::p().link), Some(super::theme::p().app_link)];
-    let letters = |s: &str| s.chars().filter(|c| !c.is_whitespace()).count();
     let mut out = Vec::new();
     let mut n = 0;
     while n < lines.len() {
@@ -1264,21 +1302,19 @@ pub fn link_spots<M: std::borrow::Borrow<Message>>(here: &Here, messages: &[M], 
                     links.extend(text::links_shown(&here, &format::from_mrkdwn(detail)));
                 }
             }
-            let mut links = links.into_iter().map(|(url, shown, app)| (url, app, letters(&shown))).peekable();
             let wants = |app: &Option<AppLink>| app.as_ref().is_some_and(|a| super::applink::wants_author(a, &here));
-            'lines: for (k, line) in lines[n..end].iter().enumerate() {
-                let mut col = 0u16;
-                for span in &line.spans {
-                    let width = unicode_width::UnicodeWidthStr::width(span.content.as_ref()) as u16;
-                    if link_fg.contains(&span.style.fg) && span.style.add_modifier.contains(Modifier::UNDERLINED) {
-                        let Some((url, app, left)) = links.peek_mut() else { break 'lines };
-                        out.push(LinkSpot { line: n + k, col, width, url: url.clone(), app: app.clone(), wants_author: wants(app) });
-                        *left = left.saturating_sub(letters(&span.content));
-                        if *left == 0 {
-                            links.next();
-                        }
-                    }
-                    col += width;
+            // Its canvas files' rows first, by what they say: with the text cut above them, a hidden link must not be taken
+            // for one.
+            let rows: Vec<(Line, LinkSpot)> = m.files.iter().filter(|f| f.is_canvas()).map(|f| canvas_row(&here, f)).collect();
+            let (files, text): (Vec<_>, Vec<_>) = lines[n..end].iter().enumerate().partition(|(_, l)| rows.iter().any(|(row, _)| l.spans.ends_with(&row.spans)));
+            for mut spot in link_pieces(links, text) {
+                (spot.line, spot.wants_author) = (spot.line + n, wants(&spot.app));
+                out.push(spot);
+            }
+            for (k, line) in files {
+                if let Some((row, spot)) = rows.iter().find(|(row, _)| line.spans.ends_with(&row.spans)) {
+                    let before = line.width().saturating_sub(row.width()) as u16;
+                    out.push(LinkSpot { line: n + k, col: before, ..spot.clone() });
                 }
             }
         }
@@ -1581,6 +1617,10 @@ pub fn message_body(here: &Here, m: &Message, width: usize, summary: bool, thumb
         } else {
             "📎 "
         };
+        if file.is_canvas() {
+            out.push(canvas_row(&here, file).0);
+            continue;
+        }
         let name = if file.title.is_empty() { &file.name } else { &file.title };
         out.push(Line::from(vec![
             Span::raw(icon),
@@ -3625,6 +3665,38 @@ mod tests {
         let only_fallback = serde_json::json!({"fallback": "[a link preview]"});
         let m = Message { attachments: vec![only_fallback], ..msg("2.0", "U1", "") };
         assert!(plain(&message_body(&Here::alone(&ws), &m, 60, false, &|_, _| None).0).iter().any(|l| l.contains("[a link preview]")));
+    }
+
+    #[test]
+    fn a_link_that_shows_nothing_does_not_lend_its_address_to_the_next() {
+        let ws = Workspace::default();
+        let m = msg("1.0", "U1", "<https://a.example/|\u{202e}> <https://b.example/|  > see <https://c.example/|this>");
+        let lines = message_body(&Here::alone(&ws), &m, 60, false, &|_, _| None).0;
+        let owners = vec![Some("1.0".to_string()); lines.len()];
+        let got = link_spots(&Here::alone(&ws), &[&m], &lines, &owners);
+        assert_eq!(got.iter().map(|s| s.url.as_str()).collect::<Vec<_>>(), ["https://c.example/"], "{:?}", plain(&lines));
+    }
+
+    #[test]
+    fn a_canvas_file_s_row_opens_it() {
+        let ws = Workspace::default();
+        let workspaces = vec![("https://acme.slack.com/".to_string(), "T1".to_string())];
+        let here = Here { workspaces: &workspaces, ..Here::alone(&ws) };
+        let file = File { id: "F1".into(), title: "The plan".into(), mode: "quip".into(), size: 12_595, permalink: Some("https://acme.slack.com/docs/T1/F1".into()), ..Default::default() };
+        let text: String = (1..=30).map(|n| format!("<https://x.y/{n}|row-{n}>\n")).collect();
+        let m = Message { files: vec![File { name: "a.pdf".into(), size: 2048, ..Default::default() }, file], ..msg("1.0", "U1", &text) };
+        // Whole, and with its links cut off above the row.
+        for limit in [0, 12] {
+            let here = Here { fold: crate::tui::applink::Fold { limit, ..Default::default() }, ..here };
+            let lines = message_body(&here, &m, 60, false, &|_, _| None).0;
+            let rows = plain(&lines);
+            assert_eq!(rows[rows.len() - 2..], ["📎 a.pdf  2.0 KB", "📋 The plan  Canvas"]);
+            let owners = vec![Some("1.0".to_string()); lines.len()];
+            let last = link_spots(&here, &[&m], &lines, &owners).pop().unwrap();
+            assert_eq!((last.line, last.col, last.width, last.url.as_str()), (lines.len() - 1, 0, 11, "https://acme.slack.com/docs/T1/F1"), "cut after {limit}");
+            assert_eq!(last.app, crate::tui::applink::canvas_link(&here, "F1"));
+            assert_eq!(link_spots(&here, &[&m], &lines, &owners).len(), if limit == 0 { 31 } else { 13 });
+        }
     }
 
     #[test]

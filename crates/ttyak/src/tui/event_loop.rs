@@ -120,6 +120,10 @@ enum Net {
     ActivityMessage { channel: String, ts: String, message: Option<slack_core::types::Message> },
     /// A snippet's full text for the snippet view.
     SnippetText { id: String, result: Result<String, String> },
+    /// What Slack answered for the canvas being opened: its file as it is now (None: not had), and its content.
+    Canvas { id: String, file: Option<slack_core::types::File>, content: Result<Vec<slack_core::canvas::Block>, String> },
+    /// The file a link leads to that no loaded message carries (None: not had).
+    LinkedFile { id: String, file: Option<slack_core::types::File> },
     /// A full-size image for the viewer.
     FullImage { id: String, result: Result<image::DynamicImage, String> },
     /// A linked message's author: Slack's answer (None: no such message), or why there is none (the request failed).
@@ -352,6 +356,8 @@ struct App {
     viewer: Option<super::viewer::Viewer>,
     /// Open snippet view.
     snippet: Option<super::snippet::SnippetView>,
+    /// Open canvas.
+    canvas: Option<super::canvas::CanvasView>,
     /// The snippets' full texts of the session, by file id (what the viewer's or `z`'s fetch brought).
     snippet_texts: super::applink::SnippetTexts,
     /// The snippets whose text was asked for (`z`): asked once, until a fetch fails.
@@ -421,6 +427,9 @@ struct App {
     status_shown: (String, std::time::Instant),
     loading: bool,
 }
+
+/// The most unknown people a canvas names that are looked up for it.
+const CANVAS_PEOPLE: usize = 50;
 
 /// How long a status-bar message stays. One ending in "…" stays until it is replaced: it
 /// describes something still going on (loading, uploading, joining, a dialog open).
@@ -2812,16 +2821,22 @@ impl App {
                 }
                 self.profile = super::profile::ProfileCard::new(vec![user]);
             }
-            Target::File { file, .. } => self.open_file_link(&file),
+            Target::File { file, canvas: true } => self.open_canvas(&file),
+            Target::File { file, canvas: false } => self.open_file_link(&file),
         }
     }
 
-    /// A link to a file: its viewer when a loaded message carries it and ttyak has one (pictures, videos, snippets).
+    /// A link to a file: its viewer when a loaded message carries it and ttyak has one (pictures, videos, snippets,
+    /// canvases). One that no loaded message carries is asked about: a canvas opens by its id alone.
     fn open_file_link(&mut self, id: &str) {
         use super::open::Thing;
         let carrier = self.ws.timelines.values().chain(self.ws.threads.values()).flat_map(|t| t.messages.iter()).find(|m| m.files.iter().any(|f| f.id == id));
         let Some(files) = carrier.map(|m| m.files.clone()) else {
-            self.status = super::i18n::tr(FILE_NOT_SHOWN).into_owned();
+            let (client, tx, id) = (self.client.clone(), self.net.clone(), id.to_string());
+            tokio::spawn(async move {
+                let file = client.file_info(&id).await.inspect_err(|e| tracing::debug!("a linked file: {e:#}")).ok();
+                let _ = tx.send(Net::LinkedFile { id, file });
+            });
             return;
         };
         let Some(file) = files.iter().find(|f| f.id == id).cloned() else { return };
@@ -2834,6 +2849,8 @@ impl App {
             self.open_thing("", "", Thing::Video(file));
         } else if file.is_snippet() {
             self.open_thing("", "", Thing::Snippet(file));
+        } else if file.is_canvas() {
+            self.open_canvas(id);
         } else {
             self.status = super::i18n::tr(FILE_NOT_SHOWN).into_owned();
         }
@@ -2850,8 +2867,13 @@ impl App {
             return Some(super::picker::who_reacted(r, &self.ws.self_id, &|u| self.ws.user_name(u)));
         }
         let (url, app) = self.thread.as_ref().and_then(|_| self.thread_pane.link_under(column, row)).or_else(|| self.messages.link_under(column, row)).or_else(|| self.threads.link_under(column, row)).or_else(|| self.activity.link_under(column, row))?;
+        Some(self.link_note_for(&url, app.as_ref()))
+    }
+
+    /// The hover note for a link: where it goes in ttyak, or its address.
+    fn link_note_for(&self, url: &str, app: Option<&super::applink::AppLink>) -> String {
         let here = super::applink::Here { ws: &self.ws, workspaces: &self.addresses, names: &self.workspaces, shown: self.workspace, authors: &self.authors, message: None, fold: Default::default() };
-        Some(super::applink::hover_note(&url, app.as_ref(), &here))
+        super::applink::hover_note(url, app, &here)
     }
 
     /// The reaction pill drawn at a terminal position (the thread pane, the messages, the Threads feed, Activity): its
@@ -4009,8 +4031,9 @@ impl App {
 
     /// The mouse wheel over an open list (Ctrl+K, the section mover, F5, search) moves
     /// its selection a step, like the keys; in the preferences (one-row entries) it goes three rows; the help, the
-    /// snippet view and Details (its lists and About) scroll three lines, as in the message panes. The profile card,
-    /// the picture viewer and the player have nothing to scroll: the wheel does nothing there. False when none is open.
+    /// snippet view, a canvas and Details (its lists and About) scroll three lines, as in the message panes. The profile
+    /// card, the picture viewer and the player have nothing to scroll: the wheel does nothing there. False when none is
+    /// open.
     fn wheel_in_popup(&mut self, down: bool) -> bool {
         let step = if down { 1 } else { -1 };
         // The update screen does not scroll, and nothing under it moves.
@@ -4046,6 +4069,8 @@ impl App {
                 self.search_more();
             }
         } else if let Some(v) = self.snippet.as_mut() {
+            v.view.push(Intent::Lines(3 * step));
+        } else if let Some(v) = self.canvas.as_mut() {
             v.view.push(Intent::Lines(3 * step));
         } else if self.player.is_some() || self.viewer.is_some() {
             // Nothing to scroll; the next picture is too easy to reach by accident (#86).
@@ -4172,6 +4197,8 @@ impl App {
             p.area
         } else if let Some(s) = &self.snippet {
             s.area
+        } else if let Some(c) = &self.canvas {
+            c.area
         } else if let Some(v) = &self.viewer {
             v.area
         } else if self.confirm.is_some() {
@@ -4222,6 +4249,8 @@ impl App {
             self.player = None;
         } else if self.snippet.is_some() {
             self.snippet = None;
+        } else if self.canvas.is_some() {
+            self.canvas = None;
         } else if self.viewer.is_some() {
             self.viewer = None;
         } else if self.confirm.is_some() {
@@ -4264,6 +4293,8 @@ impl App {
             Some(Context::Player)
         } else if self.snippet.is_some() {
             Some(Context::Snippet)
+        } else if self.canvas.is_some() {
+            Some(Context::Canvas)
         } else if self.viewer.is_some() {
             Some(Context::Viewer)
         } else if self.confirm.is_some() {
@@ -4660,7 +4691,7 @@ impl App {
     }
 
     /// Open one thing of message `ts` of `channel`: a link in the browser, a picture in the viewer (the
-    /// others a step away), a video in the player, a snippet in full.
+    /// others a step away), a video in the player, a snippet in full, a canvas in the reader.
     fn open_thing(&mut self, channel: &str, ts: &str, thing: super::open::Thing) {
         use super::open::Thing;
         match thing {
@@ -4695,7 +4726,63 @@ impl App {
                 }
                 self.snippet = Some(view);
             }
+            Thing::Canvas(id) => self.open_canvas(&id),
         }
+    }
+
+    /// Open canvas `id` in the reader: its file and content as they are now, asked for at each opening.
+    fn open_canvas(&mut self, id: &str) {
+        let here = super::applink::Here { workspaces: &self.addresses, shown: self.workspace, ..super::applink::Here::alone(&self.ws) };
+        let (title, address) = (super::applink::canvas_title(&here, id), super::applink::canvas_address(&here, id, ""));
+        self.canvas = Some(super::canvas::CanvasView::new(id.to_string(), title, address));
+        let (client, tx, id) = (self.client.clone(), self.net.clone(), id.to_string());
+        tokio::spawn(async move {
+            let (file, content) = client.canvas(&id).await;
+            let content = content.map_err(|e| {
+                tracing::warn!("a canvas: {e:#}");
+                super::canvas::why(&e)
+            });
+            let _ = tx.send(Net::Canvas { id, file, content });
+        });
+    }
+
+    /// What Slack answered for canvas `id`: into the reader, if it still shows it; the people it names that are not
+    /// known are looked up.
+    fn canvas_arrived(&mut self, id: &str, file: Option<slack_core::types::File>, content: Result<Vec<slack_core::canvas::Block>, String>) {
+        if let Some(f) = &file {
+            self.ws.canvases.know(id, &f.title);
+            self.ws.look += 1;
+        }
+        let Some(v) = self.canvas.as_mut().filter(|v| v.id == id) else { return };
+        v.set(file.as_ref(), content);
+        let unknown: Vec<String> = v.people().into_iter().filter(|u| !self.ws.users.contains_key(u)).take(CANVAS_PEOPLE).collect();
+        if unknown.is_empty() {
+            return;
+        }
+        let (client, tx) = (self.client.clone(), self.net.clone());
+        tokio::spawn(async move {
+            for user in unknown {
+                match client.user_info(&user).await {
+                    Ok(u) => drop(tx.send(Net::UserInfo(u))),
+                    Err(e) => tracing::warn!("users.info {user}: {e}"),
+                }
+            }
+        });
+    }
+
+    /// A click on a link in the canvas shown: another canvas takes its place, anything else in ttyak the window's, an
+    /// outside link goes to the browser.
+    fn click_canvas(&mut self, column: u16, row: u16) -> bool {
+        let Some((url, app)) = self.canvas.as_ref().and_then(|v| v.link_under(column, row)) else { return false };
+        match app {
+            Some(link) => {
+                self.canvas = None;
+                self.open_app_link(&link);
+                self.closing_click = Some((std::time::Instant::now(), column, row));
+            }
+            None => self.open_thing("", "", super::open::Thing::Link { url, label: None, app: None }),
+        }
+        true
     }
 
     /// `z` on the message in the messages pane or (`in_thread`) the thread pane: its long text and its snippets shown
@@ -4866,6 +4953,7 @@ impl App {
             || self.player.is_some()
             || self.viewer.is_some()
             || self.snippet.is_some()
+            || self.canvas.is_some()
             || self.confirm.is_some()
             || self.picker.is_some()
     }
@@ -4917,6 +5005,7 @@ impl App {
             || self.prefs.as_ref().is_some_and(|p| p.view.gliding())
             || self.help.as_ref().is_some_and(|h| h.view.gliding())
             || self.snippet.as_ref().is_some_and(|v| v.view.gliding())
+            || self.canvas.as_ref().is_some_and(|v| v.view.gliding())
             || self.details.as_ref().is_some_and(|d| d.view.gliding() || d.about.gliding());
         panes || views || popups
     }
@@ -5593,6 +5682,7 @@ impl App {
             media,
             viewer: None,
             snippet: None,
+            canvas: None,
             snippet_texts: Default::default(),
             snippet_asked: Default::default(),
             match_wanted: None,
@@ -6472,6 +6562,29 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
                 None => {}
             }
         }
+        Event::Key(k) if k.kind != KeyEventKind::Release && app.canvas.is_some() => {
+            let action = app.action_in(Context::Canvas, &k);
+            let Some(v) = app.canvas.as_mut() else { return true };
+            match action {
+                Some(Action::Close) => app.canvas = None,
+                Some(Action::Open) => {
+                    let url = v.address.clone();
+                    app.open_thing("", "", super::open::Thing::Link { url, label: None, app: None });
+                }
+                Some(Action::Copy) => {
+                    if let Some(text) = v.plain_text(&app.ws) {
+                        let how = app.clipboard.copy(&text);
+                        app.status = format!("copied the canvas to the {how}");
+                    }
+                }
+                Some(action) => {
+                    if let Some(intent) = line_view_intent(action) {
+                        v.view.push(intent);
+                    }
+                }
+                None => {}
+            }
+        }
         Event::Key(k) if k.kind != KeyEventKind::Release && app.viewer.is_some() => {
             let action = app.action_in(Context::Viewer, &k);
             let Some(v) = app.viewer.as_mut() else { return true };
@@ -6532,6 +6645,8 @@ fn handle_dialog(app: &mut App, ev: &Event) -> bool {
         Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) && app.prefs.is_some() && app.click_prefs(m.column, m.row) => {}
         Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) && app.prefs.is_none() && click_row(app, m.column, m.row) => {}
         Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) && app.profile.is_none() && app.click_details(m.column, m.row) => {}
+        // A plain click on a link in a canvas opens it (Ctrl+Shift+click stays the terminal's).
+        Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) && m.modifiers.is_empty() && app.overlay() == Some(Context::Canvas) && app.click_canvas(m.column, m.row) => {}
         // A click outside the dialog closes it; one inside does nothing (the side buttons are no clicks).
         Event::Mouse(m) if matches!(m.kind, MouseEventKind::Down(MouseButton::Left | MouseButton::Right | MouseButton::Middle)) => {
             if !app.dialog_area().is_some_and(|a| a.contains((m.column, m.row).into())) {
@@ -7759,6 +7874,11 @@ fn handle_net(app: &mut App, msg: Net) {
             app.activity.add_message((channel, ts), message);
         }
         Net::SnippetText { id, result } => app.snippet_arrived(&id, result),
+        Net::Canvas { id, file, content } => app.canvas_arrived(&id, file, content),
+        Net::LinkedFile { id, file } => match file {
+            Some(f) if f.is_canvas() => app.open_canvas(&id),
+            _ => app.status = super::i18n::tr(FILE_NOT_SHOWN).into_owned(),
+        },
         Net::FullImage { id, result } => {
             if let Some(v) = app.viewer.as_mut() {
                 v.set_image(&id, result);
@@ -8061,6 +8181,10 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
     if let Some(s) = app.snippet.as_mut() {
         s.draw(f, body);
     }
+    if let Some(c) = app.canvas.as_mut() {
+        let here = super::applink::Here { ws: &app.ws, workspaces: &app.addresses, names: &app.workspaces, shown: app.workspace, authors: &app.authors, message: None, fold: Default::default() };
+        c.draw(f, body, &here, &app.keys.first_key(Context::Canvas, Action::Open).unwrap_or_default());
+    }
     if let Some(sw) = app.switcher.as_mut() {
         sw.draw(f, body, &app.ws);
     }
@@ -8141,7 +8265,11 @@ fn draw(f: &mut ratatui::Frame, app: &mut App) {
         format!("📞 {} invites you to a huddle · {} join · {} decline", app.ws.user_name(&ring.user), key(Action::Huddle), key(Action::DeclineHuddle))
     });
     // The note for the link under the pointer, from where the panes are drawn now (not under a dialog or menu).
-    app.link_note = app.pointer.filter(|_| app.overlay().is_none()).and_then(|(c, r)| app.link_note_at(c, r));
+    app.link_note = app.pointer.and_then(|(c, r)| match app.overlay() {
+        None => app.link_note_at(c, r),
+        Some(Context::Canvas) => app.canvas.as_ref().and_then(|v| v.link_under(c, r)).map(|(url, link)| app.link_note_for(&url, link.as_ref())),
+        Some(_) => None,
+    });
     // The hover note only fills a silent status line: a real message, whenever it came, stays.
     let note = shown_note(ringing, app.signed_out_note.as_deref(), &app.status).or_else(|| app.link_note.clone());
     let info = super::status::Info {
@@ -8224,6 +8352,7 @@ fn mode_label(top: Context, focus: Focus) -> super::status::Pill {
         Context::Search => Dialog("SEARCH"),
         Context::Player => Dialog("VIDEO"),
         Context::Snippet => Dialog("SNIPPET"),
+        Context::Canvas => Dialog("CANVAS"),
         Context::Viewer => Dialog("IMAGE"),
         Context::Confirm => Dialog("CONFIRM"),
         Context::Picker => Dialog("REACT"),
@@ -15047,6 +15176,177 @@ mod tests {
         assert!(!app.thread_pane.expanded.is_empty());
         app.close_thread();
         assert!(app.thread_pane.expanded.is_empty(), "the thread closed");
+    }
+
+    /// The next message for the app of the kind `want` picks.
+    async fn next_net(net: &mut tokio::sync::mpsc::UnboundedReceiver<super::Net>, want: fn(&super::Net) -> bool) -> super::Net {
+        loop {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(10), net.recv()).await.expect("an answer").unwrap();
+            if want(&msg) {
+                return msg;
+            }
+        }
+    }
+
+    const CANVAS_FILE: &str = r#"{"ok":true,"file":{"id":"F1","title":"The plan","mode":"quip","permalink":"https://acme.slack.com/docs/T0/F1","url_private":"https://127.0.0.1:9/x"}}"#;
+
+    /// C1 in workspace T0 at `url`, its 3rd message with canvas F1 in its text, its 5th with it attached.
+    fn canvas_c1(url: &str) -> (super::App, tokio::sync::mpsc::UnboundedReceiver<super::Net>) {
+        let (mut app, net) = test_app_at(url);
+        app.addresses = vec![("https://acme.slack.com/".into(), "T0".into())];
+        app.workspaces = vec!["acme".into()];
+        app.ws.conversations.insert("C1".into(), slack_core::types::Conversation { id: "C1".into(), name: "chan1".into(), is_channel: true, is_member: true, ..Default::default() });
+        app.loading = false;
+        app.jump_to("C1");
+        settle(&mut app, false);
+        let mut messages: Vec<slack_core::types::Message> = (1..=8).map(|k| slack_core::types::Message { ts: top_ts(k), user: Some("U2".into()), text: format!("message number {k:03}"), ..Default::default() }).collect();
+        messages[2].blocks = vec![serde_json::json!({"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": [{"type": "text", "text": "read "}, {"type": "canvas", "file_id": "F1", "url": "https://elsewhere.example/x"}]}]})];
+        messages[4].files = vec![slack_core::types::File { id: "F1".into(), title: "Attached".into(), mode: "quip".into(), ..Default::default() }];
+        app.ws.timelines.insert("C1".into(), super::super::state::Timeline { messages, loaded: true, ..Default::default() });
+        app.focus = super::Focus::Messages;
+        drawn(&mut app);
+        (app, net)
+    }
+
+    fn is_canvas(m: &super::Net) -> bool {
+        matches!(m, super::Net::Canvas { .. })
+    }
+
+    /// Where `what` stands on the screen.
+    fn where_is(app: &mut super::App, what: &str) -> (u16, u16) {
+        let rows = read_rows(app);
+        let y = rows.iter().position(|r| r.contains(what)).unwrap_or_else(|| panic!("{what}: {rows:#?}"));
+        // (A wide character's second cell is a blank of its own in these rows.)
+        (rows[y].split(what).next().unwrap().chars().count() as u16, y as u16)
+    }
+
+    fn click_at(app: &mut super::App, (column, row): (u16, u16)) {
+        click(app, column, row);
+    }
+
+    #[tokio::test]
+    async fn a_canvas_opens_from_its_message() {
+        let (url, mut asked) = fake_slack(&[("files.info", CANVAS_FILE)]).await;
+        let ways: [(&str, fn(&mut super::App)); 4] = [
+            ("a click in the text", |app| {
+                let at = where_is(app, "📋");
+                click_at(app, at);
+            }),
+            ("a click on the file's row", |app| {
+                let at = where_is(app, "Attached");
+                click_at(app, at);
+            }),
+            ("the open key", |app| {
+                app.messages.select(Some(top_ts(3)));
+                drawn(app);
+                app.message_action(super::Action::Open, false);
+            }),
+            ("a link", |app| app.open_app_link(&super::super::applink::parse("https://acme.slack.com/docs/T0/F1").unwrap())),
+        ];
+        for (how, open) in ways {
+            let (mut app, mut net) = canvas_c1(&url);
+            open(&mut app);
+            assert_eq!(app.overlay(), Some(super::Context::Canvas), "{how}");
+            assert!(said(&mut app, "loading…") && said(&mut app, "Canvas ─"), "{how}: {:#?}", read_rows(&mut app));
+            assert!(asked_for(&mut asked, "files.info").await.ends_with("file=F1&token="), "{how}: by its id alone");
+            // (Its content is not on one of Slack's own hosts here: not asked for.)
+            let msg = next_net(&mut net, is_canvas).await;
+            super::handle_net(&mut app, msg);
+            assert!(said(&mut app, "The plan · Canvas") && said(&mut app, "could not read the canvas: Slack gave no address") && said(&mut app, "o opens it in the browser"), "{how}: {:#?}", read_rows(&mut app));
+            assert_eq!(app.canvas.as_ref().unwrap().address, "https://acme.slack.com/docs/T0/F1");
+            assert_eq!(app.ws.canvases.get("F1"), Some("The plan"), "{how}: its title is known from now on");
+            go(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+            assert!(app.overlay().is_none(), "{how}");
+        }
+    }
+
+    /// An open canvas with `html` in it.
+    fn reading(app: &mut super::App, html: &str) {
+        app.open_canvas("F1");
+        let file = slack_core::types::File { id: "F1".into(), title: "The plan".into(), ..Default::default() };
+        super::handle_net(app, super::Net::Canvas { id: "F1".into(), file: Some(file), content: Ok(slack_core::canvas::parse(html)) });
+        drawn(app);
+    }
+
+    #[tokio::test]
+    async fn a_canvas_scrolls_as_the_other_views_do() {
+        let (url, _asked) = fake_slack(&[]).await;
+        let (mut app, _net) = canvas_c1(&url);
+        reading(&mut app, &(1..=200).map(|n| format!("<p>line {n}</p>")).collect::<String>());
+        let at = |app: &mut super::App| {
+            drawn(app);
+            app.canvas.as_ref().map(|v| (v.scroll, v.height)).unwrap()
+        };
+        let height = at(&mut app).1;
+        let half = height / 2;
+        for (code, mods, to) in [
+            (KeyCode::Down, KeyModifiers::NONE, 1),
+            (KeyCode::Char('j'), KeyModifiers::NONE, 2),
+            (KeyCode::Up, KeyModifiers::SHIFT, 1),
+            (KeyCode::Char('d'), KeyModifiers::CONTROL, 1 + half),
+            (KeyCode::PageDown, KeyModifiers::NONE, 1 + 2 * half),
+            (KeyCode::End, KeyModifiers::NONE, 200 - height),
+            (KeyCode::Home, KeyModifiers::NONE, 0),
+        ] {
+            press(&mut app, code, mods);
+            assert_eq!(at(&mut app).0, to, "{code:?}");
+        }
+        app.wheel_in_popup(true);
+        assert_eq!(at(&mut app).0, 3, "the wheel");
+        assert!(said(&mut app, "CANVAS"));
+        // A click outside it has nowhere to land (it takes the whole screen but the status line); Esc closes.
+        press(&mut app, KeyCode::Char('q'), KeyModifiers::NONE);
+        assert!(app.canvas.is_none());
+    }
+
+    #[tokio::test]
+    async fn links_in_a_canvas_open() {
+        let (url, _asked) = fake_slack(&[("users.info", r#"{"ok":true,"user":{"id":"U9EXAMPLE","name":"nina"}}"#)]).await;
+        let (mut app, mut net) = canvas_c1(&url);
+        let html = "<p><a href=\"https://acme.slack.com/docs/T0/F2\">othercanvas</a></p><p><a href=\"https://acme.slack.com/archives/C1\">thechannel</a></p><p><control><a>@U9EXAMPLE</a></control></p>";
+        reading(&mut app, html);
+        // Where it goes, under the pointer.
+        let at = where_is(&mut app, "othercanvas");
+        app.pointer = Some(at);
+        drawn(&mut app);
+        assert_eq!(app.link_note.as_deref(), Some("↪ opens a canvas in ttyak"));
+        click_at(&mut app, at);
+        assert_eq!(app.canvas.as_ref().map(|v| v.id.as_str()), Some("F2"), "another canvas, in its place");
+        // A late answer for the first one is not this one's.
+        super::handle_net(&mut app, super::Net::Canvas { id: "F1".into(), file: None, content: Ok(slack_core::canvas::parse("<p>the first one</p>")) });
+        assert!(said(&mut app, "loading…") && !said(&mut app, "the first one"));
+        app.canvas = None;
+        reading(&mut app, html);
+        let at = where_is(&mut app, "thechannel");
+        click_at(&mut app, at);
+        assert!(app.overlay().is_none(), "the conversation, not behind the window");
+        assert_eq!(app.current.as_deref(), Some("C1"));
+        // Who it names is looked up.
+        let msg = next_net(&mut net, |m| matches!(m, super::Net::UserInfo(_))).await;
+        super::handle_net(&mut app, msg);
+        reading(&mut app, html);
+        assert!(said(&mut app, "@nina"));
+    }
+
+    #[tokio::test]
+    async fn a_file_link_no_message_carries() {
+        const PDF: &str = r#"{"ok":true,"file":{"id":"F7","title":"a.pdf","filetype":"pdf"}}"#;
+        let is_file = |m: &super::Net| matches!(m, super::Net::LinkedFile { .. });
+        for (answer, canvas) in [(CANVAS_FILE, true), (PDF, false), (r#"{"ok":false,"error":"file_not_found"}"#, false)] {
+            let (url, _asked) = fake_slack(match answer {
+                CANVAS_FILE => &[("files.info", CANVAS_FILE)],
+                PDF => &[("files.info", PDF)],
+                _ => &[("files.info", r#"{"ok":false,"error":"file_not_found"}"#)],
+            })
+            .await;
+            let (mut app, mut net) = canvas_c1(&url);
+            app.status.clear();
+            app.open_app_link(&super::super::applink::parse("https://acme.slack.com/files/U1/F7/a").unwrap());
+            let msg = next_net(&mut net, is_file).await;
+            super::handle_net(&mut app, msg);
+            assert_eq!(app.canvas.is_some(), canvas, "{answer}");
+            assert_eq!(app.status == super::FILE_NOT_SHOWN, !canvas, "{answer}");
+        }
     }
 
     /// The rows drawn, as they read (without the addresses of the links).

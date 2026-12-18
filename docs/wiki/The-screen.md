@@ -62,6 +62,17 @@ expanded is kept while you stay: leaving the conversation (another one, or the T
 closing the thread, collapses it again. A search hit whose match lies in a message's hidden lines shows that message
 whole.
 
+### Canvases
+
+A canvas in a message shows as `📋 <title>`, in its place in the text (`📋 Canvas` until ttyak has its title) or among
+the files. `␣o` on the message or a click opens it, and so does a link to it (`…/docs/…` in one of your workspaces):
+ttyak fetches it as it is now and shows it in a window of its own, to read. Headings, lists, checklists, quotes, code
+and tables show as such, with people and channels by name; a table's cells wrap inside their columns, and columns
+stand one under the other. A picture or an embedded file in it is one dim line with its name. A click on a link opens
+it; `y` copies the canvas' text, `o` opens the canvas in the browser, Esc closes it ([Keys](Keys#in-dialogs)). When a
+canvas can't be read, the window says why. What ttyak can't do with canvases: [Not supported
+yet](Not-supported-yet#the-list).
+
 The open conversation and thread (and the Threads feed, by its timer) are marked read only while the terminal window
 has focus. What comes while it does not stays unread until you are back. This needs a terminal that reports focus
 changes; in one that does not, what is on screen counts as read.
@@ -72,7 +83,7 @@ open.
 ## The status line
 
 On the left, a pill says which mode you are in: NORMAL, INSERT, or the open dialog (JUMP, SEARCH, PREFS, KEYS, MENU,
-REACT, IMAGE, VIDEO, …; THREADS, ACTIVITY or HUDDLES in those views). The modes are explained on [Keys](Keys).
+REACT, IMAGE, VIDEO, CANVAS, …; THREADS, ACTIVITY or HUDDLES in those views). The modes are explained on [Keys](Keys).
 
 Then the unread and mention counts, your status, and a dot for your presence as in Slack: green `● active`, dim
 `○ away`. ttyak keeps you active while it runs, in every workspace of the profile, as Slack's own clients do (no

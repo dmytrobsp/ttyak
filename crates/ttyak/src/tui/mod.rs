@@ -5,6 +5,7 @@ pub mod applink;
 pub mod attention;
 pub mod autocomplete;
 pub mod call;
+pub mod canvas;
 pub mod clipboard;
 pub mod clock;
 pub mod commands;

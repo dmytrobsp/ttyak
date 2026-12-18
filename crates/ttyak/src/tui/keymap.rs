@@ -197,6 +197,7 @@ pub enum Context {
     Mover,
     TextField,
     Snippet,
+    Canvas,
     Viewer,
     Player,
     Confirm,
@@ -209,7 +210,7 @@ pub enum Context {
 }
 
 impl Context {
-    pub const ALL: [Context; 25] = [
+    pub const ALL: [Context; 26] = [
         Context::Global,
         Context::Sidebar,
         Context::Messages,
@@ -226,6 +227,7 @@ impl Context {
         Context::Mover,
         Context::TextField,
         Context::Snippet,
+        Context::Canvas,
         Context::Viewer,
         Context::Player,
         Context::Confirm,
@@ -256,6 +258,7 @@ impl Context {
             Context::Mover => "move_to_section",
             Context::TextField => "text_field",
             Context::Snippet => "snippet",
+            Context::Canvas => "canvas",
             Context::Viewer => "image_viewer",
             Context::Player => "video_player",
             Context::Confirm => "confirm",
@@ -287,6 +290,7 @@ impl Context {
             Context::Mover => "Move to section",
             Context::TextField => "Text fields (new section name, keywords)",
             Context::Snippet => "Snippet view",
+            Context::Canvas => "Canvas",
             Context::Viewer => "Image viewer",
             Context::Player => "Video player",
             Context::Confirm => "Yes / no questions",
@@ -561,7 +565,7 @@ actions! {
         Delete "delete" "delete your message" "delete" "❌" ["<leader> d"]
         Copy "copy" "copy the text" "copy" "📄" ["<leader> y"]
         CopyLink "copy_link" "copy a link to the message" "copy link" "🔗" ["<leader> Y"]
-        Open "open" "open a link, picture, video or snippet (a list when there are several)" "open" "📂" ["<leader> o"]
+        Open "open" "open a link, picture, video, snippet or canvas (a list when there are several)" "open" "📂" ["<leader> o"]
         Save "save" "save attachments" "save" "💾" ["<leader> s"]
         Pin "pin" "pin / unpin" "pin / unpin" "📌" ["<leader> p"]
         Profile "profile" "profile card: author, ←/→ people mentioned" "profile" "👤" ["<leader> u"]
@@ -735,6 +739,21 @@ actions! {
         LineUp "line_up" "a line up" "line up" "🔼" ["shift+up"]
         LineDown "line_down" "a line down" "line down" "🔽" ["shift+down"]
         Copy "copy" "copy the whole snippet" "copy" "📄" ["y"]
+    }
+    Canvas {
+        Close "close" "close" "close" "❎" ["esc", "q"]
+        Up "up" "line up" "up" "🔼" ["up", "k"]
+        Down "down" "line down" "down" "🔽" ["down", "j"]
+        PageUp "page_up" "half a page up" "page up" "⏫" ["pageup"]
+        PageDown "page_down" "half a page down" "page down" "⏬" ["pagedown", "space"]
+        Top "top" "start" "top" "🔝" ["home", "g"]
+        Bottom "bottom" "end" "bottom" "🔚" ["end", "G"]
+        HalfPageUp "half_page_up" "half a page up" "half page up" "⏫" ["ctrl+u"]
+        HalfPageDown "half_page_down" "half a page down" "half page down" "⏬" ["ctrl+d"]
+        LineUp "line_up" "a line up" "line up" "🔼" ["shift+up"]
+        LineDown "line_down" "a line down" "line down" "🔽" ["shift+down"]
+        Open "open_in_browser" "open the canvas in the browser" "browser" "🌐" ["o"]
+        Copy "copy" "copy the canvas' text" "copy" "📄" ["y"]
     }
     Viewer {
         Close "close" "close" "close" "❎" ["esc", "q"]
@@ -1610,6 +1629,7 @@ pub fn hints_for(context: Context) -> &'static [(Action, &'static str)] {
         Context::Mover => &[(Open, "move"), (Close, "close")],
         Context::TextField => &[(Open, "done"), (Close, "cancel")],
         Context::Snippet => &[(PageDown, "page"), (Copy, "copy"), (Close, "close")],
+        Context::Canvas => &[(PageDown, "page"), (Open, "browser"), (Copy, "copy"), (Close, "close")],
         Context::Viewer => &[(NextTab, "next"), (Close, "close")],
         Context::Player => &[(Pause, "pause"), (SeekBack, "−10 s"), (SeekForward, "+10 s"), (Close, "stop")],
         Context::Confirm => &[(Yes, "yes")],

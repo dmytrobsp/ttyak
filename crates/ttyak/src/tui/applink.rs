@@ -121,6 +121,10 @@ pub fn parse(url: &str) -> Option<AppLink> {
             id(u)?;
             Target::File { file: id(f)?, canvas: false }
         }
+        ["docs", t, f] => {
+            id(t)?;
+            Target::File { file: id(f)?, canvas: true }
+        }
         _ => return None,
     };
     Some(AppLink { team: Team::Host(host), target })
@@ -562,6 +566,23 @@ mod tests {
         assert_eq!(parse("https://acme.slack.com/team/U0001"), host("acme.slack.com", Target::Person { user: "U0001".into() }));
         assert_eq!(parse("https://acme.slack.com/files/U0001/F0001/report.pdf"), host("acme.slack.com", Target::File { file: "F0001".into(), canvas: false }));
         assert_eq!(parse("HTTPS://ACME.SLACK.COM/archives/C0123/"), host("acme.slack.com", conv("C0123")));
+    }
+
+    #[test]
+    fn a_canvas_address_leads_to_the_canvas() {
+        let canvas = |f: &str| Target::File { file: f.into(), canvas: true };
+        assert_eq!(parse("https://acme.slack.com/docs/T0001/F0001"), host("acme.slack.com", canvas("F0001")));
+        assert_eq!(parse("https://acme.slack.com/docs/T0001/F0001/?focus_section_id=temp:C:1"), host("acme.slack.com", canvas("F0001")));
+        for u in ["https://acme.slack.com/docs/T0001", "https://acme.slack.com/docs/T0001/F-1", "https://acme.slack.com/docs/T0001/F1/x", "https://slack.com/docs/T1/F1"] {
+            assert_eq!(parse(u), None, "{u}");
+        }
+        let mut ws = Workspace::default();
+        let workspaces = vec![("https://acme.slack.com/".to_string(), "T1".to_string())];
+        let link = parse("https://acme.slack.com/docs/T0001/F0001").unwrap();
+        let shown = |ws: &Workspace| label(&link, &Here { workspaces: &workspaces, ..Here::alone(ws) }, None);
+        assert_eq!(shown(&ws).as_deref(), Some("a canvas"));
+        ws.canvases.know("F0001", "The plan");
+        assert_eq!(shown(&ws).as_deref(), Some("canvas The plan"));
     }
 
     #[test]

@@ -725,6 +725,31 @@ impl Client {
         Ok(self.http.get(other))
     }
 
+    /// A canvas as it is now: its file as Slack knows it (also when its content can't be had), and what is in it.
+    pub async fn canvas(&self, id: &str) -> (Option<File>, Result<Vec<crate::canvas::Block>>) {
+        let file = match self.file_info(id).await {
+            Ok(file) => file,
+            Err(e) => return (None, Err(e)),
+        };
+        let blocks = self.canvas_blocks(&file).await;
+        (Some(file), blocks)
+    }
+
+    async fn canvas_blocks(&self, file: &File) -> Result<Vec<crate::canvas::Block>> {
+        anyhow::ensure!(file.is_canvas(), NotACanvas);
+        let html = self.canvas_request(file)?.send().await.map_err(reqwest::Error::without_url)?.error_for_status().map_err(reqwest::Error::without_url)?;
+        // (A redirect away from Slack: not the canvas.)
+        anyhow::ensure!(is_slack_url(html.url(), "https"), "Slack sent something else than the canvas");
+        let html = read_capped(html, crate::canvas::MAX_BYTES).await?;
+        Ok(tokio::task::spawn_blocking(move || crate::canvas::parse(&String::from_utf8_lossy(&html))).await?)
+    }
+
+    /// The request for a canvas' content: from the address Slack gave for the file, on Slack's own https hosts only.
+    fn canvas_request(&self, file: &File) -> Result<reqwest::RequestBuilder> {
+        let url = file.url_private_download.as_deref().or(file.url_private.as_deref()).filter(|u| slack_https_url(u).is_some());
+        self.download_request(url.ok_or_else(|| anyhow!("Slack gave no address for its content"))?)
+    }
+
     /// Upload a file to a conversation (new external upload flow). With `snippet_type` (a
     /// language such as `rust` or `text`) the file becomes a text snippet.
     pub async fn upload(&self, channel: &str, filename: &str, bytes: Vec<u8>, comment: Option<&str>, thread_ts: Option<&str>, snippet_type: Option<&str>) -> Result<String> {
@@ -931,6 +956,27 @@ fn read_chunks(file: tokio::fs::File, offset: u64, total: u64, progress: std::sy
             }
         }
     })
+}
+
+/// The file asked for as a canvas is something else.
+#[derive(Debug, thiserror::Error)]
+#[error("it is not a canvas")]
+pub struct NotACanvas;
+
+/// The body of an answer, `cap` bytes at most: a longer one fails as soon as that is clear.
+async fn read_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>> {
+    let over = || anyhow!("it is too large to show here");
+    if resp.content_length().is_some_and(|n| n > cap as u64) {
+        return Err(over());
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(reqwest::Error::without_url)? {
+        if out.len() + chunk.len() > cap {
+            return Err(over());
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1144,6 +1190,48 @@ mod tests {
             let auth = req.headers().get("authorization").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
             assert!(!auth.contains("Bearer") && !auth.contains("xoxc"), "{url}");
         }
+    }
+
+    #[test]
+    fn a_canvas_is_read_from_slacks_own_hosts_only() {
+        let client = download_client();
+        let file = |download: Option<&str>, private: Option<&str>| super::File { url_private_download: download.map(String::from), url_private: private.map(String::from), ..Default::default() };
+        let own = "https://files.slack.com/files-pri/T0-F0/canvas";
+        for f in [file(Some(own), None), file(None, Some(own)), file(Some(own), Some("https://example.org/"))] {
+            let req = client.canvas_request(&f).unwrap().build().unwrap();
+            assert_eq!((req.url().as_str(), req.method().as_str()), (own, "GET"));
+        }
+        for f in [file(None, None), file(Some("https://example.org/x"), Some(own)), file(None, Some("http://files.slack.com/x")), file(None, Some("http://127.0.0.1:9/x")), file(None, Some("https://files.slack.com.example.org/x"))] {
+            assert!(client.canvas_request(&f).is_err(), "{f:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_cap_is_not_read_to_its_end() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let http = reqwest::Client::new();
+        let get = |head: &'static str, body: usize| {
+            let http = http.clone();
+            async move {
+                let (base, _seen) = serve_once(format!("HTTP/1.1 200 OK\r\n{head}Connection: close\r\n\r\n{}", "x".repeat(body))).await;
+                super::read_capped(http.get(&base).send().await.unwrap(), 1000).await.map(|b| b.len()).map_err(|e| e.to_string())
+            }
+        };
+        assert_eq!(get("", 1000).await, Ok(1000));
+        assert_eq!(get("", 1001).await, Err("it is too large to show here".into()), "by what came");
+        // By what is announced: nothing of it is waited for (the rest never comes).
+        assert_eq!(get("Content-Length: 5000\r\n", 10).await, Err("it is too large to show here".into()));
+    }
+
+    #[tokio::test]
+    async fn a_file_that_is_no_canvas_is_not_downloaded() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (url, mut asked) = fake_slack(&[("files.info", r#"{"ok":true,"file":{"id":"F1","title":"notes","filetype":"pdf","url_private":"https://files.slack.com/x"}}"#)]).await;
+        let client = super::Client::new(crate::session::WorkspaceSession { url, ..Default::default() }).unwrap();
+        let (file, blocks) = client.canvas("F1").await;
+        assert_eq!(file.map(|f| f.title).as_deref(), Some("notes"));
+        assert!(blocks.unwrap_err().is::<super::NotACanvas>());
+        assert_eq!(asked.recv().await.as_deref(), Some("files.info"));
     }
 
     #[test]

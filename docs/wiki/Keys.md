@@ -32,7 +32,7 @@ is `Space c x`; typed text stays as typed ([Keyboard layouts](Rebinding-keys#key
 |---|---|
 | ↑ ↓ / `k` `j`, Home End / `g` `G`, Ctrl+U / Ctrl+D | move, first / last, half a page — in the sidebar (PgUp PgDn from there scroll the conversation half a view, as from the composer); in the conversation and the thread as [below](#in-the-conversation-and-the-thread) |
 | the same in the Threads, Activity and Huddles views | ↑ ↓ the next item (one taller than the view: read on through it a quarter page at a time) · PgUp PgDn and Ctrl+U / Ctrl+D half a page, the selection staying while it shows · Shift+↑ / Shift+↓ a line · Home End the first / the last |
-| the same in the key list (F1), a snippet and Details (its lists and About) | ↑ ↓ a line (a row in Details' lists) · Shift+↑ / Shift+↓ a line · PgUp PgDn and Ctrl+U / Ctrl+D half a page · Home End the start / the end |
+| the same in the key list (F1), a snippet, a canvas and Details (its lists and About) | ↑ ↓ a line (a row in Details' lists) · Shift+↑ / Shift+↓ a line · PgUp PgDn and Ctrl+U / Ctrl+D half a page · Home End the start / the end |
 | Tab / Shift+Tab | move between sidebar, messages, composer, thread, reply box |
 | Alt+↑ / Alt+↓ | previous / next conversation |
 | Alt+Shift+↑ / Alt+Shift+↓ | previous / next unread conversation (muted ones are skipped) |
@@ -81,8 +81,8 @@ Threads, Activity (on its tab) or Huddles view you came from, at the message you
 ### The mouse
 
 - Click to select; the wheel scrolls three lines: the conversation, the Threads, Activity and Huddles views, the help,
-  a snippet and Details (its lists and About). In the sidebar and lists like Ctrl+K, search and the preferences the
-  wheel moves the selection. Over a profile card and the picture viewer it does nothing (the next person or picture
+  a snippet, a canvas and Details (its lists and About). In the sidebar and lists like Ctrl+K, search and the
+  preferences the wheel moves the selection. Over a profile card and the picture viewer it does nothing (the next person or picture
   would be too easy to reach by accident).
 - A list's view glides to where a key or a moved selection sends it, as the conversation does, and lists like Ctrl+K,
   search, the menus and the sidebar move their view only as far as it takes to show the selection. The wheel and
@@ -125,7 +125,7 @@ After `Space` (written `␣`), on a **message**:
 |---|---|
 | `␣r` `␣e` `␣d` | react · edit · delete (the reaction picker also shows who reacted: `remove · you, alice`) |
 | `␣y` `␣Y` | copy the text · copy a link to the message |
-| `␣o` | open what the message holds — a link (one into your Slack opens in ttyak, others in your browser), a picture, a video, a snippet; with several, a list to pick from ([Images and video](Images-and-video), [Links into your Slack](Links-into-your-Slack)) |
+| `␣o` | open what the message holds — a link (one into your Slack opens in ttyak, others in your browser), a picture, a video, a snippet, a canvas; with several, a list to pick from ([Images and video](Images-and-video), [Links into your Slack](Links-into-your-Slack)) |
 | `␣s` | save files (a dialog: Space / `a` pick which, Tab changes the folder for this save, Enter saves) |
 | `␣p` | pin / unpin |
 | `␣u` | the author's profile card ([below](#the-profile-card)) |
@@ -264,6 +264,7 @@ act on the dialog's own list, never on the conversation behind it.
 | conversation details (`␣d`) | ← / → (`h` `l`, Shift+Tab / Tab) tabs · ↑ / ↓ (`k` `j`) rows (About: lines) · PgUp / PgDn and Ctrl+U / Ctrl+D half a page · Shift+↑ / Shift+↓ a line · Home / End · Enter: a member's profile, a pin's message |
 | move to section (`␣m`) | ↑ / ↓ · PgUp / PgDn half a page · Home / End · Enter moves there (New section…: name it) |
 | snippet view | ↑ / ↓ and Shift+↑ / Shift+↓ lines · PgUp / PgDn (and Space) and Ctrl+U / Ctrl+D half a page · Home / End · `y` copies the whole snippet |
+| a canvas | moves as the snippet view does · `y` copies its text · `o` opens it in the browser · a click on a link opens it ([The screen](The-screen#canvases)) |
 | image viewer, video player | [Images and video](Images-and-video#the-viewer) |
 | save files (`␣s`) | ↑ / ↓ · PgUp / PgDn half a page · Space ticks a file, `a` all / none · Tab edits the folder (Tab there completes it) · Enter saves the ticked files |
 | context menu (right-click, `␣m`) | ↑ / ↓ · PgUp / PgDn half a page (a menu taller than the screen) · Enter or Space does it |

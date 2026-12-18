@@ -31,8 +31,8 @@ that is a symbolic link (dotfiles) stays a link: its target is written.
 to edit by hand ([Scripting](Scripting) has the other `ctl` commands). Each table is a context: `[global]`, `[sidebar]`,
 `[messages]`, `[huddle_view]`, `[composer]`, `[completion]`, and one per dialog or view (`[switcher]` for Ctrl+K,
 `[search]`, `[reaction_picker]`, `[details]`, `[profile]`, `[activity]`, `[threads]`, `[huddles]`, `[move_to_section]`,
-`[text_field]`, `[snippet]`, `[image_viewer]`, `[video_player]`, `[confirm]`, `[help]`, `[preferences]`, `[menu]`,
-`[save]`, `[update]`). Each entry replaces an action's keys, and a line left out keeps its default:
+`[text_field]`, `[snippet]`, `[canvas]`, `[image_viewer]`, `[video_player]`, `[confirm]`, `[help]`, `[preferences]`,
+`[menu]`, `[save]`, `[update]`). Each entry replaces an action's keys, and a line left out keeps its default:
 
 ```toml
 leader = "space"              # the leader in NORMAL; "" for none

@@ -259,8 +259,14 @@ impl LineView {
 
     /// The line to draw at the top of `lines` lines on a view `height` rows tall, `width` wide.
     pub fn top(&mut self, lines: usize, width: usize, height: usize) -> usize {
+        self.top_of(ListLayout::rows(lines, 1, height), width)
+    }
+
+    /// The line to draw at the top of `layout`, whose items are what the lines were laid out from (paragraphs, rows of
+    /// a table), in order: wrapped anew, the view keeps the item at its top.
+    pub fn top_of(&mut self, layout: ListLayout<usize>, width: usize) -> usize {
         let mut none = None;
-        let top = self.list.top(ListLayout::rows(lines, 1, height), width, &mut none);
+        let top = self.list.top(layout, width, &mut none);
         // (Home/End focus an end: a view of lines has no focus.)
         self.list.view.set_focus(None);
         top

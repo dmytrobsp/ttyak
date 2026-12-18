@@ -82,7 +82,7 @@ pub const OPENER_HEADINGS: [&str; 3] = ["In ttyak", "In the browser", "Files"];
 pub struct Offers {
     /// Yours: it can be edited and deleted.
     pub own: bool,
-    /// It holds a link, picture, video or snippet.
+    /// It holds a link, picture, video, snippet or canvas.
     pub open: bool,
     /// It has files.
     pub save: bool,
@@ -296,7 +296,7 @@ mod tests {
             let m = Menu::new(Target::Message(at(shown)), (0, 0), &keys, all, false, false, false);
             assert!(!m.items.iter().any(|i| i.0 == Item::Do(Action::OpenThread)), "Enter is the view's: {shown:?}");
             let open = m.items.iter().find(|i| i.0 == Item::Do(Action::Open)).unwrap();
-            assert_eq!((open.1.as_str(), open.2.as_str()), ("open a link, picture, video or snippet (a list when there are several)", "␣o"), "the messages' own: {shown:?}");
+            assert_eq!((open.1.as_str(), open.2.as_str()), ("open a link, picture, video, snippet or canvas (a list when there are several)", "␣o"), "the messages' own: {shown:?}");
             let key = |s: &str| super::super::keymap::Key::parse(s).unwrap();
             assert_eq!((m.item_for_key(&[key("r")]), m.item_for_key(&[key("o")]), m.item_for_key(&[key("U")])), (Some(Item::Do(Action::React)), Some(Item::Do(Action::Open)), Some(Item::Do(Action::MarkUnread))));
             // In a Cyrillic layout: `к` is the `r` key.

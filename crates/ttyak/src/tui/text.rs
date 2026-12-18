@@ -246,17 +246,22 @@ pub fn links_shown(here: &Here, blocks: &[Block]) -> Vec<(String, String, Option
             Block::Code(_) => continue,
         };
         for i in items {
-            match i {
-                Inline::Link { url, label, .. } => {
-                    let (shown, app) = link_shown(here, url, label.as_deref());
-                    out.push((url.clone(), shown, app));
-                }
-                Inline::Canvas { id, url } => out.push((super::applink::canvas_address(here, id, url), canvas_shown(here, id), super::applink::canvas_link(here, id))),
-                _ => {}
-            }
+            out.extend(inline_link(here, i));
         }
     }
     out
+}
+
+/// What [`links_shown`] says of one element (None: no link).
+pub fn inline_link(here: &Here, i: &Inline) -> Option<(String, String, Option<AppLink>)> {
+    match i {
+        Inline::Link { url, label, .. } => {
+            let (shown, app) = link_shown(here, url, label.as_deref());
+            Some((url.clone(), shown, app))
+        }
+        Inline::Canvas { id, url } => Some((super::applink::canvas_address(here, id, url), canvas_shown(here, id), super::applink::canvas_link(here, id))),
+        _ => None,
+    }
 }
 
 /// Plain text of an inline element (notifications, previews).

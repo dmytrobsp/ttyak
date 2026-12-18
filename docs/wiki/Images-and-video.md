@@ -23,7 +23,8 @@ only". Run it in the terminal itself, not through a pipe.
 - **The profile card's picture** (`␣u`), big on top; their initials while it loads and where the terminal draws no
   pictures.
 
-Each attached file has a row under its message with an icon: 🖼️ a picture, 🎞️ a video, 🎵 audio, 📎 anything else.
+Each attached file has a row under its message with an icon: 🖼️ a picture, 🎞️ a video, 🎵 audio, 📋 a canvas,
+📎 anything else.
 
 ## How pictures are drawn
 
@@ -41,10 +42,10 @@ Two environment variables (all of them are on [Settings](Settings#environment-va
 
 ## Opening a picture or a video
 
-`␣o` on a message opens what it holds: a link, a picture, a video, a snippet. With several, a list to pick from ("In
-ttyak", "In the browser", "Files"). A picture opens in the viewer, with the message's other pictures a step away; a
-video plays in the player. A link to a file in your Slack opens the same way ([Links into your
-Slack](Links-into-your-Slack)).
+`␣o` on a message opens what it holds: a link, a picture, a video, a snippet, a canvas. With several, a list to
+pick from ("In ttyak", "In the browser", "Files"). A picture opens in the viewer, with the message's other pictures a
+step away; a video plays in the player; a canvas opens [to read](The-screen#canvases). A link to a file in your Slack
+opens the same way ([Links into your Slack](Links-into-your-Slack)).
 
 `␣s` saves a message's files to disk ([Keys](Keys#on-a-message)). In the composer, Ctrl+V attaches a picture from the
 clipboard, such as a screenshot ([Keys](Keys#typing-insert)).

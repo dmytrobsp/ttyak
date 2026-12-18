@@ -13,6 +13,8 @@ for now. Use Slack's app or the web page for these. The list is tracked in one
   Slack Connect, Recent apps and Slack's other built-in sections don't show, and a section can't have its own sort.
 - **Managing channels.** ttyak can't archive or rename a channel, invite people to it or change its topic.
 - **Editing snippets.** You can read a snippet (a code or text file in a message) but not edit it.
+- **More of canvases.** You can read a canvas that is in a message. Editing or creating one, ticking its tasks, its
+  comments, a channel's own canvas and the pictures inside a canvas need Slack's app.
 
 ## If it doesn't work
 

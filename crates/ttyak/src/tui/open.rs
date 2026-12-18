@@ -1,5 +1,5 @@
 //! What `o` opens in a message — its links (in the text, and the title links of attachments
-//! and link previews), pictures, videos and snippets, in the order they appear — and opening a
+//! and link previews), canvases, pictures, videos and snippets, in the order they appear — and opening a
 //! link with the system's opener.
 
 use slack_core::format::{self, Block, Inline};
@@ -18,13 +18,16 @@ pub enum Thing {
     Picture(usize),
     Video(File),
     Snippet(File),
+    /// The canvas with this file id, put into the text or attached.
+    Canvas(String),
 }
 
 /// Everything in `m` that can be opened, in message order: links first (they are in the text
-/// and the previews below it), then the files. With `here`, links into the profile's workspaces come first (they open
+/// and the previews below it), then the canvases in the text, then the files. With `here`, links into the profile's workspaces come first (they open
 /// in ttyak); without it every link is an outside one.
 pub fn things(m: &Message, here: Option<&Here>) -> Vec<Thing> {
     let mut out = Vec::new();
+    let mut canvases: Vec<String> = Vec::new();
     for block in format::message_blocks(&m.text, &m.blocks) {
         let items: Vec<&Inline> = match &block {
             Block::Paragraph(items) | Block::Quote(items) => items.iter().collect(),
@@ -32,8 +35,10 @@ pub fn things(m: &Message, here: Option<&Here>) -> Vec<Thing> {
             Block::Code(_) => Vec::new(),
         };
         for i in items {
-            if let Inline::Link { url, label, .. } = i {
-                add_link(&mut out, url, label.as_deref().and_then(|l| applink::own_words(url, l)).map(str::to_string), here);
+            match i {
+                Inline::Link { url, label, .. } => add_link(&mut out, url, label.as_deref().and_then(|l| applink::own_words(url, l)).map(str::to_string), here),
+                Inline::Canvas { id, .. } if !canvases.contains(id) => canvases.push(id.clone()),
+                _ => {}
             }
         }
     }
@@ -43,6 +48,7 @@ pub fn things(m: &Message, here: Option<&Here>) -> Vec<Thing> {
             add_link(&mut out, url, att["title"].as_str().map(|t| format::unescape(t)).filter(|t| !t.is_empty()), here);
         }
     }
+    out.extend(canvases.iter().cloned().map(Thing::Canvas));
     let mut pictures = 0;
     for f in &m.files {
         if f.is_image() {
@@ -52,6 +58,8 @@ pub fn things(m: &Message, here: Option<&Here>) -> Vec<Thing> {
             out.push(Thing::Video(f.clone()));
         } else if f.is_snippet() {
             out.push(Thing::Snippet(f.clone()));
+        } else if f.is_canvas() && !canvases.contains(&f.id) {
+            out.push(Thing::Canvas(f.id.clone()));
         }
     }
     // In ttyak first (a stable sort: the rest keep their order).
@@ -96,6 +104,7 @@ pub fn label(t: &Thing, m: &Message, here: &Here) -> String {
         Thing::Picture(n) => format!("🖼\u{fe0f} {}", m.files.iter().filter(|f| f.is_image()).nth(*n).map(name).unwrap_or_default()),
         Thing::Video(f) => format!("🎞\u{fe0f} {}", name(f)),
         Thing::Snippet(f) => format!("📄 {}", name(f)),
+        Thing::Canvas(id) => format!("📋 {}", applink::canvas_title(&here.of(m), id).unwrap_or_else(|| super::i18n::tr(super::text::CANVAS).into_owned())),
     }
 }
 
@@ -155,6 +164,21 @@ mod tests {
         );
         assert!(matches!(got[6], Thing::Picture(1)), "the second picture");
         assert!(things(&Message { text: "nothing here".into(), ..Default::default() }, None).is_empty());
+    }
+
+    #[test]
+    fn a_message_s_canvases() {
+        let mut ws = super::super::state::Workspace::default();
+        ws.canvases.know("F1", "The plan");
+        let canvas = |id: &str| serde_json::json!({"type": "canvas", "file_id": id, "url": "https://acme.slack.com/docs/T1/F1"});
+        let section = |elements: serde_json::Value| vec![serde_json::json!({"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": elements}]})];
+        let file = |id: &str, mode: &str, title: &str| File { id: id.into(), mode: mode.into(), title: title.into(), ..Default::default() };
+        let m = Message { blocks: section(serde_json::json!([canvas("F1"), {"type": "link", "url": "https://x.y/"}, canvas("F2"), canvas("F1")])), files: vec![file("F3", "snippet", "a.rs"), file("F2", "quip", "Attached"), file("F4", "quip", "")], ..Default::default() };
+        let labels: Vec<String> = things(&m, None).iter().map(|t| label(t, &m, &Here::alone(&ws))).collect();
+        assert_eq!(labels, ["🔗 x.y", "📋 The plan", "📋 Attached", "📄 a.rs", "📋 Canvas"], "each once, those in the text first");
+        // The one thing of a message: no list.
+        let one = Message { blocks: section(serde_json::json!([canvas("F1")])), ..Default::default() };
+        assert!(matches!(things(&one, None).as_slice(), [Thing::Canvas(id)] if id == "F1"));
     }
 
     #[test]

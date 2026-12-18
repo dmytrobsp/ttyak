@@ -78,6 +78,14 @@ impl SlashCommand {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_canvas_is_known_by_its_kind() {
+        let file = |v: serde_json::Value| serde_json::from_value::<super::File>(v).unwrap().is_canvas();
+        assert!(file(serde_json::json!({"id": "F1", "filetype": "quip", "mode": "quip", "mimetype": "application/vnd.slack-docs", "pretty_type": "Canvas"})));
+        assert!(file(serde_json::json!({"mode": "quip"})) && file(serde_json::json!({"filetype": "quip"})) && file(serde_json::json!({"mimetype": "application/vnd.slack-docs"})));
+        assert!(!file(serde_json::json!({"mode": "snippet", "filetype": "html", "title": "Canvas"})));
+    }
+
+    #[test]
     fn profile_reads_huddle_state() {
         let p: super::UserProfile = serde_json::from_value(serde_json::json!({"huddle_state": "in_a_huddle", "huddle_state_expiration_ts": 1000})).unwrap();
         assert_eq!((p.huddle_state.as_str(), p.huddle_state_expiration_ts), ("in_a_huddle", 1000));
@@ -309,6 +317,11 @@ pub struct File {
 impl File {
     pub fn is_snippet(&self) -> bool {
         self.mode == "snippet"
+    }
+
+    /// A canvas (Slack's name for one is `quip`).
+    pub fn is_canvas(&self) -> bool {
+        self.mode == "quip" || self.filetype == "quip" || self.mimetype == "application/vnd.slack-docs"
     }
 
     pub fn is_image(&self) -> bool {
