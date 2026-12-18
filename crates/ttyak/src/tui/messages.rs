@@ -1310,7 +1310,7 @@ pub fn link_spots<M: std::borrow::Borrow<Message>>(here: &Here, messages: &[M], 
             let wants = |app: &Option<AppLink>| app.as_ref().is_some_and(|a| super::applink::wants_name(a, &here));
             // Its canvases' rows first, by what they say: with the text cut above them, a hidden link must not be taken for
             // one. (In the order drawn: those only in the text, then the files.)
-            let only_text = text::canvases_shown(&here, &blocks).into_iter().filter(|id| !m.files.iter().any(|f| f.is_canvas() && f.id == *id));
+            let only_text = text::canvases_shown(&here, &blocks, true).into_iter().filter(|id| !m.files.iter().any(|f| f.is_canvas() && f.id == *id));
             let mut rows: Vec<(Line, LinkSpot)> = only_text.map(|id| canvas_row(&here, &canvas_file(&here, m, &id))).collect();
             rows.extend(m.files.iter().filter(|f| f.is_canvas()).map(|f| canvas_row(&here, f)));
             let (files, text): (Vec<_>, Vec<_>) = lines[n..end].iter().enumerate().partition(|(_, l)| rows.iter().any(|(row, _)| l.spans.ends_with(&row.spans)));
@@ -1573,7 +1573,7 @@ pub fn message_body(here: &Here, m: &Message, width: usize, summary: bool, thumb
     let blocks = format::message_blocks(&m.text, &m.blocks);
     let mut body = text::render_blocks(&here, &blocks, width);
     // A canvas the text shows is not shown again below it: not by its file, nor by an attachment of its title alone.
-    let canvases = text::canvases_shown(&here, &blocks);
+    let canvases = text::canvases_shown(&here, &blocks, false);
     if m.edited.is_some() {
         let mark = Span::styled(" (edited)", Style::default().fg(super::theme::p().dim));
         match body.last_mut() {
@@ -1624,7 +1624,9 @@ pub fn message_body(here: &Here, m: &Message, width: usize, summary: bool, thumb
             .collect();
         cut_canvases.extend(canvases.iter().filter(|id| !shown.contains(&Some((*id).clone()))).cloned());
         out.push(collapse_note(hidden, &expand_key(), width));
-        for id in cut_canvases.iter().filter(|id| !m.files.iter().any(|f| f.is_canvas() && f.id == **id)) {
+        // (Not another workspace's: a row leads into the one shown.)
+        let own = text::canvases_shown(&here, &blocks, true);
+        for id in cut_canvases.iter().filter(|id| own.contains(id) && !m.files.iter().any(|f| f.is_canvas() && f.id == **id)) {
             out.push(canvas_row(&here, &canvas_file(&here, m, id)).0);
         }
     } else if kept > 0 && out.len() - text_from > kept + 1 && !m.files.iter().any(File::is_snippet) {
@@ -3830,6 +3832,33 @@ mod tests {
         // Its row above the files' own, in their order.
         let m = Message { files: vec![File { name: "a.pdf".into(), ..Default::default() }, File { id: "F2".into(), title: "Plan".into(), mode: "quip".into(), ..Default::default() }], ..message(20, &[(3, canvas("F2")), (18, canvas("F1"))]) };
         assert_eq!(shown(&m, false), (vec!["line 3 📋 Plan".into(), row], vec!["F2".into(), "F1".into()]));
+    }
+
+    #[test]
+    fn a_canvas_of_another_workspace_has_no_row_under_the_cut() {
+        let ws = Workspace::default();
+        let workspaces = vec![("https://acme.slack.com/".to_string(), "T1".to_string()), ("https://beta.slack.com/".to_string(), "T2".to_string())];
+        let names = vec!["acme".to_string(), "beta".to_string()];
+        let url = "https://beta.slack.com/docs/T2/F3";
+        let text: String = (1..=20).map(|n| format!("line {n}\n")).chain([format!("<{url}>")]).collect();
+        let m = msg("1.0", "U1", &text);
+        let open = std::collections::HashSet::from(["1.0".to_string()]);
+        let none = std::collections::HashSet::new();
+        let drawn = |expanded| {
+            let fold = crate::tui::applink::Fold { limit: 12, expanded: Some(expanded), ..Default::default() };
+            let here = Here { workspaces: &workspaces, names: &names, fold, ..Here::alone(&ws) };
+            let lines = message_body(&here, &m, 60, false, &|_, _| None).0;
+            let owners = vec![Some("1.0".to_string()); lines.len()];
+            let mut leads: Vec<String> = link_spots(&here, &[&m], &lines, &owners).into_iter().map(|s| s.url).collect();
+            leads.dedup();
+            (plain(&lines), leads)
+        };
+        let (rows, leads) = drawn(&none);
+        assert!(rows.len() == 13 && rows[12].starts_with("+9 more lines"), "{rows:?}");
+        assert!(leads.is_empty(), "{leads:?}");
+        let (rows, leads) = drawn(&open);
+        assert!(rows.contains(&"↪ beta · a canvas".to_string()), "{rows:?}");
+        assert_eq!(leads, [url]);
     }
 
     #[test]

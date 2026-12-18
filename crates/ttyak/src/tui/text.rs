@@ -267,8 +267,9 @@ pub fn links_shown(here: &Here, blocks: &[Block]) -> Vec<(String, String, Option
     out
 }
 
-/// The canvases a document shows, each once: put into it, or linked (in this profile's workspaces).
-pub fn canvases_shown(here: &Here, blocks: &[Block]) -> Vec<String> {
+/// The canvases a document shows, each once: put into it, or linked (in this profile's workspaces; `own`: in the one
+/// shown only).
+pub fn canvases_shown(here: &Here, blocks: &[Block], own: bool) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for b in blocks {
         let items: Vec<&Inline> = match b {
@@ -279,7 +280,10 @@ pub fn canvases_shown(here: &Here, blocks: &[Block]) -> Vec<String> {
         for i in items {
             let id = match i {
                 Inline::Canvas { id, .. } => Some(id.clone()),
-                Inline::Link { url, .. } => super::applink::canvas_of(url).filter(|_| inline_link(here, i).is_some_and(|(_, _, app)| app.is_some())),
+                Inline::Link { url, .. } => super::applink::canvas_of(url).filter(|_| {
+                    let at = inline_link(here, i).and_then(|(_, _, app)| super::applink::workspace_of(&app?, here.workspaces, here.shown));
+                    at.is_some_and(|at| !own || at == here.shown)
+                }),
                 _ => None,
             };
             out.extend(id.filter(|id| !out.contains(id)));
