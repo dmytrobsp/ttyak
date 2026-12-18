@@ -432,6 +432,22 @@ struct App {
     loading: bool,
 }
 
+/// Hand on the people `looked_up` finds (None: one that failed), those of every `wait` together.
+async fn people_in_batches(looked_up: impl futures_util::Stream<Item = Option<User>>, wait: Duration, mut send: impl FnMut(Vec<User>)) {
+    use futures_util::StreamExt;
+    let mut looked_up = std::pin::pin!(looked_up);
+    while let Some(first) = looked_up.next().await {
+        let mut people: Vec<User> = first.into_iter().collect();
+        let end = tokio::time::Instant::now() + wait;
+        while let Ok(Some(next)) = tokio::time::timeout_at(end, looked_up.next()).await {
+            people.extend(next);
+        }
+        if !people.is_empty() {
+            send(people);
+        }
+    }
+}
+
 /// The most unknown people a canvas names that are looked up for it.
 const CANVAS_PEOPLE: usize = 50;
 
@@ -4781,15 +4797,13 @@ impl App {
         }
         let (client, tx) = (self.client.clone(), self.net.clone());
         tokio::spawn(async move {
-            // (In one go: the canvas is laid out again once.)
-            let mut people = Vec::new();
-            for user in unknown {
-                match client.user_info(&user).await {
-                    Ok(u) => people.push(u),
-                    Err(e) => tracing::warn!("users.info {user}: {e}"),
-                }
-            }
-            let _ = tx.send(Net::People(people));
+            use futures_util::StreamExt;
+            // (A few at a time, and together: the canvas is laid out again for each batch.)
+            let looked_up = futures_util::stream::iter(unknown).map(|user| {
+                let client = client.clone();
+                async move { client.user_info(&user).await.inspect_err(|e| tracing::warn!("users.info {user}: {e}")).ok() }
+            });
+            people_in_batches(looked_up.buffer_unordered(4), Duration::from_secs(1), |people| drop(tx.send(Net::People(people)))).await;
         });
     }
 
@@ -15393,6 +15407,19 @@ mod tests {
         super::handle_net(&mut app, msg);
         reading(&mut app, html);
         assert!(said(&mut app, "@nina"));
+    }
+
+    #[tokio::test]
+    async fn a_slow_look_up_does_not_hold_back_the_other_names() {
+        use futures_util::StreamExt;
+        let user = |id: &str| slack_core::types::User { id: id.into(), ..Default::default() };
+        let looked_up = futures_util::stream::iter([0, 0, 400, 0]).map(|ms| async move {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            (ms == 0).then(|| user("U1")).or(Some(user("U2")))
+        });
+        let mut batches: Vec<usize> = Vec::new();
+        super::people_in_batches(looked_up.buffer_unordered(2), std::time::Duration::from_millis(100), |people| batches.push(people.len())).await;
+        assert_eq!(batches, [3, 1]);
     }
 
     #[tokio::test]

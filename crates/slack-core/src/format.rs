@@ -321,10 +321,13 @@ pub fn message_blocks(text: &str, blocks: &[Value]) -> Vec<Block> {
 
 /// A message's `text` as it is edited (saving sends the text alone): where the blocks hold a canvas or a link to a
 /// message that the text lacks, its address stands in its place, at the end when the place can't be told. `canvas`
-/// gives a canvas' address by its id and the element's own address. None: the blocks hold something not known here,
-/// which would be lost.
+/// gives a canvas' address by its id and the element's own address. None: the blocks hold something not known here, or
+/// something beside the rich text (a table), which would be lost.
 pub fn edit_text(text: &str, blocks: &[Value], canvas: &dyn Fn(&str, &str) -> String) -> Option<String> {
     const INLINE: [&str; 11] = ["text", "link", "user", "channel", "usergroup", "broadcast", "emoji", "date", "color", "canvas", "message_mention"];
+    if blocks.iter().any(|b| b["type"] == "rich_text") && blocks.iter().any(|b| b["type"] != "rich_text") {
+        return None;
+    }
     // The lines of the blocks (sections, quotes, items).
     let mut lines: Vec<&Vec<Value>> = Vec::new();
     for part in blocks.iter().filter(|b| b["type"] == "rich_text").flat_map(|b| b["elements"].as_array().into_iter().flatten()) {
@@ -357,7 +360,14 @@ pub fn edit_text(text: &str, blocks: &[Value], canvas: &dyn Fn(&str, &str) -> St
             let (link, there) = if kind == "canvas" {
                 let id = el["file_id"].as_str().unwrap_or("");
                 let address = canvas(id, &address);
-                (if address.is_empty() { id.to_string() } else { format!("<{}>", escape(&address)) }, word_at(&out, at, id))
+                // Right where the text was followed to, whatever the id is next to (what comes next, or the next one's
+                // id); else as a word of its own.
+                let next = line.get(k + 1).map(|e| if e["type"] == "canvas" { e["file_id"].as_str().unwrap_or("").to_string() } else { escape(e["text"].as_str().unwrap_or("")) });
+                let here = out[at..].strip_prefix(id).filter(|rest| {
+                    sure && !id.is_empty() && (!rest.starts_with(char::is_alphanumeric) || next.is_some_and(|n| !n.is_empty() && rest.starts_with(&n)))
+                });
+                let there = here.map(|_| at..at + id.len()).or_else(|| word_at(&out, at, id));
+                (if address.is_empty() { id.to_string() } else { format!("<{}>", escape(&address)) }, there)
             } else {
                 let label = el["text"].as_str().filter(|t| !t.is_empty() && *t != address).map(|t| format!("|{}", escape(t))).unwrap_or_default();
                 let there = [escape(&address), address.clone()].iter().find_map(|a| word_at(&out, at, a));
@@ -431,7 +441,6 @@ fn place_of(text: &str, at: usize, el: &Value) -> Option<std::ops::Range<usize>>
     match s("type") {
         "text" => {
             let own = s("text");
-            let spaces = own.len() - own.trim_end().len();
             let found = if own.trim().is_empty() {
                 at..at
             } else {
@@ -442,7 +451,8 @@ fn place_of(text: &str, at: usize, el: &Value) -> Option<std::ops::Range<usize>>
                 }
                 r
             };
-            let more: usize = text[found.end..].chars().take_while(|c| c.is_whitespace()).take(spaces).map(char::len_utf8).sum();
+            let spaces = &own[own.trim_end().len()..];
+            let more: usize = text[found.end..].chars().zip(spaces.chars()).take_while(|(there, c)| there == c).map(|(c, _)| c.len_utf8()).sum();
             Some(found.start..found.end + more)
         }
         "link" => {
@@ -678,6 +688,32 @@ mod tests {
         let item = |elements: Value| serde_json::json!({"type": "rich_text_section", "elements": elements});
         let list = serde_json::json!([item(serde_json::json!([t("intro\n")])), {"type": "rich_text_list", "style": "bullet", "elements": [item(serde_json::json!([t("one")])), item(serde_json::json!([canvas, t(" two")]))]}]);
         assert_eq!(edited_in("intro\n• one\n• two", list), Some(format!("intro\n• one\n• <{DOC}> two")));
+    }
+
+    #[test]
+    fn an_edit_finds_bare_ids_side_by_side() {
+        let canvas = |id: &str| serde_json::json!({"type": "canvas", "file_id": id, "url": ""});
+        let t = |s: &str| serde_json::json!({"type": "text", "text": s});
+        let a = |id: &str| format!("<https://acme.slack.com/docs/T1/{id}>");
+        let both = format!("{}{}", a("F1"), a("F12"));
+        assert_eq!(edited("F1F12", serde_json::json!([canvas("F1"), canvas("F12")])), Some(both.clone()));
+        assert_eq!(edited("seeF1now", serde_json::json!([t("see"), canvas("F1"), t("now")])), Some(format!("see{}now", a("F1"))));
+        // One that is not there is not taken out of another's id.
+        assert_eq!(edited("F12", serde_json::json!([canvas("F1"), canvas("F12")])), Some(both));
+    }
+
+    #[test]
+    fn an_edit_puts_a_canvas_on_its_own_line() {
+        let canvas = serde_json::json!({"type": "canvas", "file_id": "F0EXAMPLE", "url": DOC});
+        assert_eq!(edited("two\nthree", serde_json::json!([{"type": "text", "text": "two "}, canvas, {"type": "text", "text": "\nthree"}])), Some(format!("two <{DOC}>\nthree")));
+    }
+
+    #[test]
+    fn a_message_with_a_block_beside_its_text_is_not_edited() {
+        let text = serde_json::json!({"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": [{"type": "text", "text": "a"}]}]});
+        let none = |_: &str, _: &str| String::new();
+        assert_eq!(edit_text("a", &[text.clone(), serde_json::json!({"type": "table", "rows": []})], &none), None);
+        assert_eq!(edit_text("a", &[text], &none).as_deref(), Some("a"));
     }
 
     #[test]

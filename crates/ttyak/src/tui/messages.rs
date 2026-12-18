@@ -1547,6 +1547,22 @@ pub fn build_shown(here: &Here, shown: &[&Message], from: usize, to: usize, widt
     (out, owners, slots)
 }
 
+fn attachment_bar(att: &serde_json::Value) -> Span<'static> {
+    Span::styled("▍ ", Style::default().fg(attachment_color(att).unwrap_or(super::theme::p().quote_bar)))
+}
+
+/// An attachment's title, beside its bar. `fallback` is a plain-text copy for clients that cannot show the rest: only
+/// when there is nothing else (no title, no text).
+fn attachment_title(ws: &Workspace, att: &serde_json::Value, width: usize) -> Vec<Line<'static>> {
+    let bare = att["text"].as_str().is_none_or(str::is_empty);
+    let title = att["title"].as_str().or_else(|| att["fallback"].as_str().filter(|_| bare)).unwrap_or("");
+    if title.is_empty() {
+        return vec![];
+    }
+    let bar = vec![attachment_bar(att)];
+    text::wrap(vec![Span::styled(text::without_cells(ws, &format::unescape(title)), Style::default().add_modifier(Modifier::BOLD))], width, bar.clone(), bar)
+}
+
 /// Text, files (with room for thumbnails), reactions and (with `summary`) the thread summary
 /// of one message. Slot lines are relative to the returned lines.
 pub fn message_body(here: &Here, m: &Message, width: usize, summary: bool, thumb_size: ThumbSize) -> (Vec<Line<'static>>, Vec<ImageSlot>) {
@@ -1556,8 +1572,9 @@ pub fn message_body(here: &Here, m: &Message, width: usize, summary: bool, thumb
     let mut out = Vec::new();
     let blocks = format::message_blocks(&m.text, &m.blocks);
     let mut body = text::render_blocks(&here, &blocks, width);
-    // What the text shows already is not shown again below it.
+    // A canvas the text shows is not shown again below it: not by its file, nor by an attachment of its title alone.
     let canvases = text::canvases_shown(&here, &blocks);
+    let mut titles: Vec<(String, &serde_json::Value)> = Vec::new();
     if m.edited.is_some() {
         let mark = Span::styled(" (edited)", Style::default().fg(super::theme::p().dim));
         match body.last_mut() {
@@ -1573,15 +1590,14 @@ pub fn message_body(here: &Here, m: &Message, width: usize, summary: bool, thumb
     }
     let text_from = out.len();
     out.extend(body);
-    for att in m.attachments.iter().filter(|att| !super::applink::only_names_canvas(&here, att, &canvases)) {
-        let detail = att["text"].as_str().unwrap_or("");
-        // `fallback` is a plain-text copy for clients that cannot show the rest: only when there is
-        // nothing else (no title, no text).
-        let title = att["title"].as_str().or_else(|| att["fallback"].as_str().filter(|_| detail.is_empty())).unwrap_or("");
-        let bar = Span::styled("▍ ", Style::default().fg(attachment_color(att).unwrap_or(super::theme::p().quote_bar)));
-        if !title.is_empty() {
-            out.extend(text::wrap(vec![Span::styled(text::without_cells(ws, &format::unescape(title)), Style::default().add_modifier(Modifier::BOLD))], width, vec![bar.clone()], vec![bar.clone()]));
+    for att in &m.attachments {
+        if let Some(id) = super::applink::only_names_canvas(&here, att, &canvases) {
+            titles.push((id, att));
+            continue;
         }
+        let detail = att["text"].as_str().unwrap_or("");
+        out.extend(attachment_title(ws, att, width));
+        let bar = attachment_bar(att);
         if !detail.is_empty() {
             let doc = format::from_mrkdwn(detail);
             for line in text::render_blocks(&here, &doc, width.saturating_sub(2)) {
@@ -1594,10 +1610,25 @@ pub fn message_body(here: &Here, m: &Message, width: usize, summary: bool, thumb
     // Long text is cut here, in what the text built (not as lines cut after the layout): the pictures, files, "Sent
     // using", reactions and replies below it always show. One hidden line is shown (the note would take its row).
     let kept = here.fold.limit;
+    let mut cut_canvases: Vec<String> = Vec::new();
     if kept > 0 && out.len() - text_from > kept + 1 && !here.fold.expanded.is_some_and(|open| open.contains(&m.ts)) {
         let hidden = out.len() - text_from - kept;
         out.truncate(text_from + kept);
+        // (A canvas whose link is cut does show below.)
+        let shown: Vec<Option<String>> = link_pieces(text::links_shown(&here, &blocks), out[text_from..].iter().enumerate())
+            .into_iter()
+            .map(|s| match s.app.map(|a| a.target) {
+                Some(super::applink::Target::File { file, canvas: true }) => Some(file),
+                _ => super::applink::canvas_of(&s.url),
+            })
+            .collect();
+        cut_canvases.extend(canvases.iter().filter(|id| !shown.contains(&Some((*id).clone()))).cloned());
         out.push(collapse_note(hidden, &expand_key(), width));
+        for id in cut_canvases.iter().filter(|id| !m.files.iter().any(|f| f.is_canvas() && f.id == **id)) {
+            if let Some((_, att)) = titles.iter().find(|(named, _)| named == id) {
+                out.extend(attachment_title(ws, att, width));
+            }
+        }
     } else if kept > 0 && out.len() - text_from > kept + 1 && !m.files.iter().any(File::is_snippet) {
         // Expanded (and long enough to be cut): the way back is said on its last row (a snippet's, when it has one).
         out.extend(collapse_hint(&expand_key(), None, width));
@@ -1615,7 +1646,7 @@ pub fn message_body(here: &Here, m: &Message, width: usize, summary: bool, thumb
             "📎 "
         };
         if file.is_canvas() {
-            if canvases.contains(&file.id) {
+            if canvases.contains(&file.id) && !cut_canvases.contains(&file.id) {
                 continue;
             }
             out.push(canvas_row(&here, file).0);
@@ -3698,6 +3729,7 @@ mod tests {
         // With more in it, or of something else: it stays.
         assert_eq!(rows(&here, &with(serde_json::json!([{"title": "Plan", "title_link": url, "text": "its first words"}]))), ["read 📋 Plan", "▍ Plan", "▍ its first words"]);
         assert_eq!(rows(&here, &with(serde_json::json!([{"title": "Other", "title_link": "https://x.y/"}]))), ["read 📋 Plan", "▍ Other"]);
+        assert_eq!(rows(&here, &with(serde_json::json!([{"title": "Plan", "title_link": "https://x.y/"}]))), ["read 📋 Plan", "▍ Plan"], "it leads elsewhere");
         // Another canvas attached has its row; so has one that is not in the text.
         let m = Message { files: vec![file("F1", "Plan"), file("F2", "Second")], ..base.clone() };
         assert_eq!(rows(&here, &m), ["read 📋 Plan", "📋 Second  Canvas"]);
@@ -3713,6 +3745,48 @@ mod tests {
         assert_eq!(crate::tui::open::things(&m, Some(&here)).len(), 1);
         let m = Message { blocks: blocks(serde_json::json!({"type": "link", "url": url})), ..base };
         assert_eq!(crate::tui::open::things(&m, Some(&here)).len(), 1);
+    }
+
+    #[test]
+    fn a_canvas_under_the_cut_keeps_its_row() {
+        let ws = Workspace::default();
+        let workspaces = vec![("https://acme.slack.com/".to_string(), "T1".to_string())];
+        let names = vec!["acme".to_string()];
+        let url = "https://acme.slack.com/docs/T1/F1";
+        let open = std::collections::HashSet::from(["1.0".to_string()]);
+        let none = std::collections::HashSet::new();
+        // Twenty lines, the canvas on line `at`; cut after 12, or (`whole`) expanded.
+        let rows = |at: usize, whole: bool, el: &serde_json::Value, files: bool| {
+            let mut elements = vec![];
+            for n in 1..=20 {
+                if n == at {
+                    elements.push(el.clone());
+                }
+                elements.push(serde_json::json!({"type": "text", "text": format!(" line {n}\n")}));
+            }
+            let file = File { id: "F1".into(), title: "Plan".into(), mode: "quip".into(), ..Default::default() };
+            let m = Message {
+                blocks: vec![serde_json::json!({"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": elements}]})],
+                files: if files { vec![file] } else { vec![] },
+                attachments: vec![serde_json::json!({"title": "Plan", "title_link": url})],
+                ..msg("1.0", "U1", "")
+            };
+            let fold = crate::tui::applink::Fold { limit: 12, expanded: Some(if whole { &open } else { &none }), ..Default::default() };
+            let here = Here { workspaces: &workspaces, names: &names, fold, ..Here::alone(&ws) };
+            plain(&message_body(&here, &m, 60, false, &|_, _| None).0).into_iter().filter(|r| r.contains("Plan") || r.contains("Canvas") || r.contains("more lines")).collect::<Vec<_>>()
+        };
+        for el in [serde_json::json!({"type": "canvas", "file_id": "F1", "url": url}), serde_json::json!({"type": "link", "url": url})] {
+            let cut = |rows: Vec<String>| (rows.iter().any(|r| r.starts_with("+8 more lines") || r.starts_with("+9 more lines")), rows.into_iter().filter(|r| !r.contains("more lines")).collect::<Vec<_>>());
+            // (Without the file its title: from the attachment once the address leads to it.)
+            let shown = |at, files| cut(rows(at, false, &el, files));
+            assert_eq!(shown(3, true), (true, vec!["📋 Plan line 3".to_string()]), "in the lines shown");
+            assert_eq!(shown(18, true), (true, vec!["📋 Plan  Canvas".to_string()]), "under the cut");
+            assert_eq!(shown(18, false), (true, vec!["▍ Plan".to_string()]), "no file: the attachment");
+            assert_eq!(shown(3, false).1.len(), 1);
+            for at in [3, 18] {
+                assert_eq!(rows(at, true, &el, true), [format!("📋 Plan line {at}")], "expanded: once");
+            }
+        }
     }
 
     #[test]

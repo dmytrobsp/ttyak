@@ -379,19 +379,24 @@ pub fn canvas_of(url: &str) -> Option<String> {
     }
 }
 
-/// Whether attachment `att` says nothing but the title of one of `canvases`, which the message's text shows already.
-pub fn only_names_canvas(here: &Here, att: &serde_json::Value, canvases: &[String]) -> bool {
+/// The one of `canvases` (those in the message's text) that attachment `att` says nothing but the title of: one it
+/// leads to, or, without an address of its own, one of that title.
+pub fn only_names_canvas(here: &Here, att: &serde_json::Value, canvases: &[String]) -> Option<String> {
     let s = |k: &str| att[k].as_str().filter(|v| !v.is_empty());
     if canvases.is_empty() || s("text").is_some() {
-        return false;
+        return None;
     }
     let title = s("title").or(s("fallback")).and_then(|t| titled(&slack_core::format::unescape(t)));
-    let leads = |id: &String| ["title_link", "from_url", "original_url"].iter().any(|k| s(k).and_then(canvas_of).as_ref() == Some(id));
-    canvases.iter().any(|id| match (canvas_title(here, id), &title) {
-        (Some(known), Some(title)) => known == *title,
-        // (Its title is not known yet.)
-        _ => leads(id),
-    })
+    let addresses: Vec<&str> = ["title_link", "from_url", "original_url"].iter().filter_map(|k| s(k)).collect();
+    let names = |id: &&String| {
+        let leads = addresses.iter().any(|a| canvas_of(a).as_ref() == Some(*id));
+        match (canvas_title(here, id), &title) {
+            (Some(known), Some(title)) => known == *title && (leads || addresses.is_empty()),
+            // (Its title is not known yet.)
+            _ => leads,
+        }
+    };
+    canvases.iter().find(names).cloned()
 }
 
 /// The address of canvas `id` for a browser: `given` (the element's own) when it is Slack's, else made from the
