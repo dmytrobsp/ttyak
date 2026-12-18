@@ -17,15 +17,15 @@ with its line in `SHA256SUMS`.
 
 ## Attestations
 
-With the [GitHub CLI](https://cli.github.com) (for version 0.14.0):
+With the [GitHub CLI](https://cli.github.com) (for version 0.14.1):
 
 ```sh
-gh attestation verify ttyak-0.14.0-x86_64-linux.zip -R dmytrobsp/ttyak --source-ref refs/tags/v0.14.0 \
+gh attestation verify ttyak-0.14.1-x86_64-linux.zip -R dmytrobsp/ttyak --source-ref refs/tags/v0.14.1 \
   --signer-workflow dmytrobsp/ttyak/.github/workflows/release.yml
 ```
 
 passes only for a file this repository's release workflow (`.github/workflows/release.yml`) built from the tag
-`v0.14.0`; with another tag it fails ("expected SourceRepositoryRef to be refs/tags/…").
+`v0.14.1`; with another tag it fails ("expected SourceRepositoryRef to be refs/tags/…").
 
 ## If it doesn't work
 
