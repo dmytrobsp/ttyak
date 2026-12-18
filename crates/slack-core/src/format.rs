@@ -307,6 +307,147 @@ pub fn message_blocks(text: &str, blocks: &[Value]) -> Vec<Block> {
     from_rich_text(blocks).filter(|b| !b.is_empty()).unwrap_or_else(|| from_mrkdwn(text))
 }
 
+/// A message's `text` as it is edited (saving sends the text alone): where the blocks hold a canvas or a link to a
+/// message that the text lacks, its address stands in its place, at the end when the place can't be told. `canvas`
+/// gives a canvas' address by its id and the element's own address. None: the blocks hold something not known here,
+/// which would be lost.
+pub fn edit_text(text: &str, blocks: &[Value], canvas: &dyn Fn(&str, &str) -> String) -> Option<String> {
+    const INLINE: [&str; 11] = ["text", "link", "user", "channel", "usergroup", "broadcast", "emoji", "date", "color", "canvas", "message_mention"];
+    // The lines of the blocks (sections, quotes, items).
+    let mut lines: Vec<&Vec<Value>> = Vec::new();
+    for part in blocks.iter().filter(|b| b["type"] == "rich_text").flat_map(|b| b["elements"].as_array().into_iter().flatten()) {
+        match part["type"].as_str().unwrap_or("") {
+            "rich_text_section" | "rich_text_quote" | "rich_text_preformatted" => lines.extend(part["elements"].as_array()),
+            "rich_text_list" => lines.extend(part["elements"].as_array().into_iter().flatten().filter_map(|item| item["elements"].as_array())),
+            _ => return None,
+        }
+    }
+    if lines.iter().flat_map(|l| l.iter()).any(|el| !INLINE.contains(&el["type"].as_str().unwrap_or(""))) {
+        return None;
+    }
+    let first_is_text = blocks.iter().find(|b| b["type"] == "rich_text").is_some_and(|b| b["elements"][0]["type"] == "rich_text_section");
+    let mut out = text.to_string();
+    // How far the text was followed, and whether the element last looked at ends there.
+    let (mut at, mut sure);
+    at = 0;
+    for (n, line) in lines.into_iter().enumerate() {
+        sure = n == 0 && first_is_text;
+        for (k, el) in line.iter().enumerate() {
+            let kind = el["type"].as_str().unwrap_or("");
+            if !matches!(kind, "canvas" | "message_mention") {
+                match place_of(&out, at, el) {
+                    Some(found) => (at, sure) = (found.end, sure || !blank(el)),
+                    None => sure = false,
+                }
+                continue;
+            }
+            let address = unescape(el["url"].as_str().unwrap_or(""));
+            let (link, there) = if kind == "canvas" {
+                let id = el["file_id"].as_str().unwrap_or("");
+                let address = canvas(id, &address);
+                (if address.is_empty() { id.to_string() } else { format!("<{}>", escape(&address)) }, word_at(&out, at, id))
+            } else {
+                let label = el["text"].as_str().filter(|t| !t.is_empty() && *t != address).map(|t| format!("|{}", escape(t))).unwrap_or_default();
+                let there = [escape(&address), address.clone()].iter().find_map(|a| word_at(&out, at, a));
+                (if address.is_empty() { escape(el["text"].as_str().unwrap_or("")) } else { format!("<{}{label}>", escape(&address)) }, there)
+            };
+            if let Some(there) = there {
+                // In an address already, or Slack's bare id for it.
+                let addressed = kind == "message_mention" || out[..there.start].ends_with(['/', '<']) || in_angles(&out, there.start);
+                let end = if addressed { close_of(&out, there.end) } else { there.start + link.len() };
+                if !addressed {
+                    out.replace_range(there, &link);
+                }
+                (at, sure) = (end, true);
+                continue;
+            }
+            let ends = |el: Option<&Value>, at_end: bool| el.and_then(|e| e["text"].as_str()).is_some_and(|t| if at_end { t.ends_with(char::is_whitespace) } else { t.starts_with(char::is_whitespace) });
+            let (before, after) = (k.checked_sub(1).and_then(|k| line.get(k)), line.get(k + 1));
+            let next = after.filter(|e| !blank(e)).and_then(|e| place_of(&out, at, e));
+            let place = if sure { Some(at) } else { next.map(|r| r.start) };
+            let pos = place.unwrap_or(out.len());
+            let mut piece = link;
+            if !out[..pos].is_empty() && !out[..pos].ends_with(char::is_whitespace) && (place.is_none() || ends(before, true)) {
+                piece.insert(0, ' ');
+            }
+            if pos < out.len() && !out[pos..].starts_with(char::is_whitespace) && ends(after, false) {
+                piece.push(' ');
+            }
+            out.insert_str(pos, &piece);
+            (at, sure) = (pos + piece.len(), true);
+        }
+    }
+    Some(out)
+}
+
+/// `s` as Slack writes it in a message's text.
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// A text element of spaces alone.
+fn blank(el: &Value) -> bool {
+    el["type"] == "text" && el["text"].as_str().is_none_or(|t| t.trim().is_empty())
+}
+
+/// Where `word` stands in `text` from `at` on, not as a part of a longer one.
+fn word_at(text: &str, at: usize, word: &str) -> Option<std::ops::Range<usize>> {
+    if word.is_empty() {
+        return None;
+    }
+    let letter = |c: char| c.is_alphanumeric();
+    let found = text[at..].match_indices(word).map(|(n, _)| at + n..at + n + word.len());
+    found.into_iter().find(|r| !text[..r.start].ends_with(letter) && !text[r.end..].starts_with(letter))
+}
+
+/// Whether `at` is in a `<…>`.
+fn in_angles(text: &str, at: usize) -> bool {
+    text[..at].rfind('<').is_some_and(|open| !text[open..at].contains('>'))
+}
+
+/// The end of the `<…>` that `at` is in (`at` itself outside one).
+fn close_of(text: &str, at: usize) -> usize {
+    if in_angles(text, at) { text[at..].find('>').map_or(text.len(), |n| at + n + 1) } else { at }
+}
+
+/// Where `el` (neither a canvas nor a link to a message) stands in a message's `text` from `at` on, with the spaces
+/// that end it.
+fn place_of(text: &str, at: usize, el: &Value) -> Option<std::ops::Range<usize>> {
+    let s = |k: &str| el[k].as_str().unwrap_or("");
+    let find = |what: &str| text[at..].find(what).map(|n| at + n..at + n + what.len());
+    let angles = |what: String| find(&what).map(|r| r.start..close_of(text, r.end));
+    match s("type") {
+        "text" => {
+            let own = s("text");
+            let spaces = own.len() - own.trim_end().len();
+            let found = if own.trim().is_empty() {
+                at..at
+            } else {
+                let last = own.trim().rsplit('\n').next().unwrap_or("").trim();
+                let mut r = find(&escape(own.trim())).or_else(|| find(&escape(last)))?;
+                if el["style"].is_object() {
+                    r.end += text[r.end..].len() - text[r.end..].trim_start_matches(['*', '_', '~', '`']).len();
+                }
+                r
+            };
+            let more: usize = text[found.end..].chars().take_while(|c| c.is_whitespace()).take(spaces).map(char::len_utf8).sum();
+            Some(found.start..found.end + more)
+        }
+        "link" => {
+            let url = unescape(s("url"));
+            angles(escape(&url)).or_else(|| angles(url))
+        }
+        "user" => angles(format!("<@{}", s("user_id"))),
+        "channel" => angles(format!("<#{}", s("channel_id"))),
+        "usergroup" => angles(format!("<!subteam^{}", s("usergroup_id"))),
+        "broadcast" => angles(format!("<!{}", s("range"))),
+        "date" => angles("<!date^".into()),
+        "emoji" => find(&format!(":{}:", s("name"))),
+        "color" => find(s("value")),
+        _ => None,
+    }
+}
+
 /// Decode a rich_text `unicode` value (`1f468-200d-1f4bb`) into a string.
 pub fn decode_unicode(hex: &str) -> Option<String> {
     hex.split('-').map(|h| u32::from_str_radix(h, 16).ok().and_then(char::from_u32)).collect()
@@ -330,6 +471,31 @@ pub fn plain_text(blocks: &[Block], name_of: &dyn Fn(&Inline) -> String) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_edited_text_is_never_cut_in_a_character() {
+        let pieces = ["é ", "F1", "<https://x.y/F1>", "<@U1", "*日本*", "&amp;", " ", "\n", "/F1>", "x"];
+        let els = [
+            serde_json::json!({"type": "text", "text": "é "}),
+            serde_json::json!({"type": "text", "text": " 日本", "style": {"bold": true}}),
+            serde_json::json!({"type": "canvas", "file_id": "F1", "url": ""}),
+            serde_json::json!({"type": "message_mention", "url": "https://x.y/é?a&b", "text": "é|>"}),
+            serde_json::json!({"type": "user", "user_id": "U1"}),
+            serde_json::json!({"type": "canvas"}),
+            serde_json::json!({"type": "text", "text": "\u{3000}"}),
+        ];
+        let mut seed = 5u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..20_000 {
+            let text: String = (0..next(6)).map(|_| pieces[next(pieces.len())]).collect();
+            let line: Vec<Value> = (0..next(5)).map(|_| els[next(els.len())].clone()).collect();
+            let blocks = [serde_json::json!({"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": line}]})];
+            assert!(edit_text(&text, &blocks, &|id, _| format!("https://x.y/{id}")).is_some());
+        }
+    }
 
     fn b() -> Style {
         Style { bold: true, ..Default::default() }
@@ -457,6 +623,63 @@ mod tests {
             {"type": "text", "text": "a "}, {"type": "canvas", "file_id": "F1", "url": "https://acme.slack.com/docs/T1/F1"}, {"type": "text", "text": " "},
             {"type": "channel", "channel_id": "C1"}, {"type": "broadcast", "range": "here"}, {"type": "usergroup", "usergroup_id": "S1"}, {"type": "novelty"}]}]})];
         assert_eq!(from_rich_text(&blocks).unwrap(), vec![Block::Code("a https://acme.slack.com/docs/T1/F1 <#C1>@here<!subteam^S1>[novelty]".into())]);
+    }
+
+    const DOC: &str = "https://acme.slack.com/docs/T1/F0EXAMPLE";
+
+    /// `text` as it is edited, with one section of `elements`.
+    fn edited(text: &str, elements: Value) -> Option<String> {
+        edited_in(text, serde_json::json!([{"type": "rich_text_section", "elements": elements}]))
+    }
+
+    fn edited_in(text: &str, parts: Value) -> Option<String> {
+        edit_text(text, &[serde_json::json!({"type": "rich_text", "elements": parts})], &|id, _| format!("https://acme.slack.com/docs/T1/{id}"))
+    }
+
+    #[test]
+    fn an_edit_keeps_the_message_s_canvases() {
+        let t = |s: &str| serde_json::json!({"type": "text", "text": s});
+        let bold = |s: &str| serde_json::json!({"type": "text", "text": s, "style": {"bold": true}});
+        let canvas = serde_json::json!({"type": "canvas", "file_id": "F0EXAMPLE", "url": DOC});
+        let around = serde_json::json!([t("Proposal & more: "), canvas, t(" please read")]);
+        let want = format!("Proposal &amp; more: <{DOC}> please read");
+        assert_eq!(edited("Proposal &amp; more: F0EXAMPLE please read", around.clone()), Some(want.clone()), "the bare id");
+        for there in [format!("Proposal &amp; more: <{DOC}> please read"), format!("Proposal &amp; more: <{DOC}|Plan> please read")] {
+            assert_eq!(edited(&there, around.clone()), Some(there), "the address");
+        }
+        assert_eq!(edited("Proposal &amp; more:  please read", around.clone()), Some(want.clone()), "neither");
+        assert_eq!(edited("Proposal &amp; more: please read", around.clone()), Some(want), "one space for both");
+        assert_eq!(edited("something else", around), Some(format!("something else <{DOC}>")), "its place can't be told");
+        assert_eq!(edited("read", serde_json::json!([t("read "), canvas])), Some(format!("read <{DOC}>")));
+        assert_eq!(edited("first", serde_json::json!([canvas, t(" first")])), Some(format!("<{DOC}> first")));
+        assert_eq!(edited("", serde_json::json!([canvas])), Some(format!("<{DOC}>")));
+        // After what is not plain text.
+        assert_eq!(edited("see *this* <@U1>  :tada:", serde_json::json!([t("see "), bold("this"), canvas, t(" "), {"type": "user", "user_id": "U1"}, t(" "), canvas, t(" "), {"type": "emoji", "name": "tada"}])), Some(format!("see *this*<{DOC}> <@U1> <{DOC}> :tada:")));
+        // In a list: before what follows it.
+        let item = |elements: Value| serde_json::json!({"type": "rich_text_section", "elements": elements});
+        let list = serde_json::json!([item(serde_json::json!([t("intro\n")])), {"type": "rich_text_list", "style": "bullet", "elements": [item(serde_json::json!([t("one")])), item(serde_json::json!([canvas, t(" two")]))]}]);
+        assert_eq!(edited_in("intro\n• one\n• two", list), Some(format!("intro\n• one\n• <{DOC}> two")));
+    }
+
+    #[test]
+    fn an_edit_keeps_links_to_messages() {
+        let url = "https://acme.slack.com/archives/C1/p1729440000123456?thread_ts=1.2&cid=C1";
+        let escaped = url.replace('&', "&amp;");
+        let mention = serde_json::json!([{"type": "text", "text": "as in "}, {"type": "message_mention", "url": escaped, "text": "that one"}]);
+        assert_eq!(edited("as in", mention.clone()), Some(format!("as in <{escaped}|that one>")));
+        assert_eq!(edited(&format!("as in <{escaped}>"), mention), Some(format!("as in <{escaped}>")));
+    }
+
+    #[test]
+    fn a_message_with_something_unknown_is_not_edited() {
+        for parts in [
+            serde_json::json!([{"type": "rich_text_section", "elements": [{"type": "text", "text": "a"}, {"type": "novelty", "text": "words"}]}]),
+            serde_json::json!([{"type": "rich_text_list", "elements": [{"type": "rich_text_section", "elements": [{"type": "novelty"}]}]}]),
+            serde_json::json!([{"type": "rich_text_novelty", "elements": []}]),
+        ] {
+            assert_eq!(edited_in("a words", parts.clone()), None, "{parts}");
+        }
+        assert_eq!(edit_text("a", &[], &|_, _| String::new()).as_deref(), Some("a"), "no blocks: the text is all there is");
     }
 
     #[test]

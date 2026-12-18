@@ -40,6 +40,8 @@ pub const PRESS_TO_REPLY: &str = "Press {key} to reply";
 pub const EDIT_FIRST: &str = "finish or cancel the edit first (Enter saves, Esc cancels)";
 /// Its message is no longer where the box can save it.
 pub const EDIT_NOT_HERE: &str = "the message is not here any more: the edit stays (Esc cancels it)";
+/// The message holds an element ttyak doesn't know, which saving its text would drop.
+pub const EDIT_UNKNOWN: &str = "this message holds something ttyak can't edit: use Slack's app";
 /// The view was left with an edit open: kept as the draft of the message's thread (or conversation).
 pub const EDIT_KEPT: &str = "the unsaved edit is kept as a draft where the message is";
 /// ... where a draft was kept already.
@@ -50,7 +52,7 @@ pub const EDIT_QUIT: &str = "an unsaved edit is open and can't be kept as a draf
 pub const OPENS_HERE: &str = "{key} opens it here";
 
 /// The feed's words, for the locale template.
-pub const WORDS: &[&str] = &[MISSING, CUT, MORE_ONE, MORE, OTHERS, NEW, UP_TO_DATE, REPLY_IN, PRESS_TO_REPLY, EDIT_FIRST, EDIT_NOT_HERE, EDIT_KEPT, EDIT_DROPPED, EDIT_QUIT, OPENS_HERE];
+pub const WORDS: &[&str] = &[MISSING, CUT, MORE_ONE, MORE, OTHERS, NEW, UP_TO_DATE, REPLY_IN, PRESS_TO_REPLY, EDIT_FIRST, EDIT_NOT_HERE, EDIT_UNKNOWN, EDIT_KEPT, EDIT_DROPPED, EDIT_QUIT, OPENS_HERE];
 
 /// A thread's place in the feed: `rows` are its lines (header to its last reply, not the blank rows and
 /// rule after it), `unread_rows` those of its unread replies with the "new" rule (empty: none).

@@ -1552,7 +1552,12 @@ impl App {
             self.status = "you can only edit your own messages".into();
             return;
         }
-        let text = m.text.clone();
+        // (Saving sends the text alone: what only the blocks hold goes into it.)
+        let here = super::applink::Here { workspaces: &self.addresses, shown: self.workspace, ..super::applink::Here::alone(&self.ws) };
+        let Some(text) = slack_core::format::edit_text(&m.text, &m.blocks, &|id, given| super::applink::canvas_address(&here, id, given)) else {
+            self.status = super::i18n::tr(super::feed::EDIT_UNKNOWN).into_owned();
+            return;
+        };
         if matches!(t.shown, Shown::Feed | Shown::Activity) {
             // One edit at a time: the open one is never replaced.
             if self.view_edit.is_some() {
@@ -15269,6 +15274,28 @@ mod tests {
             go(&mut app, KeyCode::Esc, KeyModifiers::NONE);
             assert!(app.overlay().is_none(), "{how}");
         }
+    }
+
+    #[tokio::test]
+    async fn editing_a_message_keeps_its_canvas() {
+        let (url, mut asked) = fake_slack(&[]).await;
+        let (mut app, _net) = canvas_c1(&url);
+        app.ws.self_id = "U2".into();
+        let m = &mut app.ws.timelines.get_mut("C1").unwrap().messages;
+        m[2].text = "read F1".into();
+        m[3].blocks = vec![serde_json::json!({"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": [{"type": "novelty", "text": "odd"}]}]})];
+        let edit = |app: &mut super::App, k: u32| {
+            app.messages.select(Some(top_ts(k as _)));
+            drawn(app);
+            app.message_action(super::Action::Edit, false);
+        };
+        edit(&mut app, 4);
+        assert_eq!((app.status.as_str(), app.composer.editing.is_some(), app.focus), (super::super::feed::EDIT_UNKNOWN, false, super::Focus::Messages));
+        edit(&mut app, 3);
+        assert_eq!(app.composer.text(), "read <https://acme.slack.com/docs/T0/F1>");
+        app.save_edit(false);
+        let sent = asked_for(&mut asked, "chat.update").await;
+        assert!(sent.contains("docs%2FT0%2FF1"), "{sent}");
     }
 
     /// An open canvas with `html` in it.
