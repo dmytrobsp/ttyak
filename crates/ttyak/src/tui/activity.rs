@@ -756,6 +756,11 @@ impl Activity {
         self.links.iter().filter(|l| l.3).filter_map(|(_, _, app, _)| app.as_ref())
     }
 
+    /// The links into the profile's workspaces drawn now.
+    pub fn app_links(&self) -> impl Iterator<Item = &AppLink> {
+        self.links.iter().filter_map(|(_, _, app, _)| app.as_ref())
+    }
+
     /// Any link drawn at a terminal position: its address and where it goes in ttyak.
     pub fn link_under(&self, column: u16, row: u16) -> Option<(String, Option<AppLink>)> {
         if !self.area.contains((column, row).into()) {

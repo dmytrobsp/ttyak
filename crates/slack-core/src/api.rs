@@ -697,6 +697,11 @@ impl Client {
 
     // ---- files -----------------------------------------------------------------------------
 
+    /// A file as Slack knows it now (`files.info`).
+    pub async fn file_info(&self, file: &str) -> Result<File> {
+        self.call_field("files.info", "file", &[("file", file.into())]).await
+    }
+
     /// Download a file (a picture, a custom emoji, a snippet…) over https.
     pub async fn download(&self, url: &str) -> Result<Vec<u8>> {
         let resp = self.download_request(url)?.send().await?.error_for_status()?;

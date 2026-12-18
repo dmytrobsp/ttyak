@@ -24,6 +24,10 @@ pub enum Inline {
     Link { url: String, label: Option<String>, style: Style },
     /// `unicode` is the hex code point sequence from rich_text (`1f44b`, `1f468-200d-1f4bb`).
     Emoji { name: String, unicode: Option<String> },
+    /// A canvas put into the text: its file's id and address (it comes without a title).
+    Canvas { id: String, url: String },
+    /// An element of a kind not known here that says nothing for itself: the kind.
+    Unknown(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +40,19 @@ pub enum Block {
 
 fn text(s: &str, style: Style) -> Inline {
     Inline::Text { text: s.to_string(), style }
+}
+
+/// Another person's text as it can be drawn: without control characters, the characters that reorder text and the
+/// invisible ones; a line break or a tab is a space.
+pub fn printable(s: &str) -> String {
+    s.chars()
+        .filter_map(|c| match c {
+            '\n' | '\t' | '\u{2028}' | '\u{2029}' => Some(' '),
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{200B}' | '\u{2060}' | '\u{FEFF}' => None,
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect()
 }
 
 /// Decode the three HTML entities Slack escapes in text.
@@ -59,6 +76,7 @@ fn rich_inlines(elements: &Value) -> Vec<Inline> {
     let mut out = Vec::new();
     for el in elements.as_array().into_iter().flatten() {
         let s = |k: &str| el[k].as_str().map(String::from);
+        let has = |k: &str| el[k].as_str().is_some_and(|v| !v.is_empty());
         match el["type"].as_str().unwrap_or("") {
             "text" => out.push(text(el["text"].as_str().unwrap_or(""), style_of(el))),
             // The address comes HTML-escaped (`&amp;`), as in mrkdwn text.
@@ -68,9 +86,16 @@ fn rich_inlines(elements: &Value) -> Vec<Inline> {
             "usergroup" => out.push(Inline::Usergroup { id: s("usergroup_id").unwrap_or_default(), handle: None }),
             "broadcast" => out.push(Inline::Broadcast(s("range").unwrap_or_else(|| "here".into()))),
             "emoji" => out.push(Inline::Emoji { name: s("name").unwrap_or_default(), unicode: s("unicode") }),
-            "date" => out.push(text(el["fallback"].as_str().unwrap_or(""), Style::default())),
-            "color" => out.push(text(el["value"].as_str().unwrap_or(""), Style::default())),
-            _ => {}
+            "date" if has("fallback") => out.push(text(el["fallback"].as_str().unwrap_or(""), Style::default())),
+            "color" if has("value") => out.push(text(el["value"].as_str().unwrap_or(""), Style::default())),
+            "canvas" if has("file_id") => out.push(Inline::Canvas { id: s("file_id").unwrap_or_default(), url: unescape(el["url"].as_str().unwrap_or("")) }),
+            // A link to a message (its `text`: the author's words, or the address again).
+            "message_mention" if has("url") => out.push(Inline::Link { url: unescape(el["url"].as_str().unwrap_or("")), label: s("text").filter(|t| !t.is_empty()), style: style_of(el) }),
+            kind => out.push(match ["text", "url", "name", "fallback"].into_iter().find(|k| has(k)) {
+                Some("url") => Inline::Link { url: unescape(el["url"].as_str().unwrap_or("")), label: None, style: style_of(el) },
+                Some(k) => text(el[k].as_str().unwrap_or(""), style_of(el)),
+                None => Inline::Unknown(if kind.is_empty() { "?" } else { kind }.to_string()),
+            }),
         }
     }
     out
@@ -84,7 +109,11 @@ fn preformatted_text(elements: &Value) -> String {
             Inline::Link { url, label, .. } => label.unwrap_or(url),
             Inline::Emoji { name, .. } => format!(":{name}:"),
             Inline::User { id } => format!("<@{id}>"),
-            _ => String::new(),
+            Inline::Channel { id, .. } => format!("<#{id}>"),
+            Inline::Usergroup { id, .. } => format!("<!subteam^{id}>"),
+            Inline::Broadcast(range) => format!("@{range}"),
+            Inline::Canvas { id, url } => if url.is_empty() { id } else { url },
+            Inline::Unknown(kind) => format!("[{kind}]"),
         })
         .collect()
 }
@@ -108,6 +137,7 @@ pub fn from_rich_text(blocks: &[Value]) -> Option<Vec<Block>> {
                         items,
                     });
                 }
+                _ if el["elements"].is_array() => out.push(Block::Paragraph(rich_inlines(&el["elements"]))),
                 _ => {}
             }
         }
@@ -369,5 +399,70 @@ mod tests {
         assert!(matches!(&doc[1], Block::List { ordered: true, .. }));
         assert_eq!(doc[2], Block::Code("code".into()));
         assert!(from_rich_text(&[]).is_none());
+    }
+
+    fn section(elements: Value) -> Vec<Inline> {
+        let blocks = [serde_json::json!({"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": elements}]})];
+        match from_rich_text(&blocks).unwrap().remove(0) {
+            Block::Paragraph(items) => items,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_canvas_in_the_text_is_kept() {
+        let got = section(serde_json::json!([{"type": "text", "text": "read "}, {"type": "canvas", "file_id": "F1", "url": "https://acme.slack.com/docs/T1/F1?a=1&amp;b=2"}]));
+        assert_eq!(got, vec![text("read ", Style::default()), Inline::Canvas { id: "F1".into(), url: "https://acme.slack.com/docs/T1/F1?a=1&b=2".into() }]);
+    }
+
+    #[test]
+    fn a_message_mention_is_a_link_to_the_message() {
+        let url = "https://acme.slack.com/archives/C1/p1729440000123456";
+        let mention = |text: Value| section(serde_json::json!([{"type": "message_mention", "channel_id": "C1", "message_ts": "1729440000.123456", "url": url, "text": text, "author_id": "U1"}]));
+        assert_eq!(mention("the plan".into()), vec![Inline::Link { url: url.into(), label: Some("the plan".into()), style: Style::default() }]);
+        assert_eq!(mention(Value::Null), vec![Inline::Link { url: url.into(), label: None, style: Style::default() }]);
+    }
+
+    #[test]
+    fn an_unknown_element_shows_what_it_has() {
+        let one = |el: Value| section(Value::Array(vec![el])).into_iter().next();
+        let all = serde_json::json!({"type": "novelty", "text": "words", "url": "https://x.y/", "name": "a name", "fallback": "instead", "style": {"bold": true}});
+        let without = |keys: &[&str]| {
+            let mut el = all.clone();
+            keys.iter().for_each(|k| drop(el.as_object_mut().unwrap().remove(*k)));
+            one(el)
+        };
+        assert_eq!(one(all.clone()), Some(text("words", b())));
+        assert_eq!(without(&["text"]), Some(Inline::Link { url: "https://x.y/".into(), label: None, style: b() }));
+        assert_eq!(without(&["text", "url"]), Some(text("a name", b())));
+        assert_eq!(without(&["text", "url", "name"]), Some(text("instead", b())));
+        assert_eq!(without(&["text", "url", "name", "fallback"]), Some(Inline::Unknown("novelty".into())));
+        // Known ones without what they should have.
+        assert_eq!(one(serde_json::json!({"type": "canvas", "url": "https://x.y/"})), Some(Inline::Link { url: "https://x.y/".into(), label: None, style: Style::default() }));
+        assert_eq!(one(serde_json::json!({"type": "message_mention", "text": "gone"})), Some(text("gone", Style::default())));
+        assert_eq!(one(serde_json::json!({"type": "date", "timestamp": 1})), Some(Inline::Unknown("date".into())));
+        assert_eq!(one(serde_json::json!({"type": "date", "timestamp": 1, "fallback": "today"})), Some(text("today", Style::default())));
+        assert_eq!(one(serde_json::json!({"odd": 1})), Some(Inline::Unknown("?".into())));
+    }
+
+    #[test]
+    fn an_unknown_part_of_a_rich_text_shows_its_elements() {
+        let blocks = [serde_json::json!({"type": "rich_text", "elements": [{"type": "rich_text_novelty", "elements": [{"type": "text", "text": "words"}]}]})];
+        assert_eq!(from_rich_text(&blocks).unwrap(), vec![Block::Paragraph(vec![text("words", Style::default())])]);
+    }
+
+    #[test]
+    fn a_code_block_keeps_every_element() {
+        let blocks = [serde_json::json!({"type": "rich_text", "elements": [{"type": "rich_text_preformatted", "elements": [
+            {"type": "text", "text": "a "}, {"type": "canvas", "file_id": "F1", "url": "https://acme.slack.com/docs/T1/F1"}, {"type": "text", "text": " "},
+            {"type": "channel", "channel_id": "C1"}, {"type": "broadcast", "range": "here"}, {"type": "usergroup", "usergroup_id": "S1"}, {"type": "novelty"}]}]})];
+        assert_eq!(from_rich_text(&blocks).unwrap(), vec![Block::Code("a https://acme.slack.com/docs/T1/F1 <#C1>@here<!subteam^S1>[novelty]".into())]);
+    }
+
+    #[test]
+    fn printable_text() {
+        assert_eq!(printable("a\u{1b}[31mb\u{202e}c\u{2066}d\u{0}\u{9b}\u{200b}"), "a[31mbcd");
+        assert_eq!(printable("one\ntwo\tthree\u{2028}four"), "one two three four", "breaks are spaces");
+        assert_eq!(printable("👨\u{200d}💻 é"), "👨\u{200d}💻 é", "an emoji's joiner stays");
     }
 }

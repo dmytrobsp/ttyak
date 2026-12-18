@@ -321,7 +321,7 @@ const LOADING_OLDER: &str = "Loading older messages…";
 const BEGINNING: &str = "— beginning of conversation —";
 
 /// The pane's words shown through `tr`.
-pub const WORDS: &[&str] = &[LOADING_OLDER, BEGINNING, MORE_NEW_ABOVE, COLLAPSED_ONE, COLLAPSED, COLLAPSED_ONE_UNBOUND, COLLAPSED_UNBOUND, SNIPPET_LOADING, SNIPPET_FAILED, COLLAPSE_HINT, COLLAPSE_HINT_VIEW];
+pub const WORDS: &[&str] = &[LOADING_OLDER, BEGINNING, MORE_NEW_ABOVE, COLLAPSED_ONE, COLLAPSED, COLLAPSED_ONE_UNBOUND, COLLAPSED_UNBOUND, SNIPPET_LOADING, SNIPPET_FAILED, COLLAPSE_HINT, COLLAPSE_HINT_VIEW, text::CANVAS];
 
 /// Under the first lines of a long message: how many are left, and the key that shows them (`{key}`, `{n}`).
 const COLLAPSED_ONE: &str = "+1 more line · {key} to expand";
@@ -563,6 +563,11 @@ impl MessagePane {
     /// The links to messages drawn now whose author is worth asking for (their message's preview does not name them).
     pub fn authors_wanted(&self) -> impl Iterator<Item = &AppLink> {
         self.links.iter().filter(|l| l.3).filter_map(|(_, _, app, _)| app.as_ref())
+    }
+
+    /// The links into the profile's workspaces drawn now.
+    pub fn app_links(&self) -> impl Iterator<Item = &AppLink> {
+        self.links.iter().filter_map(|(_, _, app, _)| app.as_ref())
     }
 
     #[cfg(test)]

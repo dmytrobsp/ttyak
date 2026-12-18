@@ -124,6 +124,8 @@ enum Net {
     FullImage { id: String, result: Result<image::DynamicImage, String> },
     /// A linked message's author: Slack's answer (None: no such message), or why there is none (the request failed).
     LinkAuthor { channel: String, ts: String, result: Result<Option<slack_core::types::Message>, String> },
+    /// The title of a canvas put into a message's text (None: Slack has none for it), or the request failed.
+    CanvasTitle { id: String, result: Result<Option<String>, ()> },
     /// A thumbnail finished loading.
     Thumb { id: String, result: Result<ratatui_image::sliced::SlicedProtocol, String> },
     /// A permalink to copy.
@@ -2810,7 +2812,7 @@ impl App {
                 }
                 self.profile = super::profile::ProfileCard::new(vec![user]);
             }
-            Target::File { file } => self.open_file_link(&file),
+            Target::File { file, .. } => self.open_file_link(&file),
         }
     }
 
@@ -4799,6 +4801,32 @@ impl App {
         }
     }
 
+    /// Ask for the titles of the canvases that are drawn now without one (this workspace's only), a few at a time.
+    fn request_canvas_titles(&mut self) {
+        let shown = self.workspace;
+        let links = self.messages.app_links().chain(self.thread_pane.app_links()).chain(self.threads.app_links()).chain(self.activity.app_links());
+        let drawn: Vec<String> = links
+            .filter(|l| super::applink::workspace_of(l, &self.addresses, shown) == Some(shown))
+            .filter_map(|l| match &l.target {
+                super::applink::Target::File { file, canvas: true } => Some(file.clone()),
+                _ => None,
+            })
+            .collect();
+        for id in self.ws.canvases.next_requests(drawn.iter().map(String::as_str), std::time::Instant::now()) {
+            let (client, tx) = (self.client.clone(), self.net.clone());
+            tokio::spawn(async move {
+                let result = match client.file_info(&id).await {
+                    Err(e) if slack_core::api::is_unanswered(&e) => {
+                        tracing::debug!("a canvas' title: {e:#}");
+                        Err(())
+                    }
+                    other => Ok(other.ok().map(|f| if f.title.is_empty() { f.name } else { f.title })),
+                };
+                let _ = tx.send(Net::CanvasTitle { id, result });
+            });
+        }
+    }
+
     /// Start loading thumbnails that were on screen but not cached yet.
     fn request_thumbs(&mut self) {
         let view = self.huddle_view.as_mut().map(|v| std::mem::take(&mut v.wanted)).unwrap_or_default();
@@ -5762,6 +5790,7 @@ async fn run_workspace(
             app.maybe_load_older();
             app.request_feed_replies();
             app.request_authors();
+            app.request_canvas_titles();
             app.request_activity_messages();
             app.request_activity_page();
             app.request_huddles();
@@ -7393,6 +7422,7 @@ fn handle_net(app: &mut App, msg: Net) {
                 app.authors.fail(&channel, &ts, std::time::Instant::now());
             }
         },
+        Net::CanvasTitle { id, result } => app.ws.canvas_titled(&id, result, std::time::Instant::now()),
         Net::Replies { channel, ts, page } => {
             let tl = app.ws.threads.entry(super::state::thread_key(&channel, &ts)).or_default();
             for m in page.messages {
@@ -8579,7 +8609,7 @@ mod tests {
         // The desktop app's thread link: the thread, its parent selected.
         let thread = hit_of(Target::Message { channel: "C1".into(), ts: "1.0".into(), thread_ts: Some("1.0".into()) }).unwrap();
         assert_eq!((thread.ts.as_str(), thread.thread_ts.as_deref()), ("1.0", Some("1.0")));
-        assert!(hit_of(Target::Person { user: "U1".into() }).is_none() && hit_of(Target::File { file: "F1".into() }).is_none());
+        assert!(hit_of(Target::Person { user: "U1".into() }).is_none() && hit_of(Target::File { file: "F1".into(), canvas: false }).is_none());
     }
 
     #[test]
@@ -15017,6 +15047,59 @@ mod tests {
         assert!(!app.thread_pane.expanded.is_empty());
         app.close_thread();
         assert!(app.thread_pane.expanded.is_empty(), "the thread closed");
+    }
+
+    /// The rows drawn, as they read (without the addresses of the links).
+    fn read_rows(app: &mut super::App) -> Vec<String> {
+        let plain = |row: String| row.split("\x1b]8;;").map(|part| part.split_once("\x1b\\").map_or(part, |(_, text)| text)).collect::<String>();
+        drawn(app).into_iter().map(plain).collect()
+    }
+
+    fn said(app: &mut super::App, what: &str) -> bool {
+        read_rows(app).iter().any(|r| r.contains(what))
+    }
+
+    #[tokio::test]
+    async fn a_canvas_title_is_asked_once_and_keeps_the_place() {
+        let (url, mut asked) = fake_slack(&[("files.info", r#"{"ok":true,"file":{"id":"F1","title":"Quarterly, long enough to need more than one row of this pane, and then some more words, and more of them after those, to the bitterend"}}"#)]).await;
+        let (mut app, mut net) = test_app_at(&url);
+        app.addresses = vec![("https://acme.slack.com/".into(), "T0".into())];
+        app.workspaces = vec!["acme".into()];
+        app.ws.conversations.insert("C1".into(), slack_core::types::Conversation { id: "C1".into(), name: "chan1".into(), is_channel: true, is_member: true, ..Default::default() });
+        app.loading = false;
+        app.jump_to("C1");
+        settle(&mut app, false);
+        let mut messages: Vec<slack_core::types::Message> = (1..=80).map(|k| slack_core::types::Message { ts: top_ts(k), user: Some("U2".into()), text: format!("message number {k:03}"), ..Default::default() }).collect();
+        messages[39].blocks = vec![serde_json::json!({"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": [{"type": "text", "text": "read "}, {"type": "canvas", "file_id": "F1", "url": "https://acme.slack.com/docs/T0/F1"}]}]})];
+        app.ws.timelines.insert("C1".into(), super::super::state::Timeline { messages, loaded: true, ..Default::default() });
+        // Not drawn: not asked for.
+        drawn(&mut app);
+        app.request_canvas_titles();
+        assert!(app.ws.canvases.next_requests(["F1"].into_iter(), std::time::Instant::now()) == ["F1"], "not asked for while it is not on screen");
+        app.ws.canvases = Default::default();
+        app.messages.select(Some(top_ts(38)));
+        assert!(said(&mut app, "📋") && said(&mut app, "Canvas"));
+        let row = |app: &mut super::App, what: &str| drawn(app).iter().position(|l| l.contains(what));
+        let before = row(&mut app, "number 044");
+        assert!(before.is_some());
+        app.request_canvas_titles();
+        app.request_canvas_titles();
+        let msg = loop {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(10), net.recv()).await.expect("an answer").unwrap();
+            if matches!(msg, super::Net::CanvasTitle { .. }) {
+                break msg;
+            }
+        };
+        super::handle_net(&mut app, msg);
+        assert!(said(&mut app, "Quarterly") && !said(&mut app, "Canvas"));
+        app.request_canvas_titles();
+        let mut infos = 0;
+        while let Ok(Some(req)) = tokio::time::timeout(std::time::Duration::from_millis(300), asked.recv()).await {
+            infos += usize::from(req.contains("/api/files.info "));
+        }
+        assert_eq!(infos, 1, "asked once");
+        assert!(said(&mut app, "bitterend"));
+        assert_eq!(row(&mut app, "number 044"), before, "the view kept its place: {:?}", drawn(&mut app));
     }
 
     #[tokio::test]

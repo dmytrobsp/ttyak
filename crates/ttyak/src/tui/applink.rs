@@ -9,7 +9,8 @@ pub enum Target {
     Conversation { channel: String },
     Message { channel: String, ts: String, thread_ts: Option<String> },
     Person { user: String },
-    File { file: String },
+    /// `canvas`: the link or the element it comes from says it is one.
+    File { file: String, canvas: bool },
 }
 
 impl Target {
@@ -118,7 +119,7 @@ pub fn parse(url: &str) -> Option<AppLink> {
         ["team", u] => Target::Person { user: id(u)? },
         ["files", u, f, ..] => {
             id(u)?;
-            Target::File { file: id(f)? }
+            Target::File { file: id(f)?, canvas: false }
         }
         _ => return None,
     };
@@ -270,6 +271,119 @@ impl Authors {
     }
 }
 
+/// What is known of a canvas' title.
+#[derive(Debug, Clone, PartialEq)]
+enum Title {
+    Known(String),
+    /// Asked for, after this many failures.
+    Asked(u8),
+    /// Deleted, no access, or not a canvas: it stays `Canvas`.
+    Missing,
+    /// The request failed this many times (the network, or Slack's rate limits).
+    Failed(u8),
+}
+
+/// How many canvases are asked for at once, and how often one is asked for again after its request failed.
+const TITLES_IN_FLIGHT: usize = 3;
+const TITLE_TRIES: u8 = 3;
+
+/// The titles of the canvases put into messages' text (they come without one), by file id, for the session: asked of
+/// Slack for those on screen, a few at a time, each once when Slack answers.
+#[derive(Debug, Default)]
+pub struct CanvasTitles {
+    by_id: std::collections::HashMap<String, Title>,
+    in_flight: usize,
+    /// Nothing is asked before this (a request failed).
+    paused_until: Option<std::time::Instant>,
+}
+
+impl CanvasTitles {
+    pub fn get(&self, id: &str) -> Option<&str> {
+        match self.by_id.get(id)? {
+            Title::Known(title) => Some(title),
+            _ => None,
+        }
+    }
+
+    /// The canvases to ask for now, of those `drawn`: not asked for yet, up to the limit in flight. None while paused
+    /// after a failure.
+    pub fn next_requests<'a>(&mut self, drawn: impl Iterator<Item = &'a str>, now: std::time::Instant) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.paused_until.is_some_and(|until| now < until) {
+            return out;
+        }
+        for id in drawn {
+            if self.in_flight >= TITLES_IN_FLIGHT {
+                break;
+            }
+            // (How often it failed stays with it while it is asked for again.)
+            let tries = match self.by_id.get(id) {
+                None => 0,
+                Some(Title::Failed(n)) if *n < TITLE_TRIES => *n,
+                Some(_) => continue,
+            };
+            self.by_id.insert(id.to_string(), Title::Asked(tries));
+            self.in_flight += 1;
+            out.push(id.to_string());
+        }
+        out
+    }
+
+    /// Slack's answer for canvas `id` (None: no such canvas, or no title), or the request failed: asked for again when
+    /// it is drawn, after a pause, a few times at most.
+    pub fn finish(&mut self, id: &str, result: Result<Option<String>, ()>, now: std::time::Instant) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        let tries = match self.by_id.get(id) {
+            Some(Title::Asked(n)) => *n,
+            // (Known meanwhile: the canvas was opened.)
+            _ => return,
+        };
+        let state = match result {
+            Ok(title) => title.and_then(|t| titled(&t)).map_or(Title::Missing, Title::Known),
+            Err(()) => {
+                self.paused_until = Some(now + AUTHORS_PAUSE);
+                Title::Failed(tries + 1)
+            }
+        };
+        self.by_id.insert(id.to_string(), state);
+    }
+
+    /// Canvas `id`'s title is `title` (it was opened).
+    pub fn know(&mut self, id: &str, title: &str) {
+        if let Some(title) = titled(title) {
+            self.by_id.insert(id.to_string(), Title::Known(title));
+        }
+    }
+}
+
+/// A canvas' title as it is drawn (none: it has none).
+fn titled(title: &str) -> Option<String> {
+    Some(slack_core::format::printable(title).trim().to_string()).filter(|t| !t.is_empty())
+}
+
+/// The title of canvas `id`: as a file of the message it is in names it, or as Slack answered for it.
+pub fn canvas_title(here: &Here, id: &str) -> Option<String> {
+    let carried = here.message.and_then(|m| m.files.iter().find(|f| f.id == id)).and_then(|f| titled(&f.title));
+    carried.or_else(|| here.ws.canvases.get(id).map(str::to_string))
+}
+
+/// The address of canvas `id` for a browser: `given` (the element's own) when it is Slack's, else made from the
+/// workspace shown.
+pub fn canvas_address(here: &Here, id: &str, given: &str) -> String {
+    if slack_core::api::slack_https_url(given).is_some() {
+        return given.to_string();
+    }
+    let made = here.workspaces.get(here.shown).filter(|_| self::id(id).is_some());
+    made.map(|(url, team)| format!("{}/docs/{team}/{id}", url.trim_end_matches('/'))).unwrap_or_default()
+}
+
+/// Where a canvas put into a message's text leads: the canvas `id` in the workspace shown (the element's own address
+/// has no say). None without the profile's workspaces.
+pub fn canvas_link(here: &Here, id: &str) -> Option<AppLink> {
+    let (_, team) = here.workspaces.get(here.shown)?;
+    Some(AppLink { team: Team::Id(team.clone()), target: Target::File { file: id.to_string(), canvas: true } })
+}
+
 /// Whether the author of the message `link` points to is worth asking Slack for: a link to a message whose own
 /// message's link preview does not name them already (`here.message`: the message the link is in).
 pub fn wants_author(link: &AppLink, here: &Here) -> bool {
@@ -380,7 +494,8 @@ fn readable(link: &AppLink, here: &Here, author_text: Option<&str>) -> Option<St
             format!("{} › {what}", conversation(ws, channel))
         }
         Target::Person { user } => known_user(ws, user).map_or_else(|| "someone's profile".to_string(), |n| format!("{n}'s profile")),
-        Target::File { file } => {
+        Target::File { file, canvas: true } => canvas_title(here, file).map_or_else(|| "a canvas".to_string(), |t| format!("canvas {t}")),
+        Target::File { file, canvas: false } => {
             let carried = here.message.and_then(|m| m.files.iter().find(|f| f.id == *file));
             carried.map(|f| if f.title.is_empty() { &f.name } else { &f.title }).filter(|n| !n.is_empty()).map_or_else(|| "a file".to_string(), |n| format!("file {n}"))
         }
@@ -445,8 +560,41 @@ mod tests {
         );
         assert_eq!(parse("https://app.slack.com/client/T0001/C0123"), Some(AppLink { team: Team::Id("T0001".into()), target: conv("C0123") }));
         assert_eq!(parse("https://acme.slack.com/team/U0001"), host("acme.slack.com", Target::Person { user: "U0001".into() }));
-        assert_eq!(parse("https://acme.slack.com/files/U0001/F0001/report.pdf"), host("acme.slack.com", Target::File { file: "F0001".into() }));
+        assert_eq!(parse("https://acme.slack.com/files/U0001/F0001/report.pdf"), host("acme.slack.com", Target::File { file: "F0001".into(), canvas: false }));
         assert_eq!(parse("HTTPS://ACME.SLACK.COM/archives/C0123/"), host("acme.slack.com", conv("C0123")));
+    }
+
+    #[test]
+    fn canvas_titles_are_asked_for_once() {
+        let now = std::time::Instant::now();
+        let mut t = CanvasTitles::default();
+        assert_eq!(t.next_requests(["F1", "F2", "F1", "F3", "F4"].into_iter(), now), ["F1", "F2", "F3"], "each once, a few at a time");
+        assert!(t.next_requests(["F1", "F4"].into_iter(), now).is_empty());
+        t.finish("F1", Ok(Some("The \u{202e}plan\n2".into())), now);
+        t.finish("F2", Ok(None), now);
+        t.finish("F3", Ok(Some("  ".into())), now);
+        assert_eq!((t.get("F1"), t.get("F2"), t.get("F3"), t.get("F4")), (Some("The plan 2"), None, None, None));
+        assert_eq!(t.next_requests(["F1", "F2", "F3", "F4"].into_iter(), now), ["F4"], "an answer is not asked for again, whatever it was");
+        // Known from elsewhere (the canvas was opened).
+        t.know("F2", "Renamed");
+        t.know("F1", "");
+        assert_eq!((t.get("F1"), t.get("F2")), (Some("The plan 2"), Some("Renamed")));
+    }
+
+    #[test]
+    fn a_failed_canvas_title_is_not_asked_for_in_a_loop() {
+        let mut now = std::time::Instant::now();
+        let mut t = CanvasTitles::default();
+        let mut asked = 0;
+        for _ in 0..1000 {
+            for id in t.next_requests(["F1"].into_iter(), now) {
+                asked += 1;
+                t.finish(&id, Err(()), now);
+                assert!(t.next_requests(["F1", "F2"].into_iter(), now).is_empty(), "a pause first");
+            }
+            now += std::time::Duration::from_secs(5);
+        }
+        assert_eq!(asked, 3);
     }
 
     #[test]

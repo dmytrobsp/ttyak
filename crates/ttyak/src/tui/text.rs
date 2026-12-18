@@ -202,6 +202,14 @@ fn link_shown(here: &Here, url: &str, label: Option<&str>) -> (String, Option<Ap
     (super::applink::without_bidi(label.unwrap_or_else(|| url.trim_start_matches("mailto:"))), None)
 }
 
+/// The word for a canvas: in place of a title not known, and of a canvas file's size.
+pub const CANVAS: &str = "Canvas";
+
+/// A canvas in a message's text: `📋 ` and its title.
+fn canvas_shown(here: &Here, id: &str) -> String {
+    format!("📋 {}", super::applink::canvas_title(here, id).unwrap_or_else(|| super::i18n::tr(CANVAS).into_owned()))
+}
+
 /// Spans for one inline element.
 pub fn inline_spans(here: &Here, i: &Inline) -> Vec<Span<'static>> {
     let ws = here.ws;
@@ -221,6 +229,9 @@ pub fn inline_spans(here: &Here, i: &Inline) -> Vec<Span<'static>> {
             vec![Span::styled(shown, text_style(*style).fg(fg).add_modifier(Modifier::UNDERLINED))]
         }
         Inline::Emoji { name, unicode } => vec![Span::raw(emoji_cell(ws, name, unicode.as_deref()))],
+        // (Styled as a link, which it is clicked as: `links_shown`.)
+        Inline::Canvas { id, .. } => vec![Span::styled(canvas_shown(here, id), Style::default().fg(super::theme::p().link).add_modifier(Modifier::UNDERLINED))],
+        Inline::Unknown(kind) => vec![Span::styled(format!("[{}]", format::printable(kind)), Style::default().fg(super::theme::p().dim))],
     }
 }
 
@@ -235,9 +246,13 @@ pub fn links_shown(here: &Here, blocks: &[Block]) -> Vec<(String, String, Option
             Block::Code(_) => continue,
         };
         for i in items {
-            if let Inline::Link { url, label, .. } = i {
-                let (shown, app) = link_shown(here, url, label.as_deref());
-                out.push((url.clone(), shown, app));
+            match i {
+                Inline::Link { url, label, .. } => {
+                    let (shown, app) = link_shown(here, url, label.as_deref());
+                    out.push((url.clone(), shown, app));
+                }
+                Inline::Canvas { id, url } => out.push((super::applink::canvas_address(here, id, url), canvas_shown(here, id), super::applink::canvas_link(here, id))),
+                _ => {}
             }
         }
     }
@@ -452,6 +467,41 @@ mod tests {
         assert_eq!(shown("https://acme.slack.com/archives/C1", Some("the fix")), "↪ the fix");
         assert_eq!(shown("https://x.y/", Some("a\u{202E}b\u{2066}c")), "abc", "no reordering characters in an outside link's label");
         assert_eq!(shown("https://acme.slack.com/archives/C1", Some("\u{202E}xif")), "↪ xif");
+    }
+
+    #[test]
+    fn a_canvas_in_the_text_shows_its_title() {
+        use super::super::applink::{Target, Team};
+        let mut ws = Workspace::default();
+        let workspaces = vec![("https://acme.slack.com/".to_string(), "T1".to_string())];
+        let names = vec!["acme".to_string()];
+        let authors = super::super::applink::Authors::new();
+        let items = vec![Inline::Text { text: "read ".into(), style: Default::default() }, Inline::Canvas { id: "F1".into(), url: "https://elsewhere.example/x".into() }, Inline::Text { text: " now".into(), style: Default::default() }];
+        let blocks = [Block::Paragraph(items.clone())];
+        let row = |ws: &Workspace, message: Option<&slack_core::types::Message>| plain(&render_blocks(&Here { workspaces: &workspaces, names: &names, authors: &authors, message, ..Here::alone(ws) }, &blocks, 60)).join("|");
+        assert_eq!(row(&ws, None), "read 📋 Canvas now", "until its title is known");
+        // A file of the message names it.
+        let m = slack_core::types::Message { files: vec![slack_core::types::File { id: "F1".into(), title: "Carried".into(), ..Default::default() }], ..Default::default() };
+        assert_eq!(row(&ws, Some(&m)), "read 📋 Carried now");
+        ws.canvases.know("F1", "The plan");
+        assert_eq!(row(&ws, None), "read 📋 The plan now");
+        assert_eq!(items.iter().map(|i| inline_plain(&ws, i)).collect::<String>(), "read 📋 The plan now", "copied, in a notification, an excerpt");
+        // It looks like a link and goes to the canvas in this workspace: the address in the message has no say.
+        let here = Here { workspaces: &workspaces, names: &names, authors: &authors, ..Here::alone(&ws) };
+        let span = &inline_spans(&here, &items[1])[0];
+        assert_eq!((span.style.fg, span.style.add_modifier), (Some(crate::tui::theme::p().link), Modifier::UNDERLINED));
+        let links = links_shown(&here, &blocks);
+        assert_eq!(links, [("https://acme.slack.com/docs/T1/F1".to_string(), "📋 The plan".to_string(), Some(AppLink { team: Team::Id("T1".into()), target: Target::File { file: "F1".into(), canvas: true } }))]);
+        assert_eq!(super::super::applink::hover_note(&links[0].0, links[0].2.as_ref(), &here), "↪ opens canvas The plan in ttyak");
+    }
+
+    #[test]
+    fn an_unknown_element_shows_its_kind_dim() {
+        let ws = Workspace::default();
+        let el = Inline::Unknown("novelty".into());
+        let spans = inline_spans(&Here::alone(&ws), &el);
+        assert_eq!((spans.len(), spans.first().map(|s| (s.content.as_ref(), s.style.fg))), (1, Some(("[novelty]", Some(crate::tui::theme::p().dim)))));
+        assert_eq!(inline_plain(&ws, &el), "[novelty]");
     }
 
     #[test]

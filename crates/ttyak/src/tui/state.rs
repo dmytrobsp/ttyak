@@ -154,7 +154,9 @@ pub struct Workspace {
     /// People by their `name` (as group DMs' names spell them) → id, and how many users it was built for (see
     /// [`Workspace::users_changed`]); out of step with the users (some added without that), they are looked through.
     pub(crate) user_names: (usize, HashMap<String, String>),
-    /// Counts the changes to people (names, statuses, pictures) and custom emoji: lines built to show them are built
+    /// The titles of the canvases put into messages' text.
+    pub canvases: super::applink::CanvasTitles,
+    /// Counts the changes to people (names, statuses, pictures), custom emoji and canvas titles: lines built to show them are built
     /// again when it moves (`messages::Look`).
     pub look: u64,
     pub conversations: BTreeMap<String, Conversation>,
@@ -560,6 +562,13 @@ impl Workspace {
             }
         }
         self.user_names = (self.users.len(), names);
+        self.look += 1;
+    }
+
+    /// Slack's answer about canvas `id`'s title ([`CanvasTitles::finish`](super::applink::CanvasTitles::finish)): the
+    /// lines that show it are built again.
+    pub fn canvas_titled(&mut self, id: &str, result: Result<Option<String>, ()>, now: std::time::Instant) {
+        self.canvases.finish(id, result, now);
         self.look += 1;
     }
 
