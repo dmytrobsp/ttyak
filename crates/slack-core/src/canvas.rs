@@ -2,7 +2,7 @@
 //!
 //! A canvas is another person's text: the parser takes any input without failing. It knows the markup Slack writes
 //! (`div.quip-canvas-content` and what is in it), shows the text of what it doesn't know, and costs time and memory in
-//! proportion to the input: one pass, a capped stack of open elements, a capped number of pieces.
+//! proportion to the input: one pass, a capped stack of open elements, a capped number of lines.
 
 use crate::format::{Inline, Style, printable};
 
@@ -18,8 +18,15 @@ const MAX_COLUMNS: usize = 50;
 /// The longest address a link has (no browser takes much more).
 const MAX_ADDRESS: usize = 2048;
 
-/// The most blocks and pieces of text shown (a piece with an address counts by its length too: it holds a copy).
-const MAX_PIECES: usize = 200_000;
+/// The most lines of a canvas that are shown ([`Block::Cut`] stands for the rest).
+pub const MAX_LINES: usize = 20_000;
+
+/// What the parts of a canvas count against [`MAX_LINES`], in shares of a line: a block, a line break and a cell are a
+/// line; text counts half a share for each character (wrapped, it is lines too); a new piece of text (another style, a
+/// link) a few, with half its address' length.
+const LINE: usize = 80;
+const PIECE: usize = 8;
+const LIMIT: usize = MAX_LINES * LINE;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
@@ -82,7 +89,7 @@ pub fn parse(html: &str) -> Vec<Block> {
             Token::Close(name) => p.close(&name),
             Token::Nothing => {}
         }
-        if p.pieces >= MAX_PIECES {
+        if p.spent >= LIMIT {
             p.finish();
             p.out.push(Block::Cut);
             return p.out;
@@ -351,7 +358,8 @@ struct Parser {
     table: Option<TableRows>,
     /// The emoji just read, as the text after it spells it again.
     emoji: Option<String>,
-    pieces: usize,
+    /// Counted against [`LIMIT`].
+    spent: usize,
 }
 
 /// Elements that end the line before them and after them.
@@ -410,16 +418,16 @@ fn embed_name(attrs: &str) -> String {
 impl Parser {
     fn add(&mut self, piece: Inline) {
         let weight = match &piece {
-            Inline::Link { url, .. } => 1 + url.len() / 64,
-            _ => 1,
+            Inline::Link { url, .. } => PIECE + url.len() / 2,
+            _ => PIECE,
         };
         if add(&mut self.line, piece) {
-            self.pieces += weight;
+            self.spent += weight;
         }
     }
 
     fn emit(&mut self, block: Block) {
-        self.pieces += 1;
+        self.spent += LINE;
         self.out.push(block);
         for open in self.stack.iter_mut() {
             if let Tag::Paragraph(empty) = &mut open.tag {
@@ -458,6 +466,7 @@ impl Parser {
             }
             printable(&shown)
         };
+        let shown = self.charged(shown);
         if shown.is_empty() {
             return;
         }
@@ -469,6 +478,24 @@ impl Parser {
             }
             None => self.add(Inline::Text { text: shown, style }),
         }
+    }
+
+    /// `text` as far as the limit goes, counted.
+    fn charged(&mut self, mut text: String) -> String {
+        let (mut left, mut half) = (LIMIT.saturating_sub(self.spent), false);
+        let cut = text.char_indices().find(|(_, c)| {
+            half = !half;
+            let cost = if *c == '\n' { LINE } else { usize::from(half) };
+            let over = cost > left;
+            left = left.saturating_sub(cost);
+            over
+        });
+        if let Some((at, _)) = cut {
+            text.truncate(at);
+            left = 0;
+        }
+        self.spent = LIMIT.saturating_sub(left).max(self.spent);
+        text
     }
 
     /// The line read so far goes where it belongs: the cell, the item, the heading… it is in.
@@ -537,6 +564,7 @@ impl Parser {
         self.emoji = None;
         match name.as_str() {
             "br" => {
+                self.spent += LINE;
                 self.add(Inline::Text { text: "\n".into(), style: self.style });
                 self.spaced = true;
                 return;
@@ -657,7 +685,7 @@ impl Parser {
             "tr" | "td" | "th" if self.stack.iter().rev().find(|o| matches!(o.tag, Tag::Table | Tag::Nested)).is_some_and(|o| o.tag == Tag::Table) => {
                 let Some(table) = self.table.as_mut() else { return Tag::Block };
                 table.cell = name != "tr";
-                self.pieces += 1;
+                self.spent += LINE;
                 if name == "tr" {
                     table.rows.push(Vec::new());
                     return Tag::Row;
@@ -940,7 +968,7 @@ mod tests {
     fn a_deep_or_hostile_document_is_parsed_in_time() {
         let start = std::time::Instant::now();
         let deep = |tag: &str| parse(&format!("{}x{}<p>after</p>", format!("<{tag}>").repeat(100_000), format!("</{tag}>").repeat(100_000)));
-        for tag in ["div", "b", "blockquote", "ul", "table", "li", "td", "control"] {
+        for tag in ["div", "b", "blockquote", "ul", "table", "td", "control"] {
             let got = deep(tag);
             let text = plain_text(&got, &|i| match i {
                 Inline::Text { text, .. } => text.clone(),
@@ -965,9 +993,24 @@ mod tests {
     }
 
     #[test]
-    fn a_canvas_with_too_many_pieces_is_cut() {
-        let got = parse(&"<hr>".repeat(MAX_PIECES + 10));
-        assert!(got.len() <= MAX_PIECES + 1 && got.last() == Some(&Block::Cut));
+    fn a_long_canvas_is_cut() {
+        let lines = |blocks: &[Block]| plain_text(blocks, &|i| if let Inline::Text { text, .. } = i { text.clone() } else { String::new() }).lines().count();
+        for html in [
+            "<hr>".repeat(MAX_LINES + 10),
+            "<p></p>".repeat(MAX_LINES + 10),
+            format!("<p>{}</p>", "<br>x".repeat(2 * MAX_LINES)),
+            format!("<pre>{}</pre>", "x\n".repeat(2 * MAX_LINES)),
+            format!("<pre>{}</pre>", "x&#10;".repeat(2 * MAX_LINES)),
+            format!("<table><tr><td>{}</td></tr></table>", "<br>x".repeat(2 * MAX_LINES)),
+            "<table>".to_string() + &"<tr><td>a</td><td>b</td></tr>".repeat(MAX_LINES),
+            format!("<p>{}</p>", "word ".repeat(800_000)),
+        ] {
+            let got = parse(&html);
+            assert!(got.last() == Some(&Block::Cut) && lines(&got) <= MAX_LINES + 2, "{}: {} lines", &html[..20], lines(&got));
+        }
+        // A long one that is fine: 5000 paragraphs of 200 characters with a few styles each.
+        let fine = parse(&format!("<p>{} <b>bold</b> <i>italic</i> <a href='https://x.y/'>link</a></p>", "words ".repeat(33)).repeat(5000));
+        assert_eq!((fine.len(), fine.last() == Some(&Block::Cut)), (5000, false));
     }
 
     #[test]

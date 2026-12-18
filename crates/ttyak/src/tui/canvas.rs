@@ -71,6 +71,8 @@ struct Laid {
     /// anew.
     units: Vec<Range<usize>>,
     links: Vec<LinkSpot>,
+    /// How many more lines there is room for (a table's count once per column).
+    room: usize,
 }
 
 /// Why a canvas could not be had, in words.
@@ -122,7 +124,18 @@ fn wrapped(here: &Here, items: &[Inline], base: Style, width: usize, first: Vec<
             line.spans.remove(hang);
         }
     }
-    let links = link_pieces(items.iter().filter_map(|i| text::inline_link(here, i)).collect(), lines.iter().enumerate());
+    let mut links = link_pieces(items.iter().filter_map(|i| text::inline_link(here, i)).collect(), lines.iter().enumerate());
+    // (Word by word so far.)
+    for line in &mut lines {
+        let words = std::mem::take(&mut line.spans);
+        for word in words {
+            match line.spans.last_mut() {
+                Some(last) if last.style == word.style => last.content.to_mut().push_str(&word.content),
+                _ => line.spans.push(word),
+            }
+        }
+    }
+    links.dedup_by(|b, a| (a.line, a.col + a.width, &a.url) == (b.line, b.col, &b.url) && a.app == b.app && { a.width += b.width; true });
     (lines, links)
 }
 
@@ -154,9 +167,17 @@ fn fit(natural: &[usize], mut room: usize) -> Option<Vec<usize>> {
 
 impl Laid {
     fn new(here: &Here, blocks: &[Block], width: usize, look: Look) -> Laid {
-        let mut laid = Laid { look, lines: vec![], units: vec![], links: vec![] };
+        let mut laid = Laid { look, lines: vec![], units: vec![], links: vec![], room: canvas::MAX_LINES };
         for block in blocks {
             laid.block(here, block, width);
+            if laid.room == 0 {
+                break;
+            }
+        }
+        if laid.room == 0 && laid.lines.len() > 0 {
+            // (What was cut says so; a canvas cut by the parser says it in its last block.)
+            laid.room = 2;
+            laid.block(here, &Block::Cut, width);
         }
         // A column free on the left.
         for line in &mut laid.lines {
@@ -168,8 +189,25 @@ impl Laid {
         laid
     }
 
-    /// Lines that stay together, below those so far; `links` counted from the first of them, `col` cells in.
+    /// Lines that stay together, below those so far, as many as there is room for; `links` counted from the first.
     fn add(&mut self, lines: Vec<Line<'static>>, links: Vec<LinkSpot>) {
+        self.add_wide(lines, links, 1);
+    }
+
+    /// [`Laid::add`] of lines that count `columns` times.
+    fn add_wide(&mut self, mut lines: Vec<Line<'static>>, mut links: Vec<LinkSpot>, columns: usize) {
+        let columns = columns.max(1);
+        let fit = self.room / columns;
+        if lines.len() > fit {
+            lines.truncate(fit);
+            links.retain(|s| s.line < fit);
+            self.room = 0;
+        } else {
+            self.room -= lines.len() * columns;
+        }
+        if lines.is_empty() {
+            return;
+        }
         let at = self.lines.len();
         self.links.extend(links.into_iter().map(|s| LinkSpot { line: s.line + at, ..s }));
         self.lines.extend(lines);
@@ -205,7 +243,18 @@ impl Laid {
             }
             Block::Code(code) => {
                 let style = Style::default().fg(p.code_fg);
-                let rows: Vec<Vec<Line<'static>>> = code.split('\n').map(|l| text::wrap(chopped(Span::styled(l.to_string(), style)), width - 2, vec![], vec![])).collect();
+                // (No more rows than there is room for.)
+                let mut room = self.room + 1;
+                let mut rows: Vec<Vec<Line<'static>>> = Vec::new();
+                for line in code.split('\n') {
+                    let mut wrapped = text::wrap(chopped(Span::styled(line.to_string(), style)), width - 2, vec![], vec![]);
+                    wrapped.truncate(room);
+                    room -= wrapped.len();
+                    rows.push(wrapped);
+                    if room == 0 {
+                        break;
+                    }
+                }
                 let counts: Vec<usize> = rows.iter().map(Vec::len).collect();
                 let mut shaded = text::shaded(rows.into_iter().flatten().collect(), width).into_iter();
                 for count in counts {
@@ -256,18 +305,22 @@ impl Laid {
         let tall = laid.iter().flatten().any(|(lines, _)| lines.len() > 1);
         let rule = || Line::styled(widths.iter().map(|w| "─".repeat(*w)).collect::<Vec<_>>().join("─┼─"), dim);
         for (n, row) in laid.into_iter().enumerate() {
+            if self.room == 0 {
+                return;
+            }
             let mut lines = Vec::new();
             // (A rule under the header; between all rows when one has several lines.)
             if n > 0 && (tall || (header && n == 1)) {
                 lines.push(rule());
             }
             let top = lines.len();
-            let height = row.iter().map(|(l, _)| l.len()).max().unwrap_or(1);
+            // (One more than there is room for: what is left out is noticed.)
+            let height = row.iter().map(|(l, _)| l.len()).max().unwrap_or(1).min(self.room / columns.max(1) + 1);
             lines.resize_with(top + height, Line::default);
             let (mut links, mut col, mut cells) = (Vec::new(), 0, row.into_iter());
             for (c, w) in widths.iter().enumerate() {
                 let (cell, spots) = cells.next().unwrap_or_default();
-                links.extend(spots.into_iter().map(|s| LinkSpot { line: s.line + top, col: s.col + col as u16, ..s }));
+                links.extend(spots.into_iter().filter(|s| s.line < height).map(|s| LinkSpot { line: s.line + top, col: s.col + col as u16, ..s }));
                 let mut cell = cell.into_iter();
                 for line in &mut lines[top..] {
                     let part = cell.next().unwrap_or_default();
@@ -281,7 +334,7 @@ impl Laid {
                 }
                 col += w + BETWEEN.width();
             }
-            self.add(lines, links);
+            self.add_wide(lines, links, columns);
         }
     }
 }
@@ -561,6 +614,35 @@ mod tests {
         assert_eq!(api("novel_error"), "files.info: novel_error");
         assert_eq!(why(&slack_core::api::NotACanvas.into()), NOT_A_CANVAS);
         assert_eq!(why(&anyhow::anyhow!("connection refused")), "connection refused");
+    }
+
+    #[test]
+    fn at_most_20_000_lines_are_laid_out() {
+        let ws = Workspace::default();
+        let row = |first: &str| format!("<tr><td>{first}</td>{}</tr>", "<td>a</td>".repeat(24));
+        let long = [
+            format!("<table>{}</table>", row(&"<br>x".repeat(400_000))),
+            format!("<table>{}</table>", row(&"x ".repeat(700_000))),
+            format!("<table>{}</table>", row("a").repeat(20_000)),
+            format!("<pre>{}</pre>", "x\n".repeat(2_000_000)),
+            format!("<pre>{}</pre>", "x".repeat(4_000_000)),
+            format!("<p>{}</p>", "x ".repeat(2_000_000)),
+            format!("<p>{}</p>", "x<b>y</b>".repeat(300_000)),
+            "<p></p>".repeat(500_000),
+            format!("<h2>{}</h2>", "words ".repeat(20)).repeat(30_000),
+        ];
+        for html in &long {
+            let mut v = view(html);
+            for width in [26, 120] {
+                draw_in(&mut v, &Here::alone(&ws), width, 12);
+                let laid = v.laid.as_ref().unwrap();
+                let spans: usize = laid.lines.iter().map(|l| l.spans.len()).sum();
+                assert!(laid.lines.len() <= canvas::MAX_LINES + 5 && spans <= 12 * canvas::MAX_LINES, "{} at {width}: {} lines, {spans} spans", &html[..30], laid.lines.len());
+                v.view.push(Intent::Edge(Edge::Bottom));
+                let end = rows(&draw_in(&mut v, &Here::alone(&ws), width, 12)).join(" ");
+                assert!(end.contains("the canvas goes on"), "{} at {width}: {end}", &html[..30]);
+            }
+        }
     }
 
     #[test]

@@ -37,6 +37,8 @@ enum Net {
     Boot { boot: Value, users: Vec<User>, counts: Option<Value> },
     /// A person looked up with `users.info`.
     UserInfo(User),
+    /// The people a canvas names, looked up for it.
+    People(Vec<User>),
     /// The people shown, looked up again for their statuses (`status_refresh_secs`).
     Profiles(Vec<User>),
     /// Public channels, including those we are not in.
@@ -4761,12 +4763,15 @@ impl App {
         }
         let (client, tx) = (self.client.clone(), self.net.clone());
         tokio::spawn(async move {
+            // (In one go: the canvas is laid out again once.)
+            let mut people = Vec::new();
             for user in unknown {
                 match client.user_info(&user).await {
-                    Ok(u) => drop(tx.send(Net::UserInfo(u))),
+                    Ok(u) => people.push(u),
                     Err(e) => tracing::warn!("users.info {user}: {e}"),
                 }
             }
+            let _ = tx.send(Net::People(people));
         });
     }
 
@@ -7427,6 +7432,12 @@ fn handle_net(app: &mut App, msg: Net) {
         }
         Net::UserInfo(u) => {
             app.ws.put_user(u);
+            app.sidebar.rebuild(&app.ws);
+        }
+        Net::People(users) => {
+            for u in users {
+                app.ws.put_user(u);
+            }
             app.sidebar.rebuild(&app.ws);
         }
         Net::Profiles(users) => {
@@ -15322,10 +15333,27 @@ mod tests {
         assert!(app.overlay().is_none(), "the conversation, not behind the window");
         assert_eq!(app.current.as_deref(), Some("C1"));
         // Who it names is looked up.
-        let msg = next_net(&mut net, |m| matches!(m, super::Net::UserInfo(_))).await;
+        let msg = next_net(&mut net, |m| matches!(m, super::Net::People(_))).await;
         super::handle_net(&mut app, msg);
         reading(&mut app, html);
         assert!(said(&mut app, "@nina"));
+    }
+
+    #[tokio::test]
+    async fn the_people_a_canvas_names_come_in_one_go() {
+        let (url, mut asked) = fake_slack(&[("users.info", r#"{"ok":true,"user":{"id":"U9EXAMPLE","name":"nina"}}"#)]).await;
+        let (mut app, mut net) = canvas_c1(&url);
+        reading(&mut app, &["U7EXAMPLE", "U8EXAMPLE", "U9EXAMPLE"].map(|u| format!("<p><control><a>@{u}</a></control></p>")).concat());
+        let look = app.ws.look;
+        let msg = next_net(&mut net, |m| matches!(m, super::Net::UserInfo(_) | super::Net::People(_))).await;
+        assert!(matches!(&msg, super::Net::People(p) if p.len() == 3));
+        super::handle_net(&mut app, msg);
+        assert!(said(&mut app, "@nina") && app.ws.look > look);
+        let mut infos = 0;
+        while let Ok(Some(req)) = tokio::time::timeout(std::time::Duration::from_millis(200), asked.recv()).await {
+            infos += usize::from(req.contains("/api/users.info "));
+        }
+        assert_eq!(infos, 3);
     }
 
     #[tokio::test]
