@@ -89,14 +89,34 @@ impl Target {
     }
 }
 
+/// Text for a freedesktop server, which reads markup in a body: what others wrote stays text.
+fn markup_escaped(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// Whether the notification server reads markup in a body (`body-markup`): asked once per run; when
+/// asking fails, yes (text is then escaped, the safe side).
+#[cfg(all(unix, not(target_os = "macos")))]
+async fn server_reads_markup() -> bool {
+    static ANSWER: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+    *ANSWER
+        .get_or_init(|| async {
+            tokio::task::spawn_blocking(|| notify_rust::get_capabilities().map(|c| c.iter().any(|s| s == "body-markup")).unwrap_or(true))
+                .await
+                .unwrap_or(true)
+        })
+        .await
+}
+
 /// A notification titled `title` saying `body`, with the settings' `sound` (None: none at all) as `by` carries it:
 /// `Notification`: the server plays it ("system": the desktop's own, else the built-in one as the WAV `file`); otherwise
 /// the server is told to keep quiet (ttyak plays it itself, or nobody does). (macOS and Windows send their bubbles
 /// themselves: [`mac`], [`toast`].)
 #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
-fn notice(title: &str, body: &str, sound: Option<&str>, by: SoundBy, file: Option<&std::path::Path>) -> notify_rust::Notification {
+fn notice(title: &str, body: &str, sound: Option<&str>, by: SoundBy, file: Option<&std::path::Path>, markup: bool) -> notify_rust::Notification {
     let mut n = notify_rust::Notification::new();
-    n.appname("ttyak").summary(title).body(body);
+    let text = |s: &str| if markup { markup_escaped(s) } else { s.to_string() };
+    n.appname("ttyak").summary(title).body(&text(body));
     let by_server = sound.filter(|_| by == SoundBy::Notification);
     match by_server {
         Some("system") => {
@@ -294,7 +314,8 @@ impl Backend for System {
         Box::pin(async move {
             #[cfg(all(unix, not(target_os = "macos")))]
             {
-                let mut n = notice(&bubble.title, &bubble.body, bubble.sound.as_deref(), bubble.by, bubble.file.as_deref());
+                let markup = server_reads_markup().await;
+                let mut n = notice(&bubble.title, &bubble.body, bubble.sound.as_deref(), bubble.by, bubble.file.as_deref(), markup);
                 if let Some(id) = bubble.replaces {
                     n.id(id);
                 }
@@ -2137,6 +2158,15 @@ pub mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_notification_for_a_freedesktop_server_holds_no_markup() {
+        let n = notice("<b>Ann</b> & co", "<a href=\"https://x.example\">x</a> &amp;", None, SoundBy::Notification, None, true);
+        assert_eq!(n.summary, "<b>Ann</b> & co", "the summary is plain text by the spec");
+        assert_eq!(n.body, "&lt;a href=\"https://x.example\"&gt;x&lt;/a&gt; &amp;amp;");
+        let plain = notice("<b>Ann</b> & co", "a < b", None, SoundBy::Notification, None, false);
+        assert_eq!((plain.summary.as_str(), plain.body.as_str()), ("<b>Ann</b> & co", "a < b"), "a server that reads no markup shows text as text");
+    }
     use slack_core::types::{Conversation, User};
     use std::sync::Mutex;
 
@@ -2214,8 +2244,8 @@ mod tests {
 
     #[test]
     fn the_update_notice_is_silent() {
-        let quiet = notice("t", "b", None, SoundBy::None, None);
-        let loud = notice("t", "b", Some("system"), SoundBy::Notification, None);
+        let quiet = notice("t", "b", None, SoundBy::None, None, true);
+        let loud = notice("t", "b", Some("system"), SoundBy::Notification, None, true);
         assert_eq!((quiet.summary.as_str(), quiet.body.as_str(), quiet.appname.as_str()), ("t", "b", "ttyak"));
         #[cfg(all(unix, not(target_os = "macos")))]
         {
@@ -2353,16 +2383,16 @@ mod tests {
         use notify_rust::Hint;
         let file = std::path::Path::new("/fake/chime.wav");
         for by in [SoundBy::None, SoundBy::Ttyak, SoundBy::Notification] {
-            let off = notice("t", "b", None, by, None);
+            let off = notice("t", "b", None, by, None, true);
             assert!(off.hints.contains(&Hint::SuppressSound(true)), "{by:?}: {:?}", off.hints);
         }
         // ttyak plays it itself: the server stays quiet.
-        let own = notice("t", "b", Some("chime"), SoundBy::Ttyak, None);
+        let own = notice("t", "b", Some("chime"), SoundBy::Ttyak, None, true);
         assert!(own.hints.contains(&Hint::SuppressSound(true)) && !own.hints.iter().any(|h| matches!(h, Hint::SoundFile(_) | Hint::SoundName(_))), "{:?}", own.hints);
         // The server plays it: the file of the built-in sound, or the desktop's own name.
-        let loud = notice("t", "b", Some("chime"), SoundBy::Notification, Some(file));
+        let loud = notice("t", "b", Some("chime"), SoundBy::Notification, Some(file), true);
         assert!(!loud.hints.contains(&Hint::SuppressSound(true)) && loud.hints.contains(&Hint::SoundFile("/fake/chime.wav".into())), "{:?}", loud.hints);
-        let named = notice("t", "b", Some("system"), SoundBy::Notification, None);
+        let named = notice("t", "b", Some("system"), SoundBy::Notification, None, true);
         assert!(named.hints.iter().any(|h| matches!(h, Hint::SoundName(_))) && !named.hints.iter().any(|h| matches!(h, Hint::SoundFile(_))), "{:?}", named.hints);
     }
 

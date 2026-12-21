@@ -85,7 +85,7 @@ before W starts; the rest of queue V comes after W.
 ### The list (user: browsers first, option A of the mockups)
 1. klack finds every Slack sign-in in the user's browsers and lists them **grouped by where they come from**, so the
    user "can clearly distinguish which login comes from where" (user). A group heading names the browser and its
-   profile as the user knows it: `Chrome · Work  dmytro@acme.com` (Chrome's profile display name and Google account,
+   profile as the user knows it: `Chrome · Work  ann@acme.com` (Chrome's profile display name and Google account,
    from Chrome's `Local State` → `profile.info_cache`), `Firefox · default-release` (profiles.ini name). Under it, one
    row per workspace: name, address dim, `as <user name>`.
 2. How the workspaces are found (verified on 2026-10-20 with test account A, read-only): one `d` cookie can be signed

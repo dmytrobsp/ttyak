@@ -123,10 +123,18 @@ pub fn openable(url: &str) -> bool {
     slack_core::reqwest::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https" | "mailto"))
 }
 
+/// What the opener is given: the address as it was parsed and checked (never the raw string), and only if the
+/// raw string holds no control character.
+fn opener_argument(url: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(!url.chars().any(|c| c.is_control()), "ttyak opens only web and mail links");
+    let parsed = slack_core::reqwest::Url::parse(url).ok().filter(|u| matches!(u.scheme(), "http" | "https" | "mailto"));
+    parsed.map(String::from).ok_or_else(|| anyhow::anyhow!("ttyak opens only web and mail links"))
+}
+
 /// Open `url` with `TTYAK_OPEN_WITH`, else the system's opener (`xdg-open`, `open`, the URL
 /// handler on Windows): the address is one argument, never read by a shell.
 pub fn open_url(url: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(openable(url), "ttyak opens only web and mail links");
+    let url = opener_argument(url)?;
     let mut cmd = match std::env::var(OPEN_WITH_ENV).ok().filter(|v| !v.trim().is_empty()) {
         Some(program) => std::process::Command::new(program),
         None if cfg!(target_os = "macos") => std::process::Command::new("open"),
@@ -139,7 +147,7 @@ pub fn open_url(url: &str) -> anyhow::Result<()> {
     };
     let program = cmd.get_program().to_string_lossy().into_owned();
     let mut child = cmd
-        .arg(url)
+        .arg(&url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -153,6 +161,16 @@ pub fn open_url(url: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_opener_gets_the_checked_address_and_no_control_characters() {
+        assert_eq!(opener_argument("https://example.com").unwrap(), "https://example.com/");
+        assert_eq!(opener_argument("HTTPS://Example.com/a b").unwrap(), "https://example.com/a%20b", "the parsed form");
+        assert!(opener_argument("\thttps://example.com").is_err());
+        assert!(opener_argument("https://exa\nmple.com").is_err());
+        assert!(opener_argument(" https://example.com").is_ok(), "a space around it is trimmed by the parse");
+        assert!(opener_argument("file:///etc/passwd").is_err());
+    }
 
     #[test]
     fn a_message_s_things_in_order() {

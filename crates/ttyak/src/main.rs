@@ -397,7 +397,7 @@ fn profile_command(dirs: &Dirs, cmd: ProfileCmd) -> Result<()> {
                     Ok(p) if p.workspaces.is_empty() => println!("    no sign-ins"),
                     Ok(p) => {
                         for w in &p.workspaces {
-                            println!("    {} (as {})", w.team_name, w.user_name);
+                            println!("{}", auth::listed_line(w));
                         }
                     }
                     Err(e) => println!("    cannot read its session.json: {e:#}"),
