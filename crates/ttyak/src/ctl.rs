@@ -318,13 +318,13 @@ pub async fn run(profile: &str, team: Option<&str>, cmd: Ctl) -> Result<()> {
         Ctl::HuddleJoin { channel } => {
             let id = resolve_channel(&client, &channel).await?;
             let v = client.call_raw("rooms.join", &[("channel_id", id)]).await?;
-            println!("{}", serde_json::to_string_pretty(&redact(v))?);
+            println!("{}", json_text(&redact(v), true));
         }
         Ctl::HuddleSignal { channel, seconds } => {
             use huddle::proto::sdk_signal_frame::Type;
             let id = resolve_channel(&client, &channel).await?;
             let creds = huddle::signaling::Credentials::from_rooms_join(&client.call_raw("rooms.join", &[("channel_id", id)]).await?)?;
-            println!("room {} meeting {} attendee {}", creds.room_id, creds.meeting.meeting_id, creds.attendee.attendee_id);
+            println!("room {} meeting {} attendee {}", printable(&creds.room_id), printable(&creds.meeting.meeting_id), printable(&creds.attendee.attendee_id));
             let mut sig = huddle::signaling::Signaling::connect(&creds).await?;
             println!("signaling connected");
             sig.send(&huddle::signaling::join_frame(std::process::id() as u64)).await?;
@@ -364,7 +364,7 @@ pub async fn run(profile: &str, team: Option<&str>, cmd: Ctl) -> Result<()> {
             use huddle::session::{FRAME_SAMPLES, Options, SAMPLE_RATE, Session, SessionEvent};
             let id = resolve_channel(&client, &channel).await?;
             let creds = huddle::signaling::Credentials::from_rooms_join(&client.call_raw("rooms.join", &[("channel_id", id)]).await?)?;
-            println!("room {} attendee {}", creds.room_id, creds.attendee.attendee_id);
+            println!("room {} attendee {}", printable(&creds.room_id), printable(&creds.attendee.attendee_id));
             let share = (share_test || share_screen).then(|| creds.content_share());
             let mut screen: Option<huddle::screen::ScreenCapture> = None;
             let mut session = Session::start(creds, Options { muted: false, send_video: video_test, receive_video: true });
@@ -463,7 +463,7 @@ pub async fn run(profile: &str, team: Option<&str>, cmd: Ctl) -> Result<()> {
                             if let Some(info) = camera.take() {
                                 session.set_camera(true);
                                 capture = Some(start_camera(&info, session.video_sink(), sent.clone())?);
-                                println!("camera on: {} ({})", info.name, info.id);
+                                println!("camera on: {} ({})", printable(&info.name), printable(&info.id));
                             }
                         }
                         Some(ev) => println!("{ev:?}"),
@@ -474,7 +474,7 @@ pub async fn run(profile: &str, team: Option<&str>, cmd: Ctl) -> Result<()> {
                         (entry.1, entry.2) = (frame.width, frame.height);
                         if entry.0 == 1 {
                             let after = connected_at.map(|t| format!(" {} ms after connecting", t.elapsed().as_millis())).unwrap_or_default();
-                            println!("first picture from {}{after}", frame.attendee_id);
+                            println!("first picture from {}{after}", printable(&frame.attendee_id));
                         }
                         if let Some(dir) = &record_video {
                             if entry.3.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2)) {
@@ -504,7 +504,7 @@ pub async fn run(profile: &str, team: Option<&str>, cmd: Ctl) -> Result<()> {
                 println!("encoded {} kB of video", sent.load(std::sync::atomic::Ordering::Relaxed) / 1000);
             }
             for (who, (n, w, h, _)) in &pictures {
-                println!("video from {who}: {n} pictures, {w}×{h}");
+                println!("video from {}: {n} pictures, {w}×{h}", printable(who));
             }
             if let Some((s, done)) = share {
                 s.leave();
@@ -561,24 +561,24 @@ pub async fn run(profile: &str, team: Option<&str>, cmd: Ctl) -> Result<()> {
         Ctl::HuddleLeave { channel, call_id, attendee_id } => {
             let id = resolve_channel(&client, &channel).await?;
             let v = client.call_raw("rooms.leave", &[("channel_id", id), ("call_id", call_id), ("attendee_id", attendee_id), ("reason", "user_initiated".into())]).await?;
-            println!("{}", serde_json::to_string_pretty(&redact(v))?);
+            println!("{}", json_text(&redact(v), true));
         }
         Ctl::Api { method, args } => {
             let params: Vec<(&str, String)> = args.iter().filter_map(|a| a.split_once('=')).map(|(k, v)| (k, v.to_string())).collect();
             let v = client.call_raw(&method, &params).await?;
-            println!("{}", serde_json::to_string_pretty(&redact(v))?);
+            println!("{}", json_text(&redact(v), true));
         }
         Ctl::Huddles { recent, shape: true } => {
             if recent {
                 let v = client.call_raw("huddles.history", &[("limit", "5".into())]).await?;
-                println!("huddles.history: {}", serde_json::to_string_pretty(&shape_of(&v))?);
+                println!("huddles.history: {}", json_text(&shape_of(&v), true));
             } else {
                 let list = client.flannel("huddles/list", serde_json::json!({})).await?;
-                println!("huddles/list: {}", serde_json::to_string_pretty(&shape_of(&list))?);
+                println!("huddles/list: {}", json_text(&shape_of(&list), true));
                 let channels = slack_core::types::LiveHuddle::listed_channels(&list);
                 if !channels.is_empty() {
                     let info = client.flannel("huddles/info", serde_json::json!({"channel_ids": &channels[..channels.len().min(100)]})).await?;
-                    println!("huddles/info: {}", serde_json::to_string_pretty(&shape_of(&info))?);
+                    println!("huddles/info: {}", json_text(&shape_of(&info), true));
                 }
             }
         }
@@ -615,8 +615,7 @@ pub async fn run(profile: &str, team: Option<&str>, cmd: Ctl) -> Result<()> {
             let v = client.search_messages(&query, 20, 1).await?;
             println!("total: {}", v["messages"]["total"]);
             for m in v["messages"]["matches"].as_array().into_iter().flatten() {
-                let keys: Vec<&String> = m.as_object().map(|o| o.keys().collect()).unwrap_or_default();
-                println!("{} #{} {} {:?} | {}", m["ts"].as_str().unwrap_or("?"), m["channel"]["name"].as_str().unwrap_or("?"), m["user"].as_str().unwrap_or("?"), m["text"].as_str().unwrap_or(""), keys.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(","));
+                println!("{}", search_line(m));
             }
         }
         Ctl::Replies { channel, ts } => {
@@ -655,7 +654,7 @@ pub async fn run(profile: &str, team: Option<&str>, cmd: Ctl) -> Result<()> {
                 tokio::select! {
                     ev = rtm.events.recv() => match ev {
                         Some(slack_core::rtm::RtmEvent::Event(v)) if v["type"] == "presence_change" => {
-                            println!("{} presence_change {}", stamp(), serde_json::to_string(&v)?);
+                            println!("{} presence_change {}", stamp(), json_text(&v, false));
                         }
                         Some(slack_core::rtm::RtmEvent::Connected(socket)) => {
                             println!("{} connected ({socket:?})", stamp());
@@ -666,7 +665,7 @@ pub async fn run(profile: &str, team: Option<&str>, cmd: Ctl) -> Result<()> {
                         None => bail!("rtm ended"),
                     },
                     _ = every.tick() => match client.call_raw("users.getPresence", &[("user", user.clone())]).await {
-                        Ok(v) => println!("{} getPresence {}", stamp(), serde_json::to_string(&v)?),
+                        Ok(v) => println!("{} getPresence {}", stamp(), json_text(&v, false)),
                         Err(e) => println!("{} getPresence failed: {e}", stamp()),
                     },
                     _ = tokio::time::sleep_until(deadline) => break,
@@ -687,8 +686,8 @@ pub async fn run(profile: &str, team: Option<&str>, cmd: Ctl) -> Result<()> {
             loop {
                 tokio::select! {
                     ev = rtm.events.recv() => match ev {
-                        Some(slack_core::rtm::RtmEvent::Event(v)) if types => println!("{}", event_kind(&v)),
-                        Some(slack_core::rtm::RtmEvent::Event(v)) => println!("{}", serde_json::to_string(&v)?),
+                        Some(slack_core::rtm::RtmEvent::Event(v)) if types => println!("{}", printable(&event_kind(&v))),
+                        Some(slack_core::rtm::RtmEvent::Event(v)) => println!("{}", json_text(&v, false)),
                         Some(slack_core::rtm::RtmEvent::Connected(socket)) => {
                             println!("# connected ({socket:?})");
                             if !follow.is_empty() {
@@ -718,6 +717,32 @@ fn event_kind(v: &serde_json::Value) -> String {
         (None, _) if v.get("reply_to").is_some() => format!("reply ok={}", v["ok"]),
         (None, _) => "(no type)".into(),
     }
+}
+
+/// JSON for the terminal: the value is the same, but a C1 control, DEL or a format character (bidi controls, tags,
+/// zero-width) is written as `\uXXXX`, which serde_json leaves raw. Outside a string JSON holds only ASCII, so every
+/// character to escape lies inside one.
+fn json_text(v: &serde_json::Value, pretty: bool) -> String {
+    let text = if pretty { serde_json::to_string_pretty(v) } else { serde_json::to_string(v) }.unwrap_or_default();
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if !crate::update::hidden(c) || (c.is_ascii() && c != '\u{7f}') {
+            out.push(c);
+        } else {
+            let mut units = [0u16; 2];
+            for u in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{u:04x}"));
+            }
+        }
+    }
+    out
+}
+
+/// One hit of `search`.
+fn search_line(m: &serde_json::Value) -> String {
+    let keys: Vec<&String> = m.as_object().map(|o| o.keys().collect()).unwrap_or_default();
+    format!("{} #{} {} {:?} | {}", printable(m["ts"].as_str().unwrap_or("?")), printable(m["channel"]["name"].as_str().unwrap_or("?")), printable(m["user"].as_str().unwrap_or("?")),
+        m["text"].as_str().unwrap_or(""), keys.iter().map(|k| printable(k)).collect::<Vec<_>>().join(","))
 }
 
 /// Slack's text as a terminal may show it: no escape sequences or other control characters.
@@ -921,6 +946,27 @@ mod tests {
         let c = slack_core::types::Conversation { id: "C1".into(), name: "gen\u{1b}[2Jeral".into(), ..Default::default() };
         assert!(!super::channel_line(c).chars().any(|c| c.is_control()));
         assert!(!super::whoami_line("a\u{1b}b", "U", "t\u{9b}", "T", "https://x/\u{1b}").chars().any(|c| c.is_control()));
+    }
+
+    #[test]
+    fn json_printed_to_the_terminal_escapes_c1_controls_and_format_characters() {
+        let v = serde_json::json!({"te\u{9b}xt": "a\u{1b}b\u{9b}2Jc\u{9d}52;c;eA==\u{9c}d\u{7f}e\u{202e}f\u{200b}g\u{e0041}h é ✓", "n": [1, "\u{85}"]});
+        for pretty in [false, true] {
+            let out = super::json_text(&v, pretty);
+            assert!(out.chars().all(|c| !crate::update::hidden(c) || c == '\n'), "{out:?}");
+            assert!(out.is_ascii() || out.contains("é ✓"), "{out:?}");
+            assert!(out.contains("\\u009b") && out.contains("\\u009d") && out.contains("\\u202e") && out.contains("\\udb40\\udc41"), "{out}");
+            // still JSON, and the same value
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&out).unwrap(), v);
+        }
+    }
+
+    #[test]
+    fn a_search_hit_prints_its_channel_ts_and_user_without_control_characters() {
+        let m = serde_json::json!({"ts": "1.2\u{9b}", "channel": {"name": "gen\u{1b}[2J\u{9d}"}, "user": "U\u{202e}1", "text": "x"});
+        let line = super::search_line(&m);
+        assert!(!line.chars().any(crate::update::hidden), "{line:?}");
+        assert!(line.contains("#gen[2J") && line.contains("U1"), "{line:?}");
     }
 
     #[test]
