@@ -119,14 +119,8 @@ fn wav_file_in(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> 
     if std::fs::read(&path).is_ok_and(|have| have == wav) {
         return Some(path);
     }
-    std::fs::create_dir_all(dir).ok()?;
-    static PARTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let part = dir.join(format!("{name}.wav.{}.{}", std::process::id(), PARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    let done = std::fs::write(&part, &wav).and_then(|()| std::fs::rename(&part, &path));
-    if done.is_err() {
-        let _ = std::fs::remove_file(&part);
-        return None;
-    }
+    slack_core::session::create_private_dir(dir).ok()?;
+    slack_core::session::write_private(&path, &wav).ok()?;
     Some(path)
 }
 
@@ -244,6 +238,11 @@ mod tests {
         let wav = std::fs::read(&path).unwrap();
         assert_eq!((&wav[..4], &wav[8..16]), (&b"RIFF"[..], &b"WAVEfmt "[..]));
         assert_eq!(wav.len(), 44 + samples("chime").len() * 2);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!((mode(&dir), mode(&path)), (0o700, 0o600));
+        }
         assert_eq!(wav_file_in(&dir, "chime"), Some(path.clone()), "found again");
         assert!(wav_file_in(&dir, "off").is_none() && wav_file_in(&dir, "system").is_none() && wav_file_in(&dir, "nope").is_none());
         // Same size, other bytes (a sound changed in a new version): written again.

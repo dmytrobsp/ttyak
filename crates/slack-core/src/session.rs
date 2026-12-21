@@ -128,7 +128,7 @@ impl Profile {
     pub fn save(&self, profile: &str) -> Result<PathBuf> {
         let path = Self::path(profile)?;
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            create_private_dir(dir)?;
         }
         write_private(&path, serde_json::to_string_pretty(self)?.as_bytes())?;
         Ok(path)
@@ -205,6 +205,55 @@ fn write_private_with(path: &Path, bytes: &[u8], protect: fn(&Path, bool) -> std
         let _ = std::fs::remove_file(&tmp);
     }
     Ok(written?)
+}
+
+/// A folder (and the missing ones above it) the user's alone: 0700 on Unix, an owner-only access list on Windows;
+/// one that exists already is narrowed too.
+pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    // The folders this call makes, and `path` itself; the ones above that existed before are not the caller's.
+    let mut made: Vec<&Path> = path.ancestors().take_while(|p| !p.as_os_str().is_empty() && !p.exists()).collect();
+    std::fs::create_dir_all(path)?;
+    if !made.contains(&path) {
+        made.push(path);
+    }
+    for dir in made {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        owner_only_or_log(dir, true);
+    }
+    Ok(())
+}
+
+/// Opens `path` for appending, creating it owner-only (0600) when missing and narrowing it when it exists already.
+pub fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    owner_only_or_log(path, false);
+    Ok(file)
+}
+
+/// Creates `path` (it must not exist: nobody can plant it first) owner-only before any byte is written.
+pub fn create_private_new(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    owner_only_or_log(path, false);
+    Ok(file)
 }
 
 /// [`owner_only`], a failure logged at debug and the caller going on (a file system without ACLs — FAT, some network
@@ -772,6 +821,56 @@ mod tests {
         let sid = "S-1-5-21-1-2-3-1001";
         assert_eq!(owner_only_sddl(sid, false), "D:P(A;;FA;;;S-1-5-21-1-2-3-1001)(A;;FA;;;SY)(A;;FA;;;BA)");
         assert_eq!(owner_only_sddl(sid, true), "D:P(A;OICI;FA;;;S-1-5-21-1-2-3-1001)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    }
+
+    #[cfg(unix)]
+    fn mode(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_folders_are_owner_only_also_when_they_exist() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Temp(std::env::temp_dir().join(format!("ttyak-session-pdir-{}", std::process::id())));
+        let inner = dir.0.join("a").join("b");
+        create_private_dir(&inner).unwrap();
+        assert_eq!((mode(&dir.0.join("a")), mode(&inner)), (0o700, 0o700));
+        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        create_private_dir(&inner).unwrap();
+        assert_eq!(mode(&inner), 0o700, "an old, wider folder is narrowed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_append_file_is_owner_only_old_ones_narrowed() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Temp(std::env::temp_dir().join(format!("ttyak-session-app-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("ttyak.log");
+        open_private_append(&path).unwrap().write_all(b"one\n").unwrap();
+        assert_eq!(mode(&path), 0o600);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        open_private_append(&path).unwrap().write_all(b"two\n").unwrap();
+        assert_eq!(mode(&path), 0o600, "an old, wider file is narrowed");
+        assert_eq!(std::fs::read(&path).unwrap(), b"one\ntwo\n", "what was there stays");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_new_file_is_owner_only_from_the_start_and_never_replaces() {
+        let dir = Temp(std::env::temp_dir().join(format!("ttyak-session-new-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("video.mp4");
+        let f = create_private_new(&path).unwrap();
+        assert_eq!(mode(&path), 0o600, "empty, before any byte");
+        drop(f);
+        assert!(create_private_new(&path).is_err(), "an existing file (or a planted link) is not reused");
+        let link = dir.0.join("link.mp4");
+        std::os::unix::fs::symlink(dir.0.join("elsewhere"), &link).unwrap();
+        assert!(create_private_new(&link).is_err(), "a dangling link is not followed");
     }
 
     /// A file system without ACLs (FAT, some network shares) does not cost the write: the file is still written whole.

@@ -140,10 +140,15 @@ fn log_filter(env: Option<&str>) -> String {
     filter
 }
 
+/// The log file in `dir` (made owner-only, and the file too, also when they exist already), open for appending.
+fn open_log(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    session::create_private_dir(dir)?;
+    session::open_private_append(&dir.join("ttyak.log"))
+}
+
 fn init_logging(profile: &str) -> Result<()> {
     let dir = session::cache_dir(profile)?;
-    std::fs::create_dir_all(&dir)?;
-    let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("ttyak.log"))?;
+    let file = open_log(&dir)?;
     let _ = tui::terminal::STDERR_LOG.set(dir.join("ttyak.log"));
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -393,6 +398,23 @@ fn profile_command(dirs: &Dirs, cmd: ProfileCmd) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn the_log_and_its_folder_are_owner_only_also_when_they_exist() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let root = std::env::temp_dir().join(format!("ttyak-log-test-{}", std::process::id()));
+        let dir = root.join("cache").join("work");
+        let log = dir.join("ttyak.log");
+        drop(super::open_log(&dir).unwrap());
+        assert_eq!((mode(&dir), mode(&log)), (0o700, 0o600));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(super::open_log(&dir).unwrap());
+        assert_eq!((mode(&dir), mode(&log)), (0o700, 0o600), "an old log is narrowed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn the_websocket_handshake_is_never_logged_unless_asked_for() {
         let directives = |f: &str| f.split(',').map(str::to_string).collect::<Vec<_>>();
