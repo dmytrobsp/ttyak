@@ -28,7 +28,7 @@ pub enum Ctl {
     /// install script put it, in a folder it can write); it does not restart.
     #[command(hide = true)]
     SelfUpdate {
-        /// latest.json's address (default: $TTYAK_UPDATE_URL, else the site's).
+        /// latest.json's address (default: the site's; in a debug build $TTYAK_UPDATE_URL's).
         #[arg(long)]
         url: Option<String>,
     },
@@ -242,7 +242,7 @@ pub async fn resolve_channel(client: &Client, spec: &str) -> Result<String> {
 /// instead where ttyak cannot update itself.
 async fn self_update(url: Option<&str>) -> Result<()> {
     use crate::tui::update_view::Offer;
-    let url = url.map(str::to_string).or_else(|| std::env::var(crate::update::URL_ENV).ok().filter(|u| !u.is_empty())).unwrap_or_else(|| crate::update::URL.to_string());
+    let url = url.map(str::to_string).or_else(|| crate::update::env_override(crate::update::URL_ENV)).unwrap_or_else(|| crate::update::URL.to_string());
     let platform = crate::install::platform().ok_or_else(|| anyhow!("ttyak is not released for this platform"))?;
     let latest = crate::update::parse(&crate::update::fetch(&url, crate::update::check_timeout()).await?, platform, &crate::update::download_base())?;
     let current = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;

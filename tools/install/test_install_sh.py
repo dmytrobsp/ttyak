@@ -738,6 +738,22 @@ class InstallSh:
             p = r.fails()
             self.assertIn("needs sha256sum or shasum", p.stderr)
 
+    def test_wget_keeps_an_https_download_on_https(self):
+        # A wget that only notes how it was asked (and reaches nobody).
+        for r in self.runs(hide=("curl", "wget")):
+            log = os.path.join(r.top, "wget.log")
+            write_exe(os.path.join(r.bin, "wget"), '#!/bin/sh\necho "$*" >>%s\nexit 1\n' % log)
+            r.fails(TTYAK_LATEST_URL="https://127.0.0.1:1/latest.json")
+            fetches = [l for l in slurp(log).splitlines() if "latest.json" in l]
+            self.assertTrue(fetches and all("--https-only" in l.split() for l in fetches), fetches)
+        # A plain http address (only ever a test's) is fetched as it is.
+        for r in self.runs(hide=("curl", "wget")):
+            log = os.path.join(r.top, "wget.log")
+            write_exe(os.path.join(r.bin, "wget"), '#!/bin/sh\necho "$*" >>%s\nexit 1\n' % log)
+            r.fails()
+            fetches = [l for l in slurp(log).splitlines() if "latest.json" in l]
+            self.assertTrue(fetches and not any("--https-only" in l.split() for l in fetches), fetches)
+
     def test_a_platform_the_latest_release_left_out_gets_its_newest(self):
         for feed in ("held.json", "held-indented.json"):
             url = BASE + "/feeds-ok/" + feed

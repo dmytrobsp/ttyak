@@ -137,7 +137,10 @@ fetch() {
 		case $1 in https://*) proto='=https' ;; esac
 		curl -fsSL ${proto:+--proto "$proto"} --connect-timeout 15 ${3:+--max-time "$3"} -o "$2" "$1" </dev/null
 	else
-		wget -q --timeout=15 --tries=2 -O "$2" "$1" </dev/null
+		# As curl's --proto: an https address stays on https, redirects too.
+		https=''
+		case $1 in https://*) https='--https-only' ;; esac
+		wget -q ${https:+"$https"} --timeout=15 --tries=2 -O "$2" "$1" </dev/null
 	fi
 }
 
