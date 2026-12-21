@@ -1105,7 +1105,7 @@ fn still_signed_in(groups: &[Group], ws: &WorkspaceSession) -> Option<WorkspaceS
     groups.iter().flat_map(|g| &g.candidates).filter_map(|c| c.session.as_ref().ok()).find(|s| s.team_id == ws.team_id && s.user_id == ws.user_id).cloned()
 }
 
-/// How an account is named in lists and refusals: `acme (as Dmytro)`.
+/// How an account is named in lists and refusals: `acme (as Ann)`.
 fn account_name(w: &WorkspaceSession) -> String {
     format!("{} (as {})", clean(&w.team_name), clean(&w.user_name))
 }
