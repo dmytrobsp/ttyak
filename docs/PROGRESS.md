@@ -3,7 +3,7 @@
 The current state, in short. This page is rewritten when things change, never appended to; keep it near 100 lines.
 What happened before is in [history/](history/README.md), the plans' ledgers and `git log`.
 
-Last rewritten: 2026-12-18 (0.14.1 released — canvases open in ttyak — without macOS).
+Last rewritten: 2026-12-21 (milestone 0.14.2 merged; its release waits for the maintainer).
 
 ## Latest release
 
@@ -34,8 +34,13 @@ Last rewritten: 2026-12-18 (0.14.1 released — canvases open in ttyak — witho
 
 ## In flight
 
-- Nothing is being built. Milestone [0.15.0](https://github.com/dmytrobsp/ttyak/milestone/7) is open with the rest of what
-  canvases do ([#101](https://github.com/dmytrobsp/ttyak/issues/101), `size:l`: a start sitting and a design first).
+- **Milestone [0.14.2](https://github.com/dmytrobsp/ttyak/milestone/8)** — hardening and a security review of the
+  whole app, its findings fixed — is merged on `master` (pull request #109, 2026-12-21; ledger
+  [2026-12-21-milestone-0.14.2.md](superpowers/ledgers/2026-12-21-milestone-0.14.2.md)). Its release waits for the
+  maintainer's word; after it, the private security advisories are published.
+- Tests and `cargo run` on Linux start under a memory cap (`tools/capped-run.sh`, AGENTS.md).
+- Milestone [0.15.0](https://github.com/dmytrobsp/ttyak/milestone/7) is open with the rest of what canvases do
+  ([#101](https://github.com/dmytrobsp/ttyak/issues/101), `size:l`: a start sitting and a design first).
 
 ## Outside waits
 
