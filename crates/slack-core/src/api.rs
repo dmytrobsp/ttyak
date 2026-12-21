@@ -233,9 +233,9 @@ enum Redirect {
 /// The redirect policy of the clients that talk to Slack. A 307 or 308 makes the client send the request again with
 /// its body (Slack's form bodies carry the token), so it is followed only to Slack's own hosts ([`is_slack_url`]),
 /// and otherwise fails the call with an error saying why (a bare 3xx answer would only surface as unparsable JSON).
-/// The policy cannot see the method, so a GET answered so is refused too. Any other redirect is followed anywhere, as
-/// reqwest does by default: avatars, files and gravatar may redirect to other hosts. A 301 or 302 turns a POST into a
-/// GET without its body, a 303 does so for any method; a PUT, PATCH or DELETE would keep its body, so every request
+/// The policy cannot see the method, so a GET answered so is refused too. Any other redirect is followed only where
+/// ttyak downloads from ([`fetchable`]: Slack's https hosts and its CDN), so that nothing on screen comes from anyone
+/// else. A 301 or 302 turns a POST into a GET without its body, a 303 does so for any method; a PUT, PATCH or DELETE would keep its body, so every request
 /// here that carries the token must be a POST (a test pins what a POST becomes). Ten redirects are followed, as in
 /// reqwest's default policy.
 pub fn redirect_policy() -> reqwest::redirect::Policy {
@@ -244,22 +244,22 @@ pub fn redirect_policy() -> reqwest::redirect::Policy {
         let followed = attempt.previous().len().saturating_sub(1);
         match redirect_decision(attempt.status(), attempt.url(), followed) {
             Redirect::Follow => attempt.follow(),
-            Redirect::Refuse => attempt.error("redirect refused: it would send the request somewhere other than Slack over https"),
+            Redirect::Refuse => attempt.error("redirect refused: it would go somewhere other than Slack over https"),
             Redirect::TooMany => attempt.error("too many redirects"),
         }
     })
 }
 
 /// Whether to follow a redirect with `status` to `target` after `followed` earlier redirects. The CDN domains
-/// (`slack-edge.com`) only serve GETs and are not Slack's own hosts here.
+/// (`slack-edge.com`) only serve GETs and are not Slack's own hosts here. (Debug builds: a 301, 302 or 303 may also go
+/// to a test's server, [`test_server`].)
 fn redirect_decision(status: reqwest::StatusCode, target: &reqwest::Url, followed: usize) -> Redirect {
     if followed >= 10 {
         return Redirect::TooMany;
     }
-    if status != reqwest::StatusCode::TEMPORARY_REDIRECT && status != reqwest::StatusCode::PERMANENT_REDIRECT {
-        return Redirect::Follow;
-    }
-    if is_slack_url(target, "https") { Redirect::Follow } else { Redirect::Refuse }
+    let body_kept = status == reqwest::StatusCode::TEMPORARY_REDIRECT || status == reqwest::StatusCode::PERMANENT_REDIRECT;
+    let to = if body_kept { is_slack_url(target, "https") } else { is_fetchable(target) || test_server(target.as_str()).is_some() };
+    if to { Redirect::Follow } else { Redirect::Refuse }
 }
 
 /// The longest a rate-limited call waits before it is sent again, whatever `Retry-After` says.
@@ -1035,9 +1035,14 @@ pub struct TooLarge;
 /// words naming the host: ttyak never contacts anyone else for a file or a picture.
 pub fn fetchable(url: &str) -> std::result::Result<reqwest::Url, String> {
     let parsed = reqwest::Url::parse(url).map_err(|_| "not a web address".to_string())?;
-    let host = parsed.host_str().unwrap_or_default();
-    let cdn = parsed.scheme() == "https" && parsed.port().is_none() && parsed.username().is_empty() && parsed.password().is_none() && (host == "slack-edge.com" || host.ends_with(".slack-edge.com"));
-    if is_slack_url(&parsed, "https") || cdn { Ok(parsed) } else { Err(format!("not from Slack ({host})")) }
+    if is_fetchable(&parsed) { Ok(parsed) } else { Err(format!("not from Slack ({})", parsed.host_str().unwrap_or_default())) }
+}
+
+/// Whether ttyak downloads from `url` ([`fetchable`]).
+fn is_fetchable(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    let cdn = url.scheme() == "https" && url.port().is_none() && url.username().is_empty() && url.password().is_none() && (host == "slack-edge.com" || host.ends_with(".slack-edge.com"));
+    is_slack_url(url, "https") || cdn
 }
 
 /// A download under way ([`Client::download_stream`]).
@@ -1095,18 +1100,21 @@ mod tests {
     }
 
     #[test]
-    fn a_301_302_or_303_is_followed_anywhere() {
+    fn a_301_302_or_303_is_followed_only_to_slack_or_its_cdn() {
         for status in [301, 302, 303] {
-            for url in ["https://example.com/a.png", "http://example.com/", "https://secure.gravatar.com/avatar/x", "https://acme.slack.com/"] {
+            for url in ["https://acme.slack.com/", "https://app.slack.com/signin", "https://files.slack.com/files-pri/T0-F0/x.png", "https://emoji.slack-edge.com/T0/x.png", "https://slack-gov.com/"] {
                 assert_eq!(decide(status, url, 0), super::Redirect::Follow, "{status} {url}");
+            }
+            for url in ["https://example.com/a.png", "http://example.com/", "http://acme.slack.com/", "https://secure.gravatar.com/avatar/x", "https://acme.slack.com:8443/", "https://u@emoji.slack-edge.com/x", "https://slack-edge.com.example.org/"] {
+                assert_eq!(decide(status, url, 0), super::Redirect::Refuse, "{status} {url}");
             }
         }
     }
 
     #[test]
     fn the_hop_limit_is_ten() {
-        assert_eq!(decide(302, "https://example.com/", 9), super::Redirect::Follow);
-        assert_eq!(decide(302, "https://example.com/", 10), super::Redirect::TooMany);
+        assert_eq!(decide(302, "https://slack.com/", 9), super::Redirect::Follow);
+        assert_eq!(decide(302, "https://slack.com/", 10), super::Redirect::TooMany);
         assert_eq!(decide(307, "https://slack.com/", 10), super::Redirect::TooMany);
     }
 
@@ -1161,6 +1169,20 @@ mod tests {
         assert_eq!(res, Ok(reqwest::StatusCode::OK));
         let got = reached.expect("the second server was reached");
         assert!(got.starts_with("GET /next") && !got.contains("xoxc-secret"), "{got}");
+    }
+
+    // reqwest drops the session's headers when a redirect changes host, port or scheme: this pins it.
+    #[tokio::test]
+    async fn the_session_does_not_follow_a_redirect_to_another_host() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (target, seen) = serve_once("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()).await;
+        let (first, first_seen) = serve_once(format!("HTTP/1.1 302 Found\r\nLocation: {target}/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
+        let http = super::http_client(|| reqwest::Client::builder().redirect(super::redirect_policy()).timeout(Duration::from_secs(5))).unwrap();
+        let res = http.get(format!("{first}/x")).header(reqwest::header::COOKIE, "d=xoxd-SECRET").header(reqwest::header::AUTHORIZATION, "Bearer xoxc-SECRET").send().await;
+        assert_eq!(res.map(|r| r.status()).ok(), Some(reqwest::StatusCode::OK));
+        assert!(first_seen.await.unwrap().contains("xoxd-SECRET"));
+        let got = seen.await.unwrap();
+        assert!(got.starts_with("GET /next") && !got.contains("SECRET"), "{got}");
     }
 
     #[tokio::test]
@@ -1383,6 +1405,29 @@ mod tests {
         assert_eq!(get("", 1000, 1000).await, Ok(1000));
         assert_eq!(get("", 1001, 1000).await, Err("it is too large to show here".into()));
         assert_eq!(get("Content-Length: 5000\r\n", 10, 1000).await, Err("it is too large to show here".into()), "by what is announced");
+    }
+
+    #[tokio::test]
+    async fn a_download_is_not_redirected_off_slack() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let client = download_client();
+        // The address it is sent on to (127.0.0.2: not Slack's), which notes whether it was asked.
+        let elsewhere = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
+        let target = format!("http://{}/elsewhere.png", elsewhere.local_addr().unwrap());
+        let (asked_tx, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = elsewhere.accept().await {
+                let _ = sock.read(&mut [0u8; 8192]).await;
+                let _ = asked_tx.send(());
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+            }
+        });
+        for status in ["301 Moved Permanently", "302 Found", "303 See Other", "307 Temporary Redirect"] {
+            let (base, _seen) = serve_once(format!("HTTP/1.1 {status}\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
+            let e = client.download(&format!("{base}/x.png"), 1000).await.unwrap_err();
+            assert!(format!("{e:#}").contains("redirect refused"), "{status}: {e:#}");
+        }
+        assert!(asked.try_recv().is_err(), "the other address was never asked");
     }
 
     #[tokio::test]
