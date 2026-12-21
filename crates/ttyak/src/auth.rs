@@ -41,7 +41,9 @@ pub async fn login(profile: &str, flags: LoginFlags) -> Result<()> {
     if let Some(email) = email {
         return by_email(profile, &email, asking).await;
     }
-    let (cookie, warning) = cookie_flag(cookie, &mut std::io::stdin().lock())?;
+    let mut stderr = std::io::stderr();
+    let hint = std::io::IsTerminal::is_terminal(&std::io::stdin()).then_some(&mut stderr as &mut dyn std::io::Write);
+    let (cookie, warning) = cookie_flag(cookie, &mut std::io::stdin().lock(), hint)?;
     if let Some(warning) = warning {
         eprintln!("{warning}");
     }
@@ -129,9 +131,13 @@ async fn from_browser_session(source: login_import::Source, profile: Option<&std
 
 /// What `--cookie` gave: `-` reads the cookie from `stdin` (no warning); a value is kept, with a warning that it is
 /// on the command line, which every user of the machine can read while ttyak runs.
-fn cookie_flag(value: Option<String>, stdin: &mut impl std::io::BufRead) -> Result<(Option<String>, Option<&'static str>)> {
+fn cookie_flag(value: Option<String>, stdin: &mut impl std::io::BufRead, waiting: Option<&mut dyn std::io::Write>) -> Result<(Option<String>, Option<&'static str>)> {
     match value.as_deref() {
         Some("-") => {
+            // Standard input is a terminal: nothing was piped, so say what the silence is.
+            if let Some(out) = waiting {
+                let _ = writeln!(out, "waiting for the `d` cookie on standard input (paste it and press Enter)…");
+            }
             let mut line = String::new();
             stdin.read_line(&mut line)?;
             if line.trim().is_empty() {
@@ -1415,18 +1421,31 @@ mod tests {
     #[test]
     fn a_cookie_value_on_the_command_line_is_warned_about() {
         let mut none = std::io::Cursor::new(Vec::new());
-        let (c, warn) = cookie_flag(Some("abc".into()), &mut none).unwrap();
+        let (c, warn) = cookie_flag(Some("abc".into()), &mut none, None).unwrap();
         assert_eq!(c.as_deref(), Some("abc"));
         assert!(warn.is_some_and(|w| w.contains("TTYAK_COOKIE_D") && w.contains("--cookie -")), "{warn:?}");
-        assert_eq!(cookie_flag(None, &mut none).unwrap(), (None, None));
+        assert_eq!(cookie_flag(None, &mut none, None).unwrap(), (None, None));
     }
 
     #[test]
     fn a_dash_reads_the_cookie_from_standard_input() {
         let mut stdin = std::io::Cursor::new(b"d=xyz\nignored\n".to_vec());
-        let (c, warn) = cookie_flag(Some("-".into()), &mut stdin).unwrap();
+        let (c, warn) = cookie_flag(Some("-".into()), &mut stdin, None).unwrap();
         assert_eq!((c.as_deref(), warn), (Some("d=xyz"), None));
-        assert!(cookie_flag(Some("-".into()), &mut std::io::Cursor::new(Vec::new())).is_err(), "empty standard input");
+        assert!(cookie_flag(Some("-".into()), &mut std::io::Cursor::new(Vec::new()), None).is_err(), "empty standard input");
+    }
+
+    #[test]
+    fn a_dash_with_a_terminal_on_standard_input_says_it_is_waiting() {
+        let mut said: Vec<u8> = Vec::new();
+        let mut stdin = std::io::Cursor::new(b"d=xyz\n".to_vec());
+        cookie_flag(Some("-".into()), &mut stdin, Some(&mut said)).unwrap();
+        let said = String::from_utf8(said).unwrap();
+        assert!(said.lines().count() == 1 && said.contains("waiting for the `d` cookie"), "{said:?}");
+        // a value on the command line says nothing of the kind
+        let mut said: Vec<u8> = Vec::new();
+        cookie_flag(Some("abc".into()), &mut std::io::Cursor::new(Vec::new()), Some(&mut said)).unwrap();
+        assert!(said.is_empty());
     }
 
     #[test]
