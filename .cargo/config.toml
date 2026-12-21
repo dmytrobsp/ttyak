@@ -2,3 +2,10 @@
 # libstdc++ is made static by crates/ttyak/build.rs. The .exe then needs no MinGW DLLs.
 [target.x86_64-pc-windows-gnu]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# Test binaries and `cargo run` on Linux start under a memory cap (tools/capped-run.sh; TTYAK_MEMORY_MAX).
+[target.x86_64-unknown-linux-gnu]
+runner = "tools/capped-run.sh"
+
+[target.aarch64-unknown-linux-gnu]
+runner = "tools/capped-run.sh"
