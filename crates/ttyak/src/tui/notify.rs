@@ -89,12 +89,12 @@ impl Target {
     }
 }
 
-/// Text for a freedesktop server, which reads markup in a summary and a body: what others wrote stays text.
+/// Text for a freedesktop server, which reads markup in a body: what others wrote stays text.
 fn markup_escaped(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-/// Whether the notification server reads markup in a summary and a body (`body-markup`): asked once per run; when
+/// Whether the notification server reads markup in a body (`body-markup`): asked once per run; when
 /// asking fails, yes (text is then escaped, the safe side).
 #[cfg(all(unix, not(target_os = "macos")))]
 async fn server_reads_markup() -> bool {
@@ -116,7 +116,7 @@ async fn server_reads_markup() -> bool {
 fn notice(title: &str, body: &str, sound: Option<&str>, by: SoundBy, file: Option<&std::path::Path>, markup: bool) -> notify_rust::Notification {
     let mut n = notify_rust::Notification::new();
     let text = |s: &str| if markup { markup_escaped(s) } else { s.to_string() };
-    n.appname("ttyak").summary(&text(title)).body(&text(body));
+    n.appname("ttyak").summary(title).body(&text(body));
     let by_server = sound.filter(|_| by == SoundBy::Notification);
     match by_server {
         Some("system") => {
@@ -2161,9 +2161,9 @@ mod tests {
 
     #[test]
     fn a_notification_for_a_freedesktop_server_holds_no_markup() {
-        let n = notice("<b>Ann</b> & co", "<a href=\"https://x.example\">sign in</a> &amp;", None, SoundBy::Notification, None, true);
-        assert_eq!(n.summary, "&lt;b&gt;Ann&lt;/b&gt; &amp; co");
-        assert_eq!(n.body, "&lt;a href=\"https://x.example\"&gt;sign in&lt;/a&gt; &amp;amp;");
+        let n = notice("<b>Ann</b> & co", "<a href=\"https://x.example\">x</a> &amp;", None, SoundBy::Notification, None, true);
+        assert_eq!(n.summary, "<b>Ann</b> & co", "the summary is plain text by the spec");
+        assert_eq!(n.body, "&lt;a href=\"https://x.example\"&gt;x&lt;/a&gt; &amp;amp;");
         let plain = notice("<b>Ann</b> & co", "a < b", None, SoundBy::Notification, None, false);
         assert_eq!((plain.summary.as_str(), plain.body.as_str()), ("<b>Ann</b> & co", "a < b"), "a server that reads no markup shows text as text");
     }

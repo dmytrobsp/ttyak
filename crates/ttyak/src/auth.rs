@@ -266,7 +266,7 @@ fn finish(profile_name: &str, saved: &mut Profile, results: Vec<Result<Workspace
         println!("{}", signed_in_line(s, profile_name));
     }
     for (team, why) in bad.into_iter().filter_map(Result::err) {
-        println!("✗ {team}: {why}");
+        println!("{}", failed_line(&team, &why));
     }
     if good.is_empty() {
         println!("Nothing signed in.");
@@ -1115,6 +1115,15 @@ fn clean(s: &str) -> String {
     slack_core::format::printable(s)
 }
 
+fn failed_line(team: &str, why: &str) -> String {
+    format!("✗ {}: {}", clean(team), clean(why))
+}
+
+/// A workspace under its profile in `ttyak profile list`.
+pub fn listed_line(w: &WorkspaceSession) -> String {
+    format!("    {} (as {})", clean(&w.team_name), clean(&w.user_name))
+}
+
 fn signed_in_line(s: &WorkspaceSession, profile_name: &str) -> String {
     format!("✓ Signed in to {} as {} — profile {profile_name} saved.", clean(&s.team_name), clean(&s.user_name))
 }
@@ -1372,7 +1381,7 @@ mod tests {
         let mut w = account("T1", "ac\u{1b}]0;x\u{7}me", "U1");
         w.user_name = "an\u{9b}2Jn".into();
         w.url = "https://acme.slack.com/\u{1b}".into();
-        for line in [signed_in_line(&w, "p"), forgot_line(&w), status_line(&w, ' ', "works"), account_name(&w), question(&w)] {
+        for line in [signed_in_line(&w, "p"), forgot_line(&w), status_line(&w, ' ', "works"), account_name(&w), question(&w), failed_line("t\u{1b}x", "w\u{9b}y"), listed_line(&w)] {
             assert!(!line.chars().any(|c| c.is_control()), "{line:?}");
         }
         assert!(account_name(&w) == "ac]0;xme (as an2Jn)");

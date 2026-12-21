@@ -721,7 +721,6 @@ fn event_kind(v: &serde_json::Value) -> String {
     }
 }
 
-/// ` [:name: by U1,U2]…` for a printed message.
 /// Slack's text as a terminal may show it: no escape sequences or other control characters.
 fn printable(s: &str) -> String {
     slack_core::format::printable(s)
@@ -744,6 +743,7 @@ fn message_line(m: &slack_core::types::Message, kind: &str) -> String {
     format!("{} {:<12} {}{}{}", printable(&m.ts), printable(who), text, printable(kind), printable(&reactions(m)))
 }
 
+/// ` [:name: by U1,U2]…` for a printed message.
 fn reactions(m: &slack_core::types::Message) -> String {
     let pinned = if m.pinned_to.is_empty() { "" } else { " [pinned]" };
     m.reactions.iter().map(|r| format!(" [:{}: by {}]", r.name, r.users.join(","))).collect::<String>() + pinned
@@ -905,12 +905,12 @@ mod tests {
         let m = slack_core::types::Message {
             ts: "1.2".into(),
             user: Some("U1\u{1b}]0;x\u{7}".into()),
-            text: "hi\u{1b}]52;c;AAAA\u{7}\u{9b}2J there\nnext".into(),
+            text: "hi\u{1b}[31m\u{9b}2J there\nnext".into(),
             ..Default::default()
         };
         let line = super::message_line(&m, "");
         assert!(!line.chars().any(|c| c.is_control()), "{line:?}");
-        assert!(line.contains("hi]52;c;AAAA") && line.contains("there ⏎ next"), "{line:?}");
+        assert!(line.contains("hi[31m") && line.contains("there ⏎ next"), "{line:?}");
         let c = slack_core::types::Conversation { id: "C1".into(), name: "gen\u{1b}[2Jeral".into(), ..Default::default() };
         assert!(!super::channel_line(c).chars().any(|c| c.is_control()));
         assert!(!super::whoami_line("a\u{1b}b", "U", "t\u{9b}", "T", "https://x/\u{1b}").chars().any(|c| c.is_control()));

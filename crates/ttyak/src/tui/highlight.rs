@@ -111,11 +111,11 @@ fn syntax_for(names: &[&str], filetype: &str) -> Option<&'static SyntaxReference
 pub fn highlight(text: &str, names: &[&str], filetype: &str, plain: Style) -> Vec<Vec<Span<'static>>> {
     #[cfg(test)]
     CALLS.with(|n| n.set(n.get() + 1));
-    // Another person's text: nothing pictures are drawn with (the terminal's placeholder, the custom emoji's cells)
+    // Another person's text: not the terminal's picture placeholder (a snippet has no custom emoji; icon fonts stay)
     // and nothing that reorders text.
     let text: String = text
         .chars()
-        .filter(|c| !matches!(*c, '\u{F0000}'..='\u{10FFFF}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'))
+        .filter(|c| !matches!(*c, '\u{10EEEE}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'))
         .collect::<String>()
         .replace('\t', "    ");
     let plain_line = |l: &str| vec![Span::styled(l.trim_end_matches(['\n', '\r']).to_string(), plain)];
@@ -193,10 +193,11 @@ mod tests {
     #[test]
     fn a_snippet_holds_no_picture_cells() {
         let src = "let a = 1; \u{10eeee}\u{f0003}x\n\u{10eeee}plain";
+        // (An icon font's character stays; only the terminal's placeholder goes.)
         for names in [&["a.rs"][..], &["x.txt"][..]] {
             let all: String = highlight(src, names, "", Style::default()).iter().map(|l| text_of(l)).collect::<Vec<_>>().join("|");
-            assert!(!all.contains('\u{10eeee}') && !all.contains('\u{f0003}'), "{all:?}");
-            assert!(all.contains("x|plain"), "{all:?}");
+            assert!(!all.contains('\u{10eeee}') && all.contains('\u{f0003}'), "{all:?}");
+            assert!(all.contains("\u{f0003}x|plain"), "{all:?}");
         }
     }
 
