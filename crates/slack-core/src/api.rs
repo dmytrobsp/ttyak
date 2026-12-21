@@ -1470,9 +1470,10 @@ mod tests {
     async fn a_download_is_not_redirected_off_slack() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let client = download_client();
-        // The address it is sent on to (127.0.0.2: not Slack's), which notes whether it was asked.
-        let elsewhere = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
-        let target = format!("http://{}/elsewhere.png", elsewhere.local_addr().unwrap());
+        // The address it is sent on to, which notes whether it was asked: on this machine, named `localhost` (neither
+        // Slack's nor a test's server, which is 127.0.0.1 by number).
+        let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = format!("http://localhost:{}/elsewhere.png", elsewhere.local_addr().unwrap().port());
         let (asked_tx, mut asked) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {
             while let Ok((mut sock, _)) = elsewhere.accept().await {
