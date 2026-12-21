@@ -89,6 +89,22 @@ fn private_runtime_dir(dir: &Path) -> bool {
     std::fs::metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == me && m.mode() & 0o077 == 0)
 }
 
+/// The folder of the status files under the XDG runtime folder `runtime` (what `purge` also deletes).
+pub fn runtime_folder(runtime: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    runtime.filter(|r| !r.is_empty() && cfg!(not(windows))).map(|r| Path::new(r).join("ttyak"))
+}
+
+/// The status folder under this session's `XDG_RUNTIME_DIR` when that folder is the user's own (see
+/// [`private_runtime_dir`]); where [`path`] puts the files.
+pub fn runtime_folder_of_the_user() -> Option<PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+    #[cfg(unix)]
+    if !private_runtime_dir(Path::new(&runtime)) {
+        return None;
+    }
+    runtime_folder(Some(&runtime))
+}
+
 /// Writes `s` to profile `profile`'s file.
 pub fn write(profile: &str, s: &Status) -> io::Result<()> {
     write_to(&path(profile), s)
@@ -341,6 +357,13 @@ mod tests {
         };
         let for_you = workspaces.iter().map(|w| w.for_you).sum();
         Status { version: 1, running: true, pid: std::process::id(), profile: "default".into(), state: state.into(), mark: mark.into(), for_you, workspaces, paused_until: None, huddle: None, update: None, updated_at: "2026-10-25T12:00:00+02:00".into() }
+    }
+
+    #[test]
+    fn purge_knows_the_runtime_folder() {
+        assert_eq!(runtime_folder(Some("/run/user/1000".as_ref())), Some(PathBuf::from("/run/user/1000/ttyak")));
+        assert_eq!(runtime_folder(Some("".as_ref())), None);
+        assert_eq!(runtime_folder(None), None);
     }
 
     #[cfg(unix)]

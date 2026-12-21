@@ -55,7 +55,7 @@ pub fn apply(text: &str, change: &Change) -> Result<String, String> {
 /// a symlinked keys.toml (dotfiles) stays a link: its target is written.
 pub fn write(path: &std::path::Path, text: &str) -> Result<(), String> {
     use std::io::Write;
-    std::fs::create_dir_all(path.parent().ok_or("no folder for keys.toml")?).map_err(|e| e.to_string())?;
+    slack_core::session::create_private_dir(path.parent().ok_or("no folder for keys.toml")?).map_err(|e| e.to_string())?;
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let dir = target.parent().ok_or("no folder for keys.toml")?;
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

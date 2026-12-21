@@ -69,6 +69,13 @@ pub fn create_unique(dir: &Path, name: &str) -> std::io::Result<(PathBuf, std::f
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("too many files named like {name}")))
 }
 
+/// Whether `path` (links resolved) lies inside one of `roots` (ttyak's own folders).
+pub fn is_inside(path: &Path, roots: &[PathBuf]) -> bool {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let path = real(path);
+    roots.iter().any(|r| path.starts_with(real(r)))
+}
+
 /// Download one attachment into `dir`; returns where it was written.
 pub async fn save(client: slack_core::Client, file: File, dir: PathBuf) -> anyhow::Result<PathBuf> {
     use tokio::io::AsyncWriteExt;
@@ -174,6 +181,25 @@ mod tests {
         let (p, _) = create_unique(&dir, "report.pdf").unwrap();
         assert_eq!(p, dir.join("report (1).pdf"));
         assert!(!target.exists(), "the link's target was created");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn files_inside_ttyaks_own_folders_are_recognised() {
+        let dir = scratch("inside");
+        let own = dir.join("config");
+        std::fs::create_dir_all(own.join("p")).unwrap();
+        std::fs::write(own.join("p/session.json"), "x").unwrap();
+        std::fs::write(dir.join("photo.png"), "x").unwrap();
+        let roots = [own.clone()];
+        assert!(is_inside(&own.join("p/session.json"), &roots));
+        assert!(is_inside(&own.join("p/../p/session.json"), &roots));
+        assert!(!is_inside(&dir.join("photo.png"), &roots));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(own.join("p/session.json"), dir.join("innocent.png")).unwrap();
+            assert!(is_inside(&dir.join("innocent.png"), &roots), "a link into the folder");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
