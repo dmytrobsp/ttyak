@@ -1,4 +1,4 @@
-//! Syntax highlighting for snippets (syntect with its pure-Rust regex engine).
+//! Syntax highlighting for snippets (syntect, built with the Oniguruma regex engine; its patterns are fixed).
 
 use std::sync::LazyLock;
 

@@ -104,7 +104,9 @@ pub fn conversation_title(ws: &Workspace, id: &str, now: i64) -> String {
 /// custom emoji ([`emoji_cell`]).
 pub fn without_cells(ws: &Workspace, text: &str) -> String {
     let cell = |c: char| c == format::PICTURE_CELL || (c as u32).checked_sub(EMOJI_CELL).is_some_and(|n| (n as usize) < ws.emoji_ids.len());
-    text.chars().filter(|c| !cell(*c)).collect()
+    // The characters that reorder text go too, so another person's text cannot reorder what ttyak draws around it.
+    let reorders = |c: char| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}');
+    text.chars().filter(|c| !cell(*c) && !reorders(*c)).collect()
 }
 
 /// Take the custom emoji placeholders out of `lines` (blanks in their place): where each
@@ -604,6 +606,12 @@ mod wrap_progress_tests {
 
     fn flat(lines: &[Line]) -> String {
         lines.iter().flat_map(|l| l.spans.iter().map(|s| s.content.to_string())).collect()
+    }
+
+    #[test]
+    fn another_person_s_text_cannot_reorder_what_is_drawn_around_it() {
+        let ws = Workspace::default();
+        assert_eq!(without_cells(&ws, "a\u{202E}b\u{2066}c\u{2069}d\u{200F}e"), "abcde");
     }
 
     #[test]
