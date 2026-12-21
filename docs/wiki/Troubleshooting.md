@@ -344,7 +344,8 @@ More: [Audio](Huddles#audio-f6--audio--video), [The call bar](Huddles#the-call-b
 **Why, and what to do:**
 
 - Video playback says `cannot play video: …`: it needs `ffmpeg` and `ffprobe` on your PATH (`ttyak ctl check` has a
-  row for them).
+  row for them). A video plays from a file in the cache folder's `video` folder that only you can read; it is removed
+  when the player closes, and the next start removes what a crash left.
 - `␣hc` says `no camera chosen (F6 → Audio & video → Camera)`: choose the camera there first (`ttyak ctl cameras` lists
   them). The camera is read through `ffmpeg`.
 - Sharing the screen under Wayland needs GStreamer's `gst-launch-1.0` and its PipeWire plugin; the desktop then asks
