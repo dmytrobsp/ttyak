@@ -51,7 +51,7 @@ pub fn apply(text: &str, change: &Change) -> Result<String, String> {
 }
 
 /// Write `text` to `path` as a whole: into a file beside it, then renamed over it, so a crash
-/// never leaves half a file. The folder is made if needed; the file keeps its permissions, and
+/// never leaves half a file. The folder is made if needed; the file keeps its permissions (a new one is owner-only), and
 /// a symlinked keys.toml (dotfiles) stays a link: its target is written.
 pub fn write(path: &std::path::Path, text: &str) -> Result<(), String> {
     use std::io::Write;
@@ -61,7 +61,8 @@ pub fn write(path: &std::path::Path, text: &str) -> Result<(), String> {
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let temp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
     let written = (|| {
-        let mut file = std::fs::File::create(&temp)?;
+        // A new file is owner-only; an existing one keeps the mode its user gave it.
+        let mut file = slack_core::session::create_private_new(&temp)?;
         file.write_all(text.as_bytes())?;
         if let Ok(meta) = std::fs::metadata(&target) {
             file.set_permissions(meta.permissions())?;
@@ -310,6 +311,19 @@ mod tests {
         assert_eq!(left, ["keys.toml"], "no temporary file is left");
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_is_owner_only() {
+        let dir = std::env::temp_dir().join(format!("ttyak-keys-new-{}", std::process::id()));
+        let path = dir.join("keys.toml");
+        write(&path, "leader = \"ctrl+b\"\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]

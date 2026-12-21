@@ -147,8 +147,8 @@ fn open_log(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
     session::open_private_append(&dir.join("ttyak.log"))
 }
 
-/// Narrows what an older ttyak made wider: every profile's cache folder and log, the config folder, `keys.toml` and
-/// the themes folder (owner-only: 0700 / 0600; nothing is made that is not there).
+/// Narrows what an older ttyak made wider: every profile's cache folder and log, the config folder and
+/// the themes folder (owner-only: 0700 / 0600; keys.toml and settings.toml hold no secret and keep the user's mode; nothing is made that is not there).
 fn narrow_old(config: &std::path::Path, cache: &std::path::Path) {
     let private_dir = |d: &std::path::Path| {
         let _ = session::create_private_dir(d);
@@ -168,11 +168,6 @@ fn narrow_old(config: &std::path::Path, cache: &std::path::Path) {
         private_dir(config);
         if config.join("themes").is_dir() {
             private_dir(&config.join("themes"));
-        }
-        let keys = config.join("keys.toml");
-        if keys.is_file() && !keys.is_symlink() {
-            // `open_private_append` narrows the file it opens and writes nothing.
-            let _ = session::open_private_append(&keys);
         }
     }
 }
@@ -457,7 +452,7 @@ mod tests {
         assert_eq!(mode(&cache.join("other/ttyak.log")), 0o600);
         assert_eq!(mode(&config), 0o700);
         assert_eq!(mode(&config.join("themes")), 0o700);
-        assert_eq!(mode(&config.join("keys.toml")), 0o600);
+        assert_eq!(mode(&config.join("keys.toml")), 0o644, "keys.toml holds no secret: it keeps the user's mode, like settings.toml");
         assert!(!cache.join("missing").exists() && !config.join("other.toml").exists(), "nothing is made");
         set(&root, 0o700);
         std::fs::remove_dir_all(&root).unwrap();
