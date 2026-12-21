@@ -57,6 +57,60 @@ pub struct Credentials {
     pub attendee: Attendee,
 }
 
+/// Whether `host` is one of Amazon Chime's own: `<something>.chime.aws` (letters, digits, dashes and dots only).
+fn is_chime_host(host: &str) -> bool {
+    host.strip_suffix(".chime.aws")
+        .is_some_and(|front| !front.is_empty() && front.split('.').all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')))
+}
+
+/// `authority` (`host` or `host:port`, no user info) as its Chime host and port; None for anything else.
+fn chime_authority(authority: &str) -> Option<(&str, Option<u16>)> {
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p.parse::<u16>().ok().filter(|_| p.bytes().all(|b| b.is_ascii_digit()))?)),
+        None => (authority, None),
+    };
+    is_chime_host(&host.to_ascii_lowercase()).then_some((host, port))
+}
+
+/// The authority of `url` when it starts with `scheme://`: up to the first `/`, `?` or `#`.
+fn url_authority<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
+    let rest = url.strip_prefix(scheme)?.strip_prefix("://")?;
+    Some(rest.split(['/', '?', '#']).next().unwrap_or_default())
+}
+
+impl MediaPlacement {
+    /// Whether the addresses used are Amazon Chime's: the signaling address `wss://…chime.aws/…` (the join token goes
+    /// there) and the audio host `<host>.chime.aws:3478` (sent in SUBSCRIBE); default ports only. Anywhere else ends the
+    /// join. The TURN control address is never contacted (JOIN_ACK carries the credentials), so it is not checked.
+    pub fn check(&self) -> Result<()> {
+        let outside = |what: &str| anyhow!("the huddle's {what} is not on Amazon Chime's hosts; not joining");
+        let on_default = |authority: Option<&str>| authority.and_then(chime_authority).is_some_and(|(_, port)| port.is_none_or(|p| p == 443));
+        if !on_default(url_authority(&self.signaling_url, "wss")) {
+            return Err(outside("signaling address"));
+        }
+        if !chime_authority(&self.audio_host_url).is_some_and(|(_, port)| port.is_none_or(|p| p == 3478)) {
+            return Err(outside("audio host"));
+        }
+        Ok(())
+    }
+}
+
+/// Fails unless every TURN address in `uris` (`turn:host[:port][?…]` / `turns:…`) is on a Chime host, at port 3478 (443
+/// for `turns:`) or none. The TURN password goes to them.
+pub fn check_turn_uris(uris: &[String]) -> Result<()> {
+    for uri in uris {
+        let ok = uri.split_once(':').is_some_and(|(scheme, rest)| {
+            let authority = rest.split(['?', '/', '#']).next().unwrap_or_default();
+            let ports: &[u16] = if scheme == "turns" { &[443] } else { &[3478] };
+            matches!(scheme, "turn" | "turns") && chime_authority(authority).is_some_and(|(_, port)| port.is_none_or(|p| ports.contains(&p)))
+        });
+        if !ok {
+            return Err(anyhow!("a TURN server of the huddle is not on Amazon Chime's hosts; not joining"));
+        }
+    }
+    Ok(())
+}
+
 impl Credentials {
     /// From a `rooms.join` response: `call.call_id` and `call.free_willy.{meeting,attendee}`.
     pub fn from_rooms_join(v: &Value) -> Result<Credentials> {
@@ -65,11 +119,13 @@ impl Credentials {
         if fw.is_null() {
             return Err(anyhow!("rooms.join returned no Chime meeting (free_willy)"));
         }
-        Ok(Credentials {
+        let creds = Credentials {
             room_id: call["call_id"].as_str().unwrap_or_default().to_string(),
             meeting: serde_json::from_value(fw["meeting"].clone()).context("meeting")?,
             attendee: serde_json::from_value(fw["attendee"].clone()).context("attendee")?,
-        })
+        };
+        creds.meeting.media_placement.check()?;
+        Ok(creds)
     }
 }
 
@@ -191,6 +247,8 @@ pub struct Signaling {
 
 impl Signaling {
     pub async fn connect(creds: &Credentials) -> Result<Signaling> {
+        // The join token goes in the handshake: only ever to Chime's hosts.
+        creds.meeting.media_placement.check()?;
         let url = format!("{}?X-Chime-Control-Protocol-Version=3&X-Amzn-Chime-Send-Close-On-Error=1", creds.meeting.media_placement.signaling_url);
         let mut req = url.into_client_request()?;
         let protocols = format!("_aws_wt_session, {}", creds.attendee.join_token);
@@ -231,7 +289,7 @@ mod tests {
     #[test]
     fn credentials_from_rooms_join() {
         let v = serde_json::json!({"call":{"call_id":"R1","free_willy":{
-            "meeting":{"MeetingId":"m-1","MediaRegion":"eu-central-1","MediaPlacement":{"AudioHostUrl":"a.chime.aws:3478","SignalingUrl":"wss://s.chime.aws/control/m-1","TurnControlUrl":"https://t"}},
+            "meeting":{"MeetingId":"m-1","MediaRegion":"eu-central-1","MediaPlacement":{"AudioHostUrl":"a.chime.aws:3478","SignalingUrl":"wss://s.chime.aws/control/m-1","TurnControlUrl":"https://t.chime.aws"}},
             "attendee":{"AttendeeId":"att-1","ExternalUserId":"T-R1-U","JoinToken":"secret"}}}});
         let c = Credentials::from_rooms_join(&v).unwrap();
         assert_eq!(c.room_id, "R1");
@@ -241,6 +299,61 @@ mod tests {
         let share = c.content_share();
         assert_eq!((share.attendee.attendee_id.as_str(), share.attendee.join_token.as_str(), share.attendee.external_user_id.as_str()), ("att-1#content", "secret#content", "T-R1-U"));
         assert!(is_content(&share.attendee.attendee_id) && !is_content("att-1"));
+    }
+
+    fn placement(signaling: &str, audio: &str, turn: Option<&str>) -> serde_json::Value {
+        serde_json::json!({"call":{"call_id":"R1","free_willy":{
+            "meeting":{"MeetingId":"m-1","MediaPlacement":{"AudioHostUrl":audio,"SignalingUrl":signaling,"TurnControlUrl":turn}},
+            "attendee":{"AttendeeId":"att-1","ExternalUserId":"T-R1-U","JoinToken":"secret"}}}})
+    }
+
+    #[test]
+    fn a_huddle_joins_only_amazon_chime_s_hosts() {
+        let real_signal = "wss://signal.m3.eu-central-1.app.chime.aws/control/m-1";
+        let real_audio = "a1b2.k.m3.eu-central-1.app.chime.aws:3478";
+        assert!(Credentials::from_rooms_join(&placement(real_signal, real_audio, Some("https://turn.chime.aws/v1"))).is_ok());
+        assert!(Credentials::from_rooms_join(&placement(real_signal, real_audio, None)).is_ok());
+        assert!(Credentials::from_rooms_join(&placement("wss://signal.chime.aws:443/control/m-1", "a.chime.aws", None)).is_ok());
+        for bad in [
+            "wss://example.com/control/m-1",
+            "wss://chime.aws/control/m-1",
+            "wss://signal.chime.aws.example.com/control/m-1",
+            "wss://notchime.aws/control/m-1",
+            "wss://signal.chime.aws@example.com/control/m-1",
+            "wss://example.com/signal.chime.aws/",
+            "wss://signal.chime.aws:8443/control/m-1",
+            "ws://signal.chime.aws/control/m-1",
+            "https://signal.chime.aws/control/m-1",
+            "ws://127.0.0.1:9/",
+            "signal.chime.aws/control/m-1",
+            "",
+        ] {
+            assert!(Credentials::from_rooms_join(&placement(bad, real_audio, None)).is_err(), "signaling {bad:?}");
+        }
+        for bad in ["example.com:3478", "a.chime.aws:80", "a.chime.aws.example.com:3478", "wss://a.chime.aws:3478", "a.chime.aws/x", "x", "", "u@a.chime.aws:3478"] {
+            assert!(Credentials::from_rooms_join(&placement(real_signal, bad, None)).is_err(), "audio host {bad:?}");
+        }
+        // TurnControlUrl is never contacted (the credentials come in JOIN_ACK), so whatever it is does not end the join.
+        for any in ["https://example.com/", "http://t.chime.aws/", "t"] {
+            assert!(Credentials::from_rooms_join(&placement(real_signal, real_audio, Some(any))).is_ok(), "turn control {any:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_join_token_is_not_sent_to_a_host_outside_amazon_chime() {
+        let mut c = Credentials::from_rooms_join(&placement("wss://s.chime.aws/control/m-1", "a.chime.aws:3478", None)).unwrap();
+        c.meeting.media_placement.signaling_url = "ws://127.0.0.1:9/".into();
+        let e = Signaling::connect(&c).await.err().expect("refused").to_string();
+        assert!(e.contains("Amazon Chime"), "refused for its host, not for being unreachable: {e}");
+    }
+
+    #[test]
+    fn turn_servers_are_amazon_chime_s_only() {
+        let uris = |u: &[&str]| u.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(check_turn_uris(&uris(&["turn:a.k.m3.eu-central-1.app.chime.aws:3478?transport=udp", "turns:a.chime.aws:443?transport=tcp", "turn:b.chime.aws"])).is_ok());
+        for bad in ["turn:example.com:3478", "turn:a.chime.aws.example.com:3478", "turn:u@a.chime.aws:3478", "turn:a.chime.aws:80", "stun:a.chime.aws:3478", "https://a.chime.aws", "turn:", ""] {
+            assert!(check_turn_uris(&uris(&["turn:a.chime.aws:3478", bad])).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

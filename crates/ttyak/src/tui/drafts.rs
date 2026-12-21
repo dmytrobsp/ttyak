@@ -62,7 +62,7 @@ pub fn save(team: &str, user: &str, drafts: &Drafts) {
             _ => Ok(()),
         }
     } else {
-        path.parent().map_or(Ok(()), std::fs::create_dir_all).map_err(anyhow::Error::from).and_then(|_| slack_core::session::write_private(&path, serde_json::to_string(drafts)?.as_bytes()))
+        path.parent().map_or(Ok(()), slack_core::session::create_private_dir).map_err(anyhow::Error::from).and_then(|_| slack_core::session::write_private(&path, serde_json::to_string(drafts)?.as_bytes()))
     };
     if let Err(e) = result {
         tracing::warn!("saving drafts to {}: {e}", path.display());

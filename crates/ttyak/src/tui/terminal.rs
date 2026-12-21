@@ -93,7 +93,7 @@ static SAVED_STDERR: std::sync::Mutex<Option<std::os::fd::OwnedFd>> = std::sync:
 #[cfg(unix)]
 fn divert_stderr() {
     let Some(path) = STDERR_LOG.get() else { return };
-    let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else { return };
+    let Ok(file) = slack_core::session::open_private_append(path) else { return };
     let Ok(saved) = rustix::io::dup(rustix::stdio::stderr()) else { return };
     if rustix::stdio::dup2_stderr(&file).is_ok() {
         *SAVED_STDERR.lock().unwrap_or_else(|e| e.into_inner()) = Some(saved);

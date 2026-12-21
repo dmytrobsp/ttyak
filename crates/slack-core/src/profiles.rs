@@ -37,9 +37,9 @@ impl Dirs {
 }
 
 /// Names next to the profiles that are ttyak's own: the default-profile file, `settings.toml` and `keys.toml` (and the
-/// `.tmp` files they are written through), `themes/` and `locales/` in the config folder, `login-browser/` and `sounds/`
-/// in the cache folder.
-const RESERVED: &[&str] = &[DEFAULT_FILE, "settings.toml", "settings.tmp", "keys.toml", "keys.tmp", "themes", "locales", "login-browser", "sounds"];
+/// `.tmp` files they are written through), `themes/` and `locales/` in the config folder, `login-browser/`, `sounds/` and
+/// `video/` in the cache folder.
+const RESERVED: &[&str] = &[DEFAULT_FILE, "settings.toml", "settings.tmp", "keys.toml", "keys.tmp", "themes", "locales", "login-browser", "sounds", "video"];
 
 /// Windows' device names: a file named so, with any extension after it (`con.txt`), is the device there.
 const DEVICES: &[&str] = &["con", "nul", "aux", "prn", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9"];
@@ -125,7 +125,7 @@ pub fn set_default(d: &Dirs, name: &str) -> Result<()> {
         let have = if known.is_empty() { "none yet".to_string() } else { known.join(", ") };
         bail!("no profile '{name}' (profiles: {have})");
     }
-    std::fs::write(d.config.join(DEFAULT_FILE), format!("{name}\n"))?;
+    crate::session::write_private(&d.config.join(DEFAULT_FILE), format!("{name}\n").as_bytes())?;
     Ok(())
 }
 
@@ -189,8 +189,17 @@ pub fn remove(d: &Dirs, name: &str) -> Result<Vec<PathBuf>> {
 pub fn lock(d: &Dirs, name: &str) -> Result<Option<std::fs::File>> {
     valid_name(name)?;
     let dir = d.cache.join(name);
-    std::fs::create_dir_all(&dir)?;
-    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(LOCK_FILE))?;
+    crate::session::create_private_dir(&dir)?;
+    let path = dir.join(LOCK_FILE);
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(&path)?;
+    // Narrowed too when an older ttyak made it wider.
+    #[cfg(unix)]
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    crate::session::owner_only_or_log(&path, false);
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
@@ -353,7 +362,7 @@ mod tests {
         touch(&t.1.config.join("settings.toml"));
         let before = tree(&t.0);
         for name in [
-            "", ".", "..", "../x", "a/b", "a\\b", "default-profile", "Default-Profile", "a b", "../config/a", "themes", "Themes", "locales", "login-browser", "sounds", "Sounds", "con", "NUL", "aux", "prn", "com1", "COM9", "lpt1", "lpt9",
+            "", ".", "..", "../x", "a/b", "a\\b", "default-profile", "Default-Profile", "a b", "../config/a", "themes", "Themes", "locales", "login-browser", "sounds", "Sounds", "video", "Video", "con", "NUL", "aux", "prn", "com1", "COM9", "lpt1", "lpt9",
             // A dot or @ only inside a name, never two dots; ttyak's files next to the profiles; a device name with an
             // extension is still the device on Windows.
             ".a", "a.", "..a", "a..b", ".hidden", "@a", "a@", "settings.toml", "Keys.toml", "settings.tmp", "con.txt", "NUL.json", "com1.x", "lpt9.tar.gz", "Aux.a.b",
@@ -476,6 +485,25 @@ mod tests {
         // The default profile when no file names one.
         touch(&t.1.config.join("default/session.json"));
         remove(&t.1, "default").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_and_the_default_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let t = Temp::new("modes");
+        three(&t);
+        let held = lock(&t.1, "a").unwrap();
+        assert!(held.is_some());
+        let (dir, file) = (t.1.cache.join("a"), t.1.cache.join("a").join(LOCK_FILE));
+        assert_eq!((mode(&dir), mode(&file)), (0o700, 0o600));
+        drop(held);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(lock(&t.1, "a").unwrap());
+        assert_eq!(mode(&file), 0o600, "an old lock file is narrowed");
+        set_default(&t.1, "a").unwrap();
+        assert_eq!(mode(&t.1.config.join(DEFAULT_FILE)), 0o600);
     }
 
     #[test]

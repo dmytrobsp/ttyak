@@ -1040,7 +1040,7 @@ fn kwin(pids: &[u32], title: Option<&str>, plasma6: bool, vars: &[(String, Strin
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_nanos();
     let path = std::env::temp_dir().join(format!("ttyak-raise-{}-{nanos}.js", std::process::id()));
     // (A new file: never one someone put there.)
-    let written = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).and_then(|mut f| f.write_all(kwin_script(pids, title).as_bytes()));
+    let written = slack_core::session::create_private_new(&path).and_then(|mut f| f.write_all(kwin_script(pids, title).as_bytes()));
     if let Err(e) = written {
         tracing::debug!("raise: the KWin script: {e}");
         return;

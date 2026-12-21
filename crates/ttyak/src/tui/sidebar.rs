@@ -95,7 +95,7 @@ impl Sidebar {
             Some(t) => format!("{id}\n{t}"),
             None => id.clone(),
         };
-        if let Err(e) = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(path, text)) {
+        if let Err(e) = path.parent().map_or(Ok(()), slack_core::session::create_private_dir).map_err(anyhow::Error::from).and_then(|_| slack_core::session::write_private(path, text.as_bytes())) {
             tracing::warn!("keeping the open conversation in {}: {e}", path.display());
         }
     }
@@ -110,7 +110,7 @@ impl Sidebar {
         } else {
             let mut names: Vec<&String> = self.folded.iter().collect();
             names.sort();
-            path.parent().map_or(Ok(()), std::fs::create_dir_all).map_err(anyhow::Error::from).and_then(|_| Ok(std::fs::write(path, serde_json::to_string(&names)?)?))
+            path.parent().map_or(Ok(()), slack_core::session::create_private_dir).map_err(anyhow::Error::from).and_then(|_| slack_core::session::write_private(path, serde_json::to_string(&names)?.as_bytes()))
         };
         if let Err(e) = result {
             tracing::warn!("saving folded sections to {}: {e}", path.display());
@@ -528,6 +528,25 @@ fn status_glyph(ws: &Workspace, name: &str) -> Span<'static> {
 mod tests {
     use super::*;
     use slack_core::types::Conversation;
+
+    #[cfg(unix)]
+    #[test]
+    fn what_the_sidebar_keeps_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let root = std::env::temp_dir().join(format!("ttyak-sidebar-modes-{}", std::process::id()));
+        let dir = root.join("sidebar");
+        let mut s = Sidebar::kept_in(Some(dir.clone()), "T1", "U1");
+        s.remember("C1");
+        s.folded.insert("Channels".into());
+        s.save_folds();
+        let (open, folds) = (dir.join("T1-U1.open"), dir.join("T1-U1.json"));
+        assert_eq!((mode(&dir), mode(&open), mode(&folds)), (0o700, 0o600, 0o600));
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o644)).unwrap();
+        s.remember("C2");
+        assert_eq!(mode(&open), 0o600, "an old file is narrowed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn ws() -> Workspace {
         let mut ws = Workspace::default();
