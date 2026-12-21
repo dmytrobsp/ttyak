@@ -82,8 +82,9 @@ enum AuthCmd {
         /// browser, a pasted cookie); without one the `d` cookie is read from standard input.
         #[arg(long, value_name = "URL")]
         workspace: Option<String>,
-        /// Value of the browser's `d` cookie for slack.com (prefer the env var or the prompt,
-        /// so it does not end up in your shell history).
+        /// Value of the browser's `d` cookie for slack.com, or `-` to read it from standard input.
+        /// A value here is visible to every user of the computer (process list) and ends up in your
+        /// shell history: prefer `-`, the TTYAK_COOKIE_D variable or the prompt.
         #[arg(long)]
         cookie: Option<String>,
         /// Take the session from a browser you are signed in to Slack with (read-only).
