@@ -717,21 +717,36 @@ impl Client {
         Ok(resp.bytes().await?.to_vec())
     }
 
-    /// The request [`Client::download`] sends: with the session to Slack's own https hosts ([`slack_https_url`]), without
-    /// it to any other (custom emoji and avatars are on Slack's CDN, which needs none).
+    /// The request [`Client::download`] sends: with the session's cookie (all Slack's files want, as in the web client)
+    /// only to the addresses Slack serves files from ([`Client::is_file_address`]), without it to any other (custom
+    /// emoji and avatars are on Slack's CDN, which needs none).
     fn download_request(&self, url: &str) -> Result<reqwest::RequestBuilder> {
         if let Some(own) = slack_https_url(url) {
-            return Ok(self
-                .http
-                .get(own)
-                .header(reqwest::header::COOKIE, self.session.cookie_header())
-                .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", self.session.token)));
+            return Ok(if self.is_file_address(&own) { self.http.get(own).header(reqwest::header::COOKIE, self.session.cookie_header()) } else { self.http.get(own) });
         }
         let other = reqwest::Url::parse(url).map_err(|_| anyhow!("not a web address"))?;
         // Debug builds only: the tests' server on this machine has no certificate.
         let local = cfg!(debug_assertions) && other.scheme() == "http" && other.host_str() == Some("127.0.0.1");
         anyhow::ensure!(other.scheme() == "https" || local, "not an https address");
         Ok(self.http.get(other))
+    }
+
+    /// A GET of an address the user typed (`ctl get`, for research) with the session (cookie and token), as long as it
+    /// is one of Slack's own https hosts ([`slack_https_url`]). Never for an address that came from Slack's data.
+    pub fn typed_request(&self, url: &str) -> Result<reqwest::RequestBuilder> {
+        let url = slack_https_url(url).ok_or_else(|| anyhow!("refusing to send the session there: not a Slack https address"))?;
+        Ok(self.http.get(url).header(reqwest::header::COOKIE, self.session.cookie_header()).header(reqwest::header::AUTHORIZATION, format!("Bearer {}", self.session.token)))
+    }
+
+    /// Whether `url` (one of Slack's own https addresses, [`slack_https_url`]) is where Slack serves a file's bytes:
+    /// its files hosts under `/files-pri/` (the file) or `/files-tmb/` (thumbnails and transcodes), or the workspace's
+    /// own host under `/files-pri/`. Nothing else gets the session from a download: not the Web API, not other pages.
+    fn is_file_address(&self, url: &reqwest::Url) -> bool {
+        let host = url.host_str().unwrap_or_default();
+        let path = url.path();
+        let files_host = ["files.slack.com", "files-origin.slack.com", "files.slack-gov.com", "files-origin.slack-gov.com"].contains(&host);
+        let own_host = reqwest::Url::parse(&self.session.url).ok().is_some_and(|own| own.host_str() == Some(host));
+        (files_host && (path.starts_with("/files-pri/") || path.starts_with("/files-tmb/"))) || (own_host && path.starts_with("/files-pri/"))
     }
 
     /// A canvas as it is now: its file as Slack knows it (also when its content can't be had), and what is in it.
@@ -1207,12 +1222,56 @@ mod tests {
     }
 
     #[test]
-    fn a_download_from_slacks_own_hosts_carries_the_session() {
+    fn a_download_from_slacks_file_addresses_carries_the_cookie() {
         let client = download_client();
-        for url in ["https://files.slack.com/files-pri/T0-F0/x.png", "https://acme.slack.com/files/x", "https://files.slack-gov.com/x", "https://FILES.slack.com:443/x"] {
+        for url in [
+            "https://files.slack.com/files-pri/T0-F0/x.png",
+            "https://files.slack.com/files-pri/T0-F0/download/x.png",
+            "https://files.slack.com/files-tmb/T0-F0-ab12/x_360.png",
+            "https://files-origin.slack.com/files-pri/T0-F0/x.png",
+            "https://files.slack-gov.com/files-pri/T0-F0/x.png",
+            "https://FILES.slack.com:443/files-tmb/T0-F0-ab12/x_360.png",
+            // The workspace's own host, for its files.
+            "https://acme.slack.com/files-pri/T0-F0/x.png",
+        ] {
             let req = client.download_request(url).unwrap().build().unwrap();
-            assert_eq!(req.headers()["authorization"], "Bearer xoxc-T", "{url}");
-            assert!(req.headers()["cookie"].to_str().unwrap().contains("xoxd-D"), "{url}");
+            assert_eq!(req.headers()["cookie"], "d=xoxd-D", "{url}");
+            // The cookie is what Slack's files want (the web client sends nothing else): never the token.
+            assert!(!req.headers().contains_key("authorization"), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_download_from_any_other_slack_address_carries_no_session() {
+        let client = download_client();
+        for url in [
+            "https://slack.com/api/chat.postMessage?channel=C0&text=hi",
+            "https://acme.slack.com/api/chat.postMessage?channel=C0&text=hi",
+            "https://files.slack.com/api/auth.test",
+            "https://files.slack.com/files-pri/../api/auth.test",
+            "https://files.slack.com/files-pri%2F..%2Fapi/auth.test",
+            "https://files.slack.com/x.png",
+            "https://acme.slack.com/files/U0/F0/x.png",
+            "https://acme.slack.com/files-tmb/T0-F0-ab12/x_360.png",
+            "https://other.slack.com/files-pri/T0-F0/x.png",
+            "https://app.slack.com/files-pri/T0-F0/x.png",
+            "https://slack.com/files-pri/T0-F0/x.png",
+        ] {
+            let req = client.download_request(url).unwrap().build().unwrap();
+            assert!(!req.headers().contains_key("cookie"), "{url}");
+            assert!(!req.headers().contains_key("authorization"), "{url}");
+        }
+    }
+
+    #[test]
+    fn an_address_the_user_typed_gets_the_session_on_slacks_own_hosts_only() {
+        let client = download_client();
+        for url in ["https://app.slack.com/client/T0", "https://acme.slack.com/api/auth.test", "https://files.slack.com/files-pri/T0-F0/x.png"] {
+            let req = client.typed_request(url).unwrap().build().unwrap();
+            assert_eq!((req.headers()["cookie"].to_str().unwrap(), req.headers()["authorization"].to_str().unwrap()), ("d=xoxd-D", "Bearer xoxc-T"), "{url}");
+        }
+        for url in ["https://example.org/", "http://app.slack.com/", "https://app.slack.com@example.org/", "https://emoji.slack-edge.com/x.png", ""] {
+            assert!(client.typed_request(url).is_err(), "{url}");
         }
     }
 

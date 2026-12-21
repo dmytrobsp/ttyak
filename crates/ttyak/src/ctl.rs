@@ -610,7 +610,7 @@ pub async fn run(profile: &str, team: Option<&str>, cmd: Ctl) -> Result<()> {
             println!("{} huddles now", live.len());
         }
         Ctl::Get { url, out } => {
-            let bytes = client.download(get_target(&url)?.as_str()).await?;
+            let bytes = client.typed_request(&url)?.send().await?.error_for_status()?.bytes().await?;
             std::fs::write(&out, &bytes)?;
             println!("{} bytes", bytes.len());
         }
@@ -770,12 +770,6 @@ impl Masker {
     }
 }
 
-/// The address `ctl get` downloads `url` from, parsed as the request will be: the session (cookie + token) is
-/// only ever sent to Slack's own https hosts.
-fn get_target(url: &str) -> Result<slack_core::reqwest::Url> {
-    slack_core::api::slack_https_url(url).ok_or_else(|| anyhow!("refusing to send the session there: not a Slack https address"))
-}
-
 /// Whether an object key is a Slack id (`U0…`, `C0…`): such keys (a user → something map) are values, not names.
 fn id_like(key: &str) -> bool {
     key.len() >= 9 && key.starts_with(|c: char| c.is_ascii_uppercase()) && key.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
@@ -890,14 +884,6 @@ mod tests {
         }
         assert_eq!(super::shape_of(&v), serde_json::json!({"ok": "bool", "empty": "[] (empty)", "huddles": ["1 items like", {"channel_id": "str(11)",
             "active_members": ["2 items like", "str(11)"], "date": "float", "missed_participants": {"<2 ids>": "str(11)"}, "notes": "null"}]}));
-    }
-
-    #[test]
-    fn get_sends_the_session_only_to_slack() {
-        assert_eq!(super::get_target("https://files.slack.com/files-pri/T0-F0/x.png").unwrap().as_str(), "https://files.slack.com/files-pri/T0-F0/x.png");
-        for url in ["https://evil.example\\.slack.com/x", "https://files.slack.com@evil.example/x", "http://files.slack.com/x", "https://example.org/"] {
-            assert!(super::get_target(url).is_err(), "{url}");
-        }
     }
 
     #[test]
