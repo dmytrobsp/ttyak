@@ -4857,7 +4857,7 @@ impl App {
         let url = file.url_private_download.clone().or(file.url_private.clone());
         tokio::spawn(async move {
             let result = match url {
-                Some(url) => client.download(&url).await.map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| e.to_string()),
+                Some(url) => client.download(&url, slack_core::canvas::MAX_BYTES).await.map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| e.to_string()),
                 None => Err("no download URL".into()),
             };
             let _ = tx.send(Net::SnippetText { id, result });

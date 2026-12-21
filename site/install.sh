@@ -108,6 +108,9 @@ pick_tools() {
 	if has curl; then
 		fetcher=curl
 	elif has wget; then
+		# Only a wget that can keep an https download on https (GNU's; BusyBox's cannot).
+		wget --help 2>&1 </dev/null | grep -q -e '--https-only' ||
+			die "needs curl to download ttyak (this wget cannot keep a download on https): install curl with your package manager"
 		fetcher=wget
 	else
 		die "needs curl or wget to download ttyak: install curl with your package manager"
@@ -137,7 +140,10 @@ fetch() {
 		case $1 in https://*) proto='=https' ;; esac
 		curl -fsSL ${proto:+--proto "$proto"} --connect-timeout 15 ${3:+--max-time "$3"} -o "$2" "$1" </dev/null
 	else
-		wget -q --timeout=15 --tries=2 -O "$2" "$1" </dev/null
+		# As curl's --proto: an https address stays on https, redirects too.
+		https=''
+		case $1 in https://*) https='--https-only' ;; esac
+		wget -q ${https:+"$https"} --timeout=15 --tries=2 -O "$2" "$1" </dev/null
 	fi
 }
 

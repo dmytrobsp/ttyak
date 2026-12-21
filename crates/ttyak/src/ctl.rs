@@ -28,7 +28,7 @@ pub enum Ctl {
     /// install script put it, in a folder it can write); it does not restart.
     #[command(hide = true)]
     SelfUpdate {
-        /// latest.json's address (default: $TTYAK_UPDATE_URL, else the site's).
+        /// latest.json's address (default: the site's; in a debug build $TTYAK_UPDATE_URL's).
         #[arg(long)]
         url: Option<String>,
     },
@@ -242,7 +242,7 @@ pub async fn resolve_channel(client: &Client, spec: &str) -> Result<String> {
 /// instead where ttyak cannot update itself.
 async fn self_update(url: Option<&str>) -> Result<()> {
     use crate::tui::update_view::Offer;
-    let url = url.map(str::to_string).or_else(|| std::env::var(crate::update::URL_ENV).ok().filter(|u| !u.is_empty())).unwrap_or_else(|| crate::update::URL.to_string());
+    let url = url.map(str::to_string).or_else(|| crate::update::env_override(crate::update::URL_ENV)).unwrap_or_else(|| crate::update::URL.to_string());
     let platform = crate::install::platform().ok_or_else(|| anyhow!("ttyak is not released for this platform"))?;
     let latest = crate::update::parse(&crate::update::fetch(&url, crate::update::check_timeout()).await?, platform, &crate::update::download_base())?;
     let current = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
@@ -607,7 +607,7 @@ pub async fn run(profile: &str, team: Option<&str>, cmd: Ctl) -> Result<()> {
             println!("{} huddles now", live.len());
         }
         Ctl::Get { url, out } => {
-            let bytes = client.download(get_target(&url)?.as_str()).await?;
+            let bytes = client.typed_request(&url)?.send().await?.error_for_status()?.bytes().await?;
             std::fs::write(&out, &bytes)?;
             println!("{} bytes", bytes.len());
         }
@@ -789,12 +789,6 @@ impl Masker {
     }
 }
 
-/// The address `ctl get` downloads `url` from, parsed as the request will be: the session (cookie + token) is
-/// only ever sent to Slack's own https hosts.
-fn get_target(url: &str) -> Result<slack_core::reqwest::Url> {
-    slack_core::api::slack_https_url(url).ok_or_else(|| anyhow!("refusing to send the session there: not a Slack https address"))
-}
-
 /// Whether an object key is a Slack id (`U0…`, `C0…`): such keys (a user → something map) are values, not names.
 fn id_like(key: &str) -> bool {
     key.len() >= 9 && key.starts_with(|c: char| c.is_ascii_uppercase()) && key.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
@@ -939,14 +933,6 @@ mod tests {
         }
         assert_eq!(super::shape_of(&v), serde_json::json!({"ok": "bool", "empty": "[] (empty)", "huddles": ["1 items like", {"channel_id": "str(11)",
             "active_members": ["2 items like", "str(11)"], "date": "float", "missed_participants": {"<2 ids>": "str(11)"}, "notes": "null"}]}));
-    }
-
-    #[test]
-    fn get_sends_the_session_only_to_slack() {
-        assert_eq!(super::get_target("https://files.slack.com/files-pri/T0-F0/x.png").unwrap().as_str(), "https://files.slack.com/files-pri/T0-F0/x.png");
-        for url in ["https://evil.example\\.slack.com/x", "https://files.slack.com@evil.example/x", "http://files.slack.com/x", "https://example.org/"] {
-            assert!(super::get_target(url).is_err(), "{url}");
-        }
     }
 
     #[test]

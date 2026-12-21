@@ -286,7 +286,7 @@ impl Drop for Player {
 }
 
 fn probe(file: &Path) -> anyhow::Result<Probe> {
-    let out = Command::new("ffprobe").args(["-v", "error", "-show_streams", "-show_format", "-of", "json"]).arg(file).stdin(Stdio::null()).output()?;
+    let out = Command::new("ffprobe").args(probe_args(file)).stdin(Stdio::null()).output()?;
     let v: Value = serde_json::from_slice(&out.stdout)?;
     parse_probe(&v).ok_or_else(|| anyhow::anyhow!("no video stream"))
 }
@@ -303,13 +303,39 @@ pub fn seek_target(played: f64, delta: f64, duration: Option<f64>) -> f64 {
     }
 }
 
+/// ffprobe's and ffmpeg's input may only be a file on this machine: nothing it names is fetched from anywhere.
+const LOCAL_ONLY: [&str; 2] = ["-protocol_whitelist", "file"];
+
+/// ffprobe's arguments to describe `file`.
+fn probe_args(file: &Path) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = ["-v", "error", LOCAL_ONLY[0], LOCAL_ONLY[1], "-show_streams", "-show_format", "-of", "json"].map(Into::into).into();
+    args.push(file.into());
+    args
+}
+
+/// ffmpeg's arguments to read `file` from `from` seconds on, then `output`'s.
+fn ffmpeg_args(file: &Path, from: f64, output: &[&str]) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = ["-v", "error", "-nostdin", LOCAL_ONLY[0], LOCAL_ONLY[1], "-ss", &format!("{from:.3}"), "-i"].map(Into::into).into();
+    args.push(file.into());
+    args.extend(output.iter().map(Into::into));
+    args
+}
+
+/// ffmpeg's arguments to decode `file` from `from` seconds into RGB frames of `size` at [`FPS`] on its stdout.
+fn video_args(file: &Path, (w, h): (u32, u32), from: f64) -> Vec<std::ffi::OsString> {
+    ffmpeg_args(file, from, &["-an", "-vf", &format!("fps={FPS},scale={w}:{h}"), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+}
+
+/// ffmpeg's arguments to decode `file`'s sound from `from` seconds into f32 PCM of `channels` at `rate` on its stdout.
+fn audio_args(file: &Path, from: f64, channels: u16, rate: u32) -> Vec<std::ffi::OsString> {
+    ffmpeg_args(file, from, &["-vn", "-f", "f32le", "-ac", &channels.to_string(), "-ar", &rate.to_string(), "-"])
+}
+
 /// Decode `file` from `from` seconds into RGB frames of `size` at [`FPS`].
 fn start_video(file: &Path, size: (u32, u32), from: f64) -> anyhow::Result<(Child, Receiver<Vec<u8>>)> {
     let (w, h) = size;
     let mut video = Command::new("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-ss", &format!("{from:.3}"), "-i"])
-        .arg(file)
-        .args(["-an", "-vf", &format!("fps={FPS},scale={w}:{h}"), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        .args(video_args(file, size, from))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -334,9 +360,7 @@ fn start_audio(file: &Path, from: f64) -> anyhow::Result<(Child, SyncSender<Audi
     let config = supported.config();
     let (rate, channels) = (config.sample_rate, config.channels);
     let mut child = Command::new("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-ss", &format!("{from:.3}"), "-i"])
-        .arg(file)
-        .args(["-vn", "-f", "f32le", "-ac", &channels.to_string(), "-ar", &rate.to_string(), "-"])
+        .args(audio_args(file, from, channels, rate))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -396,24 +420,20 @@ fn video_dir() -> anyhow::Result<PathBuf> {
     Ok(slack_core::session::project_dirs().ok_or_else(|| anyhow::anyhow!("no home directory"))?.cache_dir().join("video"))
 }
 
-/// Writes `bytes` as a new file of this run in `dir` (made owner-only; the file owner-only before the first byte), after
-/// removing what older runs left there.
-fn save_video(dir: &Path, id: &str, ext: &str, bytes: &[u8]) -> anyhow::Result<PathBuf> {
-    use std::io::Write;
+/// A new file of this run in `dir` (made owner-only; the file owner-only before the first byte), after removing what
+/// older runs left there; where it is.
+fn new_video_file(dir: &Path, id: &str, ext: &str) -> anyhow::Result<(PathBuf, std::fs::File)> {
     static SAVED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     slack_core::session::create_private_dir(dir)?;
     remove_leftovers(dir);
     let plain = |s: &str, max: usize| !s.is_empty() && s.len() <= max && s.chars().all(|c| c.is_ascii_alphanumeric());
-    let (id, ext) = (if plain(id, 32) { id } else { "video" }, if plain(ext, 5) { ext } else { "mp4" });
+    // A video container's extension only (ffmpeg goes by it): never a playlist's.
+    let container = ["mp4", "m4v", "mov", "webm", "mkv", "avi"].iter().any(|c| c.eq_ignore_ascii_case(ext));
+    let (id, ext) = (if plain(id, 32) { id } else { "video" }, if container { ext } else { "mp4" });
     let n = SAVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = dir.join(format!("{}-{n}-{id}.{ext}", std::process::id()));
-    let mut file = slack_core::session::create_private_new(&path)?;
-    if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
-        drop(file);
-        let _ = std::fs::remove_file(&path);
-        return Err(e.into());
-    }
-    Ok(path)
+    let file = slack_core::session::create_private_new(&path)?;
+    Ok((path, file))
 }
 
 /// At ttyak's start: removes what runs that are gone left, in the video folder and (older versions) in the temporary
@@ -478,20 +498,56 @@ fn remove_leftovers(dir: &Path) {
 /// Download a video attachment to a file of ttyak's own, owner-only (removed when the player closes).
 pub async fn download(client: slack_core::Client, file: slack_core::types::File) -> anyhow::Result<PathBuf> {
     let url = file.mp4.as_deref().or(file.url_private_download.as_deref()).or(file.url_private.as_deref()).ok_or_else(|| anyhow::anyhow!("no video URL"))?.to_string();
-    let bytes = client.download(&url).await?;
+    // Written as it arrives, never held in memory whole.
+    let download = client.download_stream(&url).await?;
     let ext = Path::new(&file.name).extension().and_then(|e| e.to_str()).unwrap_or("mp4");
     let (dir, id, ext) = (video_dir()?, file.id.clone(), ext.to_string());
-    Ok(tokio::task::spawn_blocking(move || save_video(&dir, &id, &ext, &bytes)).await??)
+    let (path, out) = tokio::task::spawn_blocking(move || new_video_file(&dir, &id, &ext)).await??;
+    let mut out = tokio::fs::File::from_std(out);
+    if let Err(e) = super::files::write_out(download, &mut out).await {
+        drop(out);
+        let _ = tokio::fs::remove_file(&path).await;
+        return Err(e);
+    }
+    Ok(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// `bytes` as a new video file in `dir`, as a download writes it.
+    fn save_video(dir: &Path, id: &str, ext: &str, bytes: &[u8]) -> anyhow::Result<PathBuf> {
+        use std::io::Write;
+        let (path, mut file) = new_video_file(dir, id, ext)?;
+        file.write_all(bytes)?;
+        Ok(path)
+    }
+
     struct Temp(PathBuf);
     impl Drop for Temp {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_player_reads_only_its_local_file() {
+        let file = Path::new("/cache/video/1-0-F1.mp4");
+        for args in [probe_args(file), video_args(file, (10, 8), 1.5), audio_args(file, 1.5, 2, 48000)] {
+            let at = |a: &str| args.iter().position(|x| x == a);
+            let (allow, input) = (at("-protocol_whitelist").unwrap_or_else(|| panic!("{args:?}")), at(file.to_str().unwrap()).unwrap());
+            assert!(allow < input && args[allow + 1] == "file", "{args:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_video_is_kept_as_a_video_container() {
+        let dir = Temp(std::env::temp_dir().join(format!("ttyak-video-test-c-{}", std::process::id())));
+        for (ext, kept) in [("mp4", "mp4"), ("MOV", "MOV"), ("webm", "webm"), ("mkv", "mkv"), ("m4v", "m4v"), ("m3u8", "mp4"), ("m3u", "mp4"), ("txt", "mp4"), ("concat", "mp4")] {
+            let path = save_video(&dir.0, "F0000000001", ext, b"").unwrap();
+            assert_eq!(path.extension().and_then(|e| e.to_str()), Some(kept), "{ext}");
         }
     }
 
