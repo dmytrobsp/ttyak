@@ -108,6 +108,9 @@ pick_tools() {
 	if has curl; then
 		fetcher=curl
 	elif has wget; then
+		# Only a wget that can keep an https download on https (GNU's; BusyBox's cannot).
+		wget --help 2>&1 </dev/null | grep -q -e '--https-only' ||
+			die "needs curl to download ttyak (this wget cannot keep a download on https): install curl with your package manager"
 		fetcher=wget
 	else
 		die "needs curl or wget to download ttyak: install curl with your package manager"

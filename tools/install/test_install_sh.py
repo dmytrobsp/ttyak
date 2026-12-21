@@ -165,6 +165,11 @@ def slurp(path):
         return f.read()
 
 
+# Fake wgets that note how they were asked (and reach nobody): GNU's help lists --https-only, BusyBox's does not.
+GNU_WGET = '#!/bin/sh\necho "$*" >>%s\n[ "$1" = --help ] && echo "  --https-only  only follow secure HTTPS links" && exit 0\nexit 1\n'
+BUSYBOX_WGET = '#!/bin/sh\necho "$*" >>%s\n[ "$1" = --help ] && echo "Usage: wget [-cqS] [-O FILE] URL..." >&2\nexit 1\n'
+
+
 def write_exe(path, text):
     """A fresh executable file at path: a link there is removed first, never written through."""
     if os.path.lexists(path):
@@ -738,18 +743,28 @@ class InstallSh:
             p = r.fails()
             self.assertIn("needs sha256sum or shasum", p.stderr)
 
+    def test_a_wget_that_cannot_stay_on_https_is_not_used(self):
+        # BusyBox's wget: its help has no --https-only.
+        for r in self.runs(hide=("curl", "wget")):
+            log = os.path.join(r.top, "wget.log")
+            write_exe(os.path.join(r.bin, "wget"), BUSYBOX_WGET % log)
+            p = r.fails()
+            self.assertIn("needs curl to download ttyak", p.stderr)
+            self.assertEqual(Handler.requests, [])
+            self.assertNotIn("latest.json", slurp(log))
+
     def test_wget_keeps_an_https_download_on_https(self):
         # A wget that only notes how it was asked (and reaches nobody).
         for r in self.runs(hide=("curl", "wget")):
             log = os.path.join(r.top, "wget.log")
-            write_exe(os.path.join(r.bin, "wget"), '#!/bin/sh\necho "$*" >>%s\nexit 1\n' % log)
+            write_exe(os.path.join(r.bin, "wget"), GNU_WGET % log)
             r.fails(TTYAK_LATEST_URL="https://127.0.0.1:1/latest.json")
             fetches = [l for l in slurp(log).splitlines() if "latest.json" in l]
             self.assertTrue(fetches and all("--https-only" in l.split() for l in fetches), fetches)
         # A plain http address (only ever a test's) is fetched as it is.
         for r in self.runs(hide=("curl", "wget")):
             log = os.path.join(r.top, "wget.log")
-            write_exe(os.path.join(r.bin, "wget"), '#!/bin/sh\necho "$*" >>%s\nexit 1\n' % log)
+            write_exe(os.path.join(r.bin, "wget"), GNU_WGET % log)
             r.fails()
             fetches = [l for l in slurp(log).splitlines() if "latest.json" in l]
             self.assertTrue(fetches and not any("--https-only" in l.split() for l in fetches), fetches)
