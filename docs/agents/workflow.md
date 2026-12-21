@@ -46,7 +46,8 @@ Everything to do is an [issue](https://github.com/dmytrobsp/ttyak/issues); nothi
 - **Security findings** are not issues: open a private security advisory (the Security tab → Advisories → New draft
   security advisory) and tell the maintainer.
 - **Registry submissions** (winget pull requests, Chocolatey moderation) are tracked in issue #40, updated at each
-  release. Older winget pull requests stay open (the maintainer's call); they are not closed as superseded.
+  release. Winget gets only the newest version: older winget pull requests are closed with a note
+  when a new one is open (the maintainer, 2026-12-21).
 
 ## Planning
 
