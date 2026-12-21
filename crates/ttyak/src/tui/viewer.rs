@@ -89,9 +89,18 @@ impl Viewer {
     }
 }
 
+/// The address of the version of `file` the viewer shows: the 1024-pixel thumbnail, else the picture itself when the
+/// viewer can read it (a known size up to [`slack_core::api::PICTURE_MAX_BYTES`]), else the largest other thumbnail,
+/// else the picture itself (which then says it is too large).
+fn full_url(file: &File) -> Option<&str> {
+    let readable = (1..=slack_core::api::PICTURE_MAX_BYTES as u64).contains(&file.size);
+    let original = file.url_private.as_deref();
+    file.thumb_1024.as_deref().or(original.filter(|_| readable)).or(file.preview_url(2048)).or(original)
+}
+
 /// Download and decode the large version of an image file.
 pub async fn load_full(client: slack_core::Client, file: File) -> anyhow::Result<DynamicImage> {
-    let url = file.thumb_1024.as_deref().or(file.url_private.as_deref()).or(file.preview_url(2048)).ok_or_else(|| anyhow::anyhow!("no image URL"))?.to_string();
+    let url = full_url(&file).ok_or_else(|| anyhow::anyhow!("no image URL"))?.to_string();
     let bytes = client.download(&url, slack_core::api::PICTURE_MAX_BYTES).await?;
     tokio::task::spawn_blocking(move || super::media::decode(&bytes, super::media::VIEWER_DECODE)).await?
 }
@@ -99,6 +108,18 @@ pub async fn load_full(client: slack_core::Client, file: File) -> anyhow::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_viewer_shows_the_largest_version_it_can_read() {
+        let mb = 1024 * 1024;
+        let picture = |size: u64, t1024: bool, t720: bool| File { mimetype: "image/jpeg".into(), size, url_private: Some("https://files.slack.com/files-pri/T0-F0/p.jpg".into()), thumb_1024: t1024.then(|| "https://files.slack.com/files-tmb/T0-F0-a/p_1024.jpg".into()), thumb_720: t720.then(|| "https://files.slack.com/files-tmb/T0-F0-a/p_720.jpg".into()), ..Default::default() };
+        assert_eq!(full_url(&picture(90 * mb, true, true)), Some("https://files.slack.com/files-tmb/T0-F0-a/p_1024.jpg"));
+        assert_eq!(full_url(&picture(2 * mb, false, true)), Some("https://files.slack.com/files-pri/T0-F0/p.jpg"));
+        // Too large for the viewer to read: the largest thumbnail instead.
+        assert_eq!(full_url(&picture(90 * mb, false, true)), Some("https://files.slack.com/files-tmb/T0-F0-a/p_720.jpg"));
+        assert_eq!(full_url(&picture(0, false, true)), Some("https://files.slack.com/files-tmb/T0-F0-a/p_720.jpg"), "a size not known");
+        assert_eq!(full_url(&picture(90 * mb, false, false)), Some("https://files.slack.com/files-pri/T0-F0/p.jpg"), "nothing else: tried, and said too large");
+    }
 
     #[test]
     fn stepping_wraps_and_resets() {
