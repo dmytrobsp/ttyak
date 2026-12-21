@@ -124,7 +124,7 @@ fn write_to(file: &Path, s: &Status) -> io::Result<()> {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the status folder belongs to someone else"));
         }
     }
-    // A name no one can have planted a link under: `create_new` fails on anything there, a link included.
+    // `create_new` fails on any entry already at the name, a link included, so none is followed.
     static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -385,16 +385,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_planted_link_is_not_written_through() {
+    fn a_link_at_the_temporary_name_is_not_followed() {
         let dir = scratch("link");
         let folder = dir.join("ttyak");
         std::fs::create_dir(&folder).unwrap();
-        let victim = dir.join("victim");
-        std::fs::write(&victim, "mine").unwrap();
-        std::os::unix::fs::symlink(&victim, folder.join(format!("default.tmp{}", std::process::id()))).unwrap();
+        let elsewhere = dir.join("elsewhere");
+        std::fs::write(&elsewhere, "mine").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, folder.join(format!("default.tmp{}", std::process::id()))).unwrap();
         let file = folder.join("default.json");
         write_to(&file, &status("read", vec![])).unwrap();
-        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "mine");
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "mine");
         assert!(std::fs::read_to_string(&file).unwrap().contains("\"running\":true"));
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -29,11 +29,11 @@ pub fn default_download_dir(downloads: Option<PathBuf>, home: Option<PathBuf>) -
 }
 
 /// A name from a message made safe as a file name: its last path component (either kind of separator), no control
-/// characters or `:*?"<>|`, no leading dot (hidden and startup files), no trailing dot or space, no Windows device
-/// name (`CON`, `NUL`, `COM1`, … with or without an extension).
+/// or format characters (bidi, zero-width) or `:*?"<>|`, no leading dot (hidden and startup files), no trailing dot or space, no Windows device
+/// name (`CON`, `NUL`, `COM1`, `CONIN$`, … with or without an extension), at most 240 bytes (the extension kept).
 pub fn sanitize_name(name: &str) -> String {
     let last = name.rsplit(['/', '\\']).next().unwrap_or("");
-    let plain: String = last.chars().map(|c| if c.is_control() || ":*?\"<>|".contains(c) { '_' } else { c }).collect();
+    let plain: String = last.chars().map(|c| if super::super::update::hidden(c) || ":*?\"<>|".contains(c) { '_' } else { c }).collect();
     let plain = plain.trim_end_matches(['.', ' ']);
     let rest = plain.trim_start_matches('.');
     let mut out = if rest.len() < plain.len() { format!("_{rest}") } else { rest.to_string() };
@@ -41,17 +41,31 @@ pub fn sanitize_name(name: &str) -> String {
         return "file".into();
     }
     let stem = out.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.ends_with(|c: char| ('1'..='9').contains(&c)));
-    if device {
+    let numbered = |prefix: &str| stem.strip_prefix(prefix).is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "\u{b9}" | "\u{b2}" | "\u{b3}"));
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || numbered("COM") || numbered("LPT") {
         out.insert(0, '_');
+    }
+    // Room for " (n)" in a 255-byte name: the stem is cut, the extension (a short one) kept.
+    if out.len() > MAX_NAME {
+        let (stem, ext) = match out.rfind('.') {
+            Some(i) if i > 0 && out.len() - i <= 20 => out.split_at(i),
+            _ => (out.as_str(), ""),
+        };
+        let mut end = MAX_NAME - ext.len();
+        while !stem.is_char_boundary(end) {
+            end -= 1;
+        }
+        out = format!("{}{ext}", &stem[..end]);
     }
     out
 }
 
+/// The longest saved name (bytes), below the file systems' 255 to leave room for " (n)".
+const MAX_NAME: usize = 240;
+
 /// Creates `dir/name` (sanitised), or `dir/stem (n).ext` for the first n that does not exist yet, and opens it for
-/// writing. The file is made with `create_new`: a name already taken, a link planted there included, is never
-/// followed or overwritten, and two saves at once never get the same file.
+/// writing. The file is made with `create_new`: an entry already there, a link included, is never followed or
+/// overwritten, and two saves at once never get the same file.
 pub fn create_unique(dir: &Path, name: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
     let name = sanitize_name(name);
     let (stem, ext) = match name.rsplit_once('.') {
@@ -76,16 +90,31 @@ pub fn is_inside(path: &Path, roots: &[PathBuf]) -> bool {
     roots.iter().any(|r| path.starts_with(real(r)))
 }
 
+/// Makes `dir` for saving. [`default_download_dir`]'s own `ttyak` folders (`fallbacks`) are made owner-only and must be
+/// the user's own; a folder the user chose is made as it is.
+pub fn make_dir(dir: &Path, fallbacks: &[PathBuf]) -> std::io::Result<()> {
+    if !fallbacks.iter().any(|f| f == dir) {
+        return std::fs::create_dir_all(dir);
+    }
+    slack_core::session::create_private_dir(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if std::fs::metadata(dir)?.uid() != unsafe { libc::geteuid() } {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the folder belongs to someone else: choose a folder in F6"));
+        }
+    }
+    Ok(())
+}
+
 /// Download one attachment into `dir`; returns where it was written.
 pub async fn save(client: slack_core::Client, file: File, dir: PathBuf) -> anyhow::Result<PathBuf> {
     use tokio::io::AsyncWriteExt;
     let url = file.url_private_download.as_deref().or(file.url_private.as_deref()).ok_or_else(|| anyhow::anyhow!("{} has no download URL", file.name))?;
     let bytes = client.download(url).await?;
-    tokio::fs::create_dir_all(&dir).await?;
-    if directories::UserDirs::new().is_some_and(|d| dir == d.home_dir().join("ttyak")) {
-        // The folder this module falls back to is made owner-only.
-        slack_core::session::create_private_dir(&dir)?;
-    }
+    let fallbacks: Vec<PathBuf> = directories::UserDirs::new().map(|d| d.home_dir().join("ttyak")).into_iter().chain([std::env::temp_dir().join("ttyak")]).collect();
+    make_dir(&dir, &fallbacks)?;
     let (path, f) = create_unique(&dir, &file.name)?;
     let mut f = tokio::fs::File::from_std(f);
     f.write_all(&bytes).await?;
@@ -167,6 +196,16 @@ mod tests {
         for reserved in ["CON", "con.txt", "NUL", "COM1.log", "lpt9", "Aux.tar.gz", "PRN"] {
             assert!(sanitize_name(reserved).starts_with('_'), "{reserved}");
         }
+        for reserved in ["COM\u{b9}", "lpt\u{b2}.txt", "COM\u{b3}", "CONIN$", "conout$.log"] {
+            assert!(sanitize_name(reserved).starts_with('_'), "{reserved}");
+        }
+        assert_eq!(sanitize_name("\u{202e}fdp.exe"), "_fdp.exe");
+        assert_eq!(sanitize_name("a\u{200f}b\u{2066}c\u{feff}"), "a_b_c_");
+        let long = format!("{}.tar.gz", "é".repeat(300));
+        let cut = sanitize_name(&long);
+        assert!(cut.ends_with("é.gz"), "{cut}");
+        assert!(cut.len() <= 240, "{}", cut.len());
+        assert!(sanitize_name(&"x".repeat(1000)).len() <= 240);
         assert_eq!(sanitize_name("console.txt"), "console.txt");
         assert_eq!(sanitize_name("report.pdf"), "report.pdf");
         assert_eq!(sanitize_name("日本語.txt"), "日本語.txt");
@@ -174,9 +213,9 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn saving_never_follows_a_planted_link() {
+    fn a_link_at_the_name_is_not_followed() {
         let dir = scratch("link");
-        let target = dir.join("victim");
+        let target = dir.join("elsewhere");
         std::os::unix::fs::symlink(&target, dir.join("report.pdf")).unwrap();
         let (p, _) = create_unique(&dir, "report.pdf").unwrap();
         assert_eq!(p, dir.join("report (1).pdf"));
@@ -200,6 +239,23 @@ mod tests {
             std::os::unix::fs::symlink(own.join("p/session.json"), dir.join("innocent.png")).unwrap();
             assert!(is_inside(&dir.join("innocent.png"), &roots), "a link into the folder");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_fallback_folder_is_made_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("fallback");
+        let fallback = dir.join("ttyak");
+        std::fs::create_dir(&fallback).unwrap();
+        std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let other = dir.join("chosen");
+        make_dir(&fallback, &[fallback.clone()]).unwrap();
+        make_dir(&other, &[fallback.clone()]).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&fallback), 0o700);
+        assert_ne!(mode(&other), 0o700, "a folder the user chose is made as it is");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

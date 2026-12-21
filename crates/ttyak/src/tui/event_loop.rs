@@ -4645,7 +4645,7 @@ impl App {
             Pasted::Files(files) => {
                 let (mut attached, mut skipped) = (Vec::new(), Vec::new());
                 // ttyak's own folders hold the sign-ins: a pasted list never attaches from them.
-                let own: Vec<std::path::PathBuf> = slack_core::session::project_dirs().iter().flat_map(|d| [d.config_dir(), d.cache_dir(), d.data_dir()].map(std::path::Path::to_path_buf)).collect();
+                let own: Vec<std::path::PathBuf> = slack_core::session::project_dirs().iter().flat_map(|d| [d.config_dir(), d.cache_dir(), d.data_dir(), d.data_local_dir()].map(std::path::Path::to_path_buf)).collect();
                 for path in files {
                     let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().to_string());
                     if super::files::is_inside(&path, &own) {
