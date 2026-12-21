@@ -1,4 +1,4 @@
-//! Syntax highlighting for snippets (syntect with its pure-Rust regex engine).
+//! Syntax highlighting for snippets (syntect, built with the Oniguruma regex engine; its patterns are fixed).
 
 use std::sync::LazyLock;
 
@@ -111,7 +111,13 @@ fn syntax_for(names: &[&str], filetype: &str) -> Option<&'static SyntaxReference
 pub fn highlight(text: &str, names: &[&str], filetype: &str, plain: Style) -> Vec<Vec<Span<'static>>> {
     #[cfg(test)]
     CALLS.with(|n| n.set(n.get() + 1));
-    let text = text.replace('\t', "    ");
+    // Another person's text: not the terminal's picture placeholder (a snippet has no custom emoji; icon fonts stay)
+    // and nothing that reorders text.
+    let text: String = text
+        .chars()
+        .filter(|c| !matches!(*c, '\u{10EEEE}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'))
+        .collect::<String>()
+        .replace('\t', "    ");
     let plain_line = |l: &str| vec![Span::styled(l.trim_end_matches(['\n', '\r']).to_string(), plain)];
     let Some(syntax) = syntax_for(names, filetype) else {
         return text.lines().map(plain_line).collect();
@@ -182,6 +188,17 @@ mod tests {
         assert!(lines[0].len() > 1, "keywords are split into coloured spans");
         let plain = highlight("a\tb", &["x.txt"], "text", Style::default());
         assert_eq!(text_of(&plain[0]), "a    b");
+    }
+
+    #[test]
+    fn a_snippet_holds_no_picture_cells() {
+        let src = "let a = 1; \u{10eeee}\u{f0003}x\n\u{10eeee}plain";
+        // (An icon font's character stays; only the terminal's placeholder goes.)
+        for names in [&["a.rs"][..], &["x.txt"][..]] {
+            let all: String = highlight(src, names, "", Style::default()).iter().map(|l| text_of(l)).collect::<Vec<_>>().join("|");
+            assert!(!all.contains('\u{10eeee}') && all.contains('\u{f0003}'), "{all:?}");
+            assert!(all.contains("\u{f0003}x|plain"), "{all:?}");
+        }
     }
 
     #[test]

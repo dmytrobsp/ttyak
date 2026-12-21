@@ -20,7 +20,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use unicode_width::UnicodeWidthStr;
 
-/// One choosable line. `detail` follows the text dimly, `note` ends the line dimly (`as Dmytro`, `already signed in`).
+/// One choosable line. `detail` follows the text dimly, `note` ends the line dimly (`as Ann`, `already signed in`).
 /// A disabled item is drawn dim and the cursor never lands on it.
 pub struct Item {
     pub text: String,

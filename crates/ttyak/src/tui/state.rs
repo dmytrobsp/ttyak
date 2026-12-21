@@ -905,6 +905,10 @@ impl Workspace {
         // (Called whenever the custom emoji change: what shows them is built again.)
         self.look += 1;
         for name in self.custom_emoji.keys() {
+            // (Fewer than the cells before the terminal's picture placeholder, U+10EEEE.)
+            if self.emoji_ids.len() >= 0x1EEEE {
+                break;
+            }
             if !self.emoji_index.contains_key(name) {
                 self.emoji_index.insert(name.clone(), self.emoji_ids.len() as u32);
                 self.emoji_ids.push(name.clone());
