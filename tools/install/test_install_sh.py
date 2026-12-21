@@ -762,8 +762,8 @@ class InstallSh:
     def test_wget_never_follows_an_https_download_to_http(self):
         # The first address answers a redirect to plain http: wget must refuse it, not fetch it.
         cases = ('https://example.test/latest.json) echo "  HTTP/1.1 302 Found" >&2; '
-                 'echo "  Location: http://example.test/evil" >&2; '
-                 'case " $* " in *" --max-redirect=0 "*) exit 8 ;; esac; echo http://example.test/evil >>$log; exit 0 ;;\n'
+                 'echo "  Location: http://example.test/other" >&2; '
+                 'case " $* " in *" --max-redirect=0 "*) exit 8 ;; esac; echo http://example.test/other >>$log; exit 0 ;;\n'
                  '*) echo "  HTTP/1.1 200 OK" >&2; exit 0 ;;')
         for r in self.runs(hide=("curl", "wget")):
             log = os.path.join(r.top, "wget.log")

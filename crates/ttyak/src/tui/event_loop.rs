@@ -5540,14 +5540,14 @@ fn start_index(sessions: &[slack_core::session::WorkspaceSession], wanted: usize
 }
 
 /// Adds to `signed_out` the workspaces whose stored session is refused ([`Client::new`]: a damaged or foreign
-/// `session.json`), with a line in the log, so that the others start. Only when none is left is it the refusal's error.
+/// `session.json`; only the address is checked, no client is built), with a line in the log, so that the others start. Only when none is left is it the refusal's error.
 fn skip_refused(sessions: &[slack_core::session::WorkspaceSession], signed_out: &mut std::collections::HashSet<usize>) -> Result<()> {
     let mut first_error = None;
     for (i, s) in sessions.iter().enumerate() {
         if signed_out.contains(&i) {
             continue;
         }
-        if let Err(e) = Client::new(s.clone()) {
+        if let Err(e) = slack_core::api::check_session_address(&s.url) {
             tracing::warn!("workspace {} skipped: {e:#}", slack_core::format::printable(&s.team_name));
             first_error.get_or_insert(e);
             signed_out.insert(i);
@@ -9145,7 +9145,7 @@ mod tests {
     fn a_workspace_whose_stored_session_is_refused_is_skipped_and_the_others_start() {
         use std::collections::HashSet;
         let good = |t: &str| WorkspaceSession { url: "https://acme.slack.com".into(), ..session(t, "acme", "ann") };
-        let damaged = |t: &str| WorkspaceSession { url: "https://evil.example.org".into(), ..session(t, "beta", "ann") };
+        let damaged = |t: &str| WorkspaceSession { url: "https://elsewhere.example.org".into(), ..session(t, "beta", "ann") };
         let mut out = HashSet::new();
         super::skip_refused(&[damaged("T1"), good("T2"), damaged("T3")], &mut out).unwrap();
         assert_eq!(out, HashSet::from([0, 2]), "the damaged ones are left out, the good one starts");

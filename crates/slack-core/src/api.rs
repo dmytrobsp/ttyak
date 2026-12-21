@@ -287,6 +287,12 @@ fn retry_wait(retry_after: Option<&str>, attempt: u64) -> Duration {
     Duration::from_secs(secs.min(MAX_RETRY_WAIT_SECS))
 }
 
+/// Whether a session at `url` may be sent there: Slack's https address ([`slack_https_url`]), or in debug builds a test's server.
+pub fn check_session_address(url: &str) -> Result<()> {
+    anyhow::ensure!(slack_https_url(url).is_some() || test_server(url).is_some(), "the session's address is not Slack's: sign in again");
+    Ok(())
+}
+
 /// Debug builds only: `url` when it is a test's server on this machine (http on 127.0.0.1, which has no certificate).
 pub(crate) fn test_server(url: &str) -> Option<reqwest::Url> {
     if !cfg!(debug_assertions) {
@@ -312,7 +318,7 @@ impl Client {
     /// A client for `session`, when its address is Slack's ([`slack_https_url`]): every call sends the session there,
     /// so a session file that names anything else (an old version's, a damaged one) is refused.
     pub fn new(session: WorkspaceSession) -> Result<Self> {
-        anyhow::ensure!(slack_https_url(&session.url).is_some() || test_server(&session.url).is_some(), "the session's address is not Slack's: sign in again");
+        check_session_address(&session.url)?;
         let http = http_client(|| reqwest::Client::builder().user_agent(USER_AGENT).redirect(redirect_policy()).connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(120)))?;
         Ok(Client { http, session, signed_out: SignedOutFlag::default(), flannel: FlannelUrl::default(), downloads: Turns::new(DOWNLOADS_AT_ONCE), files: files_client(DOWNLOAD_IDLE)?, capped_total: DOWNLOAD_TOTAL })
     }
