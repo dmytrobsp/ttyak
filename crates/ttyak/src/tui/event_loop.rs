@@ -5539,6 +5539,26 @@ fn start_index(sessions: &[slack_core::session::WorkspaceSession], wanted: usize
     std::iter::once(wanted).chain(0..sessions.len()).find(|i| *i < sessions.len() && !signed_out.contains(i))
 }
 
+/// Adds to `signed_out` the workspaces whose stored session is refused ([`Client::new`]: a damaged or foreign
+/// `session.json`), with a line in the log, so that the others start. Only when none is left is it the refusal's error.
+fn skip_refused(sessions: &[slack_core::session::WorkspaceSession], signed_out: &mut std::collections::HashSet<usize>) -> Result<()> {
+    let mut first_error = None;
+    for (i, s) in sessions.iter().enumerate() {
+        if signed_out.contains(&i) {
+            continue;
+        }
+        if let Err(e) = Client::new(s.clone()) {
+            tracing::warn!("workspace {} skipped: {e:#}", slack_core::format::printable(&s.team_name));
+            first_error.get_or_insert(e);
+            signed_out.insert(i);
+        }
+    }
+    match first_error {
+        Some(e) if (0..sessions.len()).all(|i| signed_out.contains(&i)) => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// What the status line says about workspace `label` once its session has ended.
 fn signed_out_note(label: &str) -> String {
     format!("{label}: signed out — ttyak auth login, then restart ttyak")
@@ -5617,6 +5637,8 @@ pub async fn run(profile: slack_core::session::Profile, account: Option<(&str, &
     super::video::remove_stale();
     let sessions = profile.workspaces.clone();
     let wanted = wanted_index(&profile, account);
+    let mut signed_out = signed_out;
+    skip_refused(&sessions, &mut signed_out)?;
     let mut index = start_index(&sessions, wanted, &signed_out).ok_or_else(|| anyhow::anyhow!("every workspace of this profile is signed out — ttyak auth login"))?;
     let signed_out: SignedOut = std::sync::Arc::new(std::sync::Mutex::new(signed_out));
     let labels = workspace_labels(&sessions);
@@ -9117,6 +9139,24 @@ mod tests {
     fn workspace_labels_name_the_account_when_a_team_repeats() {
         let labels = super::workspace_labels(&[session("T1", "acme", "ann"), session("T2", "beta", "ann"), session("T1", "acme", "bob")]);
         assert_eq!(labels, vec!["acme · ann", "beta", "acme · bob"]);
+    }
+
+    #[test]
+    fn a_workspace_whose_stored_session_is_refused_is_skipped_and_the_others_start() {
+        use std::collections::HashSet;
+        let good = |t: &str| WorkspaceSession { url: "https://acme.slack.com".into(), ..session(t, "acme", "ann") };
+        let damaged = |t: &str| WorkspaceSession { url: "https://evil.example.org".into(), ..session(t, "beta", "ann") };
+        let mut out = HashSet::new();
+        super::skip_refused(&[damaged("T1"), good("T2"), damaged("T3")], &mut out).unwrap();
+        assert_eq!(out, HashSet::from([0, 2]), "the damaged ones are left out, the good one starts");
+        // one already signed out, the rest refused: nothing is left, and it says why
+        let mut out = HashSet::from([1]);
+        let e = super::skip_refused(&[damaged("T1"), good("T2")], &mut out).unwrap_err();
+        assert!(e.to_string().contains("not Slack's"), "{e}");
+        // nothing refused: nothing changes
+        let mut out = HashSet::new();
+        super::skip_refused(&[good("T1")], &mut out).unwrap();
+        assert!(out.is_empty());
     }
 
     #[test]
