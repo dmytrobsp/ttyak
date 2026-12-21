@@ -35,6 +35,9 @@ What it shows and how to use it: [The screen](https://github.com/dmytrobsp/ttyak
 [Keys](https://github.com/dmytrobsp/ttyak/wiki/Keys), [Huddles](https://github.com/dmytrobsp/ttyak/wiki/Huddles) and
 the rest of the [wiki](https://github.com/dmytrobsp/ttyak/wiki).
 
+ttyak talks to Slack and to nobody else, except to check for its own updates; it collects nothing. What it reads,
+keeps and sends: [PRIVACY.md](PRIVACY.md). Reporting a security problem: [SECURITY.md](SECURITY.md).
+
 ## Signing in
 
 **Read this first: signing in is not as smooth as in Slack's own app.** ttyak is not an official app and not a desktop
@@ -133,11 +136,6 @@ work on ttyak (tests, logs, a test workspace): [CONTRIBUTING.md](CONTRIBUTING.md
 - `vendor/rtc-turn`, `vendor/crossterm` — two patched dependencies (each folder's `TTYAK-PATCH.md` says why)
 
 The whole map: [Project layout](https://github.com/dmytrobsp/ttyak/wiki/Project-layout).
-
-## Privacy and security
-
-ttyak talks to Slack and to nobody else, except to check for its own updates; it collects nothing. What it reads,
-keeps and sends: [PRIVACY.md](PRIVACY.md). Reporting a security problem: [SECURITY.md](SECURITY.md).
 
 ## Licence
 
