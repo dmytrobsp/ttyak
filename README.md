@@ -134,6 +134,11 @@ work on ttyak (tests, logs, a test workspace): [CONTRIBUTING.md](CONTRIBUTING.md
 
 The whole map: [Project layout](https://github.com/dmytrobsp/ttyak/wiki/Project-layout).
 
+## Privacy and security
+
+ttyak talks to Slack and to nobody else, except to check for its own updates; it collects nothing. What it reads,
+keeps and sends: [PRIVACY.md](PRIVACY.md). Reporting a security problem: [SECURITY.md](SECURITY.md).
+
 ## Licence
 
 ttyak is licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE) or the
