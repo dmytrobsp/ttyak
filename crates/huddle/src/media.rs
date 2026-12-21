@@ -260,6 +260,7 @@ impl Media {
         let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
         // App-most, after every interceptor that reads RTCP.
         let registry = registry.with(Slot::from(14_000), KeyframeRequests::default());
+        crate::signaling::check_turn_uris(&turn.uris)?;
         let uris = udp_turn_uris(turn);
         if uris.is_empty() {
             return Err(anyhow!("no UDP TURN server offered"));

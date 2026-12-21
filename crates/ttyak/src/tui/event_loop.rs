@@ -9500,9 +9500,11 @@ mod tests {
 
     /// A call on the fake meeting `R9` as attendee `A9` (nothing connects; no speaker is opened).
     fn test_call(channel: &str) -> super::super::call::Call {
-        let creds = huddle::signaling::Credentials::from_rooms_join(&serde_json::json!({"call": {"call_id": "R9", "free_willy": {
-            "meeting": {"MeetingId": "M9", "MediaPlacement": {"AudioHostUrl": "x", "SignalingUrl": "ws://127.0.0.1:9/", "TurnControlUrl": null}},
+        let mut creds = huddle::signaling::Credentials::from_rooms_join(&serde_json::json!({"call": {"call_id": "R9", "free_willy": {
+            "meeting": {"MeetingId": "M9", "MediaPlacement": {"AudioHostUrl": "x.chime.aws:3478", "SignalingUrl": "wss://x.chime.aws/", "TurnControlUrl": null}},
             "attendee": {"AttendeeId": "A9", "ExternalUserId": "U0", "JoinToken": "t"}}}})).unwrap();
+        // Nothing connects: the address is a closed local port (set after the host check of joining).
+        creds.meeting.media_placement.signaling_url = "ws://127.0.0.1:9/".into();
         let audio = super::super::settings::Audio::default();
         super::super::call::Call::start(channel.into(), creds, (None, Some("no such speaker".into())), &audio)
     }
