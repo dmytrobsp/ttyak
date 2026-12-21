@@ -215,6 +215,8 @@ pub struct Client {
     /// Set once Slack answered that the session has ended; shared by every clone.
     signed_out: SignedOutFlag,
     flannel: FlannelUrl,
+    /// The turns of [`Client::download`], shared by every clone.
+    downloads: Arc<tokio::sync::Semaphore>,
 }
 
 pub type Params<'a> = Vec<(&'a str, String)>;
@@ -276,7 +278,7 @@ pub fn http_client(builder: impl Fn() -> reqwest::ClientBuilder) -> Result<reqwe
 impl Client {
     pub fn new(session: WorkspaceSession) -> Result<Self> {
         let http = http_client(|| reqwest::Client::builder().user_agent(USER_AGENT).redirect(redirect_policy()).connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(120)))?;
-        Ok(Client { http, session, signed_out: SignedOutFlag::default(), flannel: FlannelUrl::default() })
+        Ok(Client { http, session, signed_out: SignedOutFlag::default(), flannel: FlannelUrl::default(), downloads: Arc::new(tokio::sync::Semaphore::new(DOWNLOADS_AT_ONCE)) })
     }
 
     /// Whether Slack has answered one of this client's calls (or a clone's) saying the session
@@ -711,24 +713,33 @@ impl Client {
         self.call_field("files.info", "file", &[("file", file.into())]).await
     }
 
-    /// Download a file (a picture, a custom emoji, a snippet…) over https.
-    pub async fn download(&self, url: &str) -> Result<Vec<u8>> {
-        let resp = self.download_request(url)?.send().await?.error_for_status()?;
-        Ok(resp.bytes().await?.to_vec())
+    /// Download a file to show it (a picture, a custom emoji, a snippet…), `cap` bytes at most ([`TooLarge`] past
+    /// that), from Slack only ([`fetchable`]). At most [`DOWNLOADS_AT_ONCE`] of a client's (and its clones') run at
+    /// once; the others wait.
+    pub async fn download(&self, url: &str, cap: usize) -> Result<Vec<u8>> {
+        let request = self.download_request(url)?;
+        let _turn = self.downloads.acquire().await?;
+        let resp = request.send().await?.error_for_status()?;
+        read_capped(resp, cap, || TooLarge.into()).await
+    }
+
+    /// Start downloading a file to save it (or play it), from Slack only ([`fetchable`]): the answer, once it says
+    /// the file comes, to be written out as it arrives ([`Download::write_to`]), never held in memory whole.
+    pub async fn download_stream(&self, url: &str) -> Result<Download> {
+        Ok(Download(self.download_request(url)?.send().await?.error_for_status()?))
     }
 
     /// The request [`Client::download`] sends: with the session's cookie (all Slack's files want, as in the web client)
-    /// only to the addresses Slack serves files from ([`Client::is_file_address`]), without it to any other (custom
-    /// emoji and avatars are on Slack's CDN, which needs none).
+    /// only to the addresses Slack serves files from ([`Client::is_file_address`]), without it to Slack's other hosts
+    /// and its CDN (custom emoji and avatars, which need none), and none at all anywhere else ([`fetchable`]).
     fn download_request(&self, url: &str) -> Result<reqwest::RequestBuilder> {
-        if let Some(own) = slack_https_url(url) {
-            return Ok(if self.is_file_address(&own) { self.http.get(own).header(reqwest::header::COOKIE, self.session.cookie_header()) } else { self.http.get(own) });
-        }
-        let other = reqwest::Url::parse(url).map_err(|_| anyhow!("not a web address"))?;
         // Debug builds only: the tests' server on this machine has no certificate.
-        let local = cfg!(debug_assertions) && other.scheme() == "http" && other.host_str() == Some("127.0.0.1");
-        anyhow::ensure!(other.scheme() == "https" || local, "not an https address");
-        Ok(self.http.get(other))
+        if cfg!(debug_assertions) && let Some(local) = reqwest::Url::parse(url).ok().filter(|u| u.scheme() == "http" && u.host_str() == Some("127.0.0.1")) {
+            return Ok(self.http.get(local));
+        }
+        let url = fetchable(url).map_err(|why| anyhow!(why))?;
+        let session = is_slack_url(&url, "https") && self.is_file_address(&url);
+        Ok(if session { self.http.get(url).header(reqwest::header::COOKIE, self.session.cookie_header()) } else { self.http.get(url) })
     }
 
     /// A GET of an address the user typed (`ctl get`, for research) with the session (cookie and token), as long as it
@@ -764,7 +775,7 @@ impl Client {
         let html = self.canvas_request(file)?.send().await.map_err(reqwest::Error::without_url)?.error_for_status().map_err(reqwest::Error::without_url)?;
         // (A redirect away from Slack: not the canvas.)
         anyhow::ensure!(is_slack_url(html.url(), "https"), CanvasError::Unexpected);
-        let html = read_capped(html, crate::canvas::MAX_BYTES).await?;
+        let html = read_capped(html, crate::canvas::MAX_BYTES, || CanvasError::TooLarge.into()).await?;
         Ok(tokio::task::spawn_blocking(move || crate::canvas::read(&String::from_utf8_lossy(&html))).await??)
     }
 
@@ -992,9 +1003,46 @@ fn upload_address(v: &Value) -> Result<reqwest::Url> {
     slack_https_url(url).ok_or_else(|| anyhow!("files.getUploadURLExternal: not a Slack address"))
 }
 
-/// The body of an answer, `cap` bytes at most: a longer one fails as soon as that is clear.
-async fn read_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>> {
-    let over = || CanvasError::TooLarge.into();
+/// The most a picture in a message (a thumbnail, a small picture itself, an avatar, an emoji) may be downloaded as.
+pub const THUMB_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// The most the picture viewer downloads.
+pub const PICTURE_MAX_BYTES: usize = 40 * 1024 * 1024;
+/// How many [`Client::download`]s run at once (pictures coming into view, snippets): the rest wait their turn.
+pub const DOWNLOADS_AT_ONCE: usize = 4;
+
+/// A download longer than it may be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("it is too large to show here")]
+pub struct TooLarge;
+
+/// `url` parsed, when ttyak downloads from it: https on Slack's own hosts ([`slack_https_url`]) or on Slack's CDN
+/// (`slack-edge.com` and its subdomains), the default port, no user name or password. Anywhere else, why not in a few
+/// words naming the host: ttyak never contacts anyone else for a file or a picture.
+pub fn fetchable(url: &str) -> std::result::Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(url).map_err(|_| "not a web address".to_string())?;
+    let host = parsed.host_str().unwrap_or_default();
+    let cdn = parsed.scheme() == "https" && parsed.port().is_none() && parsed.username().is_empty() && parsed.password().is_none() && (host == "slack-edge.com" || host.ends_with(".slack-edge.com"));
+    if is_slack_url(&parsed, "https") || cdn { Ok(parsed) } else { Err(format!("not from Slack ({host})")) }
+}
+
+/// A download under way ([`Client::download_stream`]).
+pub struct Download(reqwest::Response);
+
+impl Download {
+    /// Write the file to `out` as it arrives; how many bytes it was.
+    pub async fn write_to(mut self, out: &mut (impl tokio::io::AsyncWrite + Unpin)) -> Result<u64> {
+        use tokio::io::AsyncWriteExt;
+        let mut written = 0;
+        while let Some(chunk) = self.0.chunk().await? {
+            out.write_all(&chunk).await?;
+            written += chunk.len() as u64;
+        }
+        Ok(written)
+    }
+}
+
+/// The body of an answer, `cap` bytes at most: a longer one fails (with `over`'s error) as soon as that is clear.
+async fn read_capped(mut resp: reqwest::Response, cap: usize, over: impl Fn() -> anyhow::Error) -> Result<Vec<u8>> {
     if resp.content_length().is_some_and(|n| n > cap as u64) {
         return Err(over());
     }
@@ -1276,24 +1324,90 @@ mod tests {
     }
 
     #[test]
-    fn a_download_from_another_host_carries_no_session() {
+    fn a_download_from_slacks_cdn_carries_no_session() {
+        let client = download_client();
+        for url in ["https://emoji.slack-edge.com/T1/piggy/1.png", "https://avatars.slack-edge.com/2026-10-18/1_48.png", "https://slack-edge.com/x.png"] {
+            let req = client.download_request(url).unwrap().build().unwrap();
+            assert!(!req.headers().contains_key("cookie") && !req.headers().contains_key("authorization"), "{url}");
+        }
+    }
+
+    #[test]
+    fn nothing_off_slack_is_downloaded() {
         let client = download_client();
         for url in [
-            "https://emoji.slack-edge.com/T1/piggy/1.png",
             "https://example.org/x.png",
             "https://files.slack.com.example.org/x",
             "https://notslack.com/x",
+            "https://notslack-edge.com/x",
+            "https://slack-edge.com.example.org/x",
             "https://example.org\\.slack.com/x",
             "https://files.slack.com@example.org/x",
             "https://u:p@files.slack.com/x",
+            "https://u@emoji.slack-edge.com/x",
             "https://files.slack.com:8443/x",
+            "https://emoji.slack-edge.com:8443/x",
         ] {
-            let req = client.download_request(url).unwrap().build().unwrap();
-            assert!(!req.headers().contains_key("cookie"), "{url}");
-            // (What stands before `@` is the address' own.)
-            let auth = req.headers().get("authorization").map(|v| v.to_str().unwrap().to_string()).unwrap_or_default();
-            assert!(!auth.contains("Bearer") && !auth.contains("xoxc"), "{url}");
+            let e = client.download_request(url).unwrap_err();
+            assert!(format!("{e}").starts_with("not from Slack"), "{url}: {e}");
         }
+        assert_eq!(super::fetchable("https://example.org/x.png").unwrap_err(), "not from Slack (example.org)");
+        assert_eq!(super::fetchable("https://files.slack.com/files-pri/T0-F0/x.png").unwrap().as_str(), "https://files.slack.com/files-pri/T0-F0/x.png");
+    }
+
+    #[tokio::test]
+    async fn a_download_is_read_up_to_its_cap() {
+        let client = download_client();
+        let get = |head: &'static str, body: usize, cap: usize| {
+            let client = client.clone();
+            async move {
+                let (base, _seen) = serve_once(format!("HTTP/1.1 200 OK\r\n{head}Connection: close\r\n\r\n{}", "x".repeat(body))).await;
+                client.download(&format!("{base}/x"), cap).await.map(|b| b.len()).map_err(|e| e.to_string())
+            }
+        };
+        assert_eq!(get("", 1000, 1000).await, Ok(1000));
+        assert_eq!(get("", 1001, 1000).await, Err("it is too large to show here".into()));
+        assert_eq!(get("Content-Length: 5000\r\n", 10, 1000).await, Err("it is too large to show here".into()), "by what is announced");
+    }
+
+    #[tokio::test]
+    async fn a_streamed_download_is_written_out_whole() {
+        let client = download_client();
+        let body = "y".repeat(super::THUMB_MAX_BYTES + 1);
+        let (base, _seen) = serve_once(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())).await;
+        let mut out: Vec<u8> = Vec::new();
+        let written = client.download_stream(&format!("{base}/x")).await.unwrap().write_to(&mut out).await.unwrap();
+        assert_eq!((written, out.len()), (body.len() as u64, body.len()), "no cap when saving");
+        let (base, _seen) = serve_once("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()).await;
+        assert!(client.download_stream(&format!("{base}/x")).await.is_err(), "an error answer is no download");
+    }
+
+    #[tokio::test]
+    async fn only_a_few_downloads_run_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let client = download_client();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let open = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = open.clone();
+        // Takes every connection and never answers: each download holds its place.
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                held.push(sock);
+            }
+        });
+        let tasks: Vec<_> = (0..10).map(|i| tokio::spawn({
+            let (client, url) = (client.clone(), format!("{base}/{i}"));
+            async move { client.download(&url, 1000).await }
+        })).collect();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(open.load(Ordering::SeqCst), super::DOWNLOADS_AT_ONCE);
+        for t in tasks {
+            t.abort();
+        }
+        server.abort();
     }
 
     #[test]
@@ -1318,7 +1432,7 @@ mod tests {
             let http = http.clone();
             async move {
                 let (base, _seen) = serve_once(format!("HTTP/1.1 200 OK\r\n{head}Connection: close\r\n\r\n{}", "x".repeat(body))).await;
-                super::read_capped(http.get(&base).send().await.unwrap(), 1000).await.map(|b| b.len()).map_err(|e| e.to_string())
+                super::read_capped(http.get(&base).send().await.unwrap(), 1000, || super::CanvasError::TooLarge.into()).await.map(|b| b.len()).map_err(|e| e.to_string())
             }
         };
         assert_eq!(get("", 1000).await, Ok(1000));

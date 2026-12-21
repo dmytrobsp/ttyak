@@ -396,10 +396,9 @@ fn video_dir() -> anyhow::Result<PathBuf> {
     Ok(slack_core::session::project_dirs().ok_or_else(|| anyhow::anyhow!("no home directory"))?.cache_dir().join("video"))
 }
 
-/// Writes `bytes` as a new file of this run in `dir` (made owner-only; the file owner-only before the first byte), after
-/// removing what older runs left there.
-fn save_video(dir: &Path, id: &str, ext: &str, bytes: &[u8]) -> anyhow::Result<PathBuf> {
-    use std::io::Write;
+/// A new file of this run in `dir` (made owner-only; the file owner-only before the first byte), after removing what
+/// older runs left there; where it is.
+fn new_video_file(dir: &Path, id: &str, ext: &str) -> anyhow::Result<(PathBuf, std::fs::File)> {
     static SAVED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     slack_core::session::create_private_dir(dir)?;
     remove_leftovers(dir);
@@ -407,13 +406,8 @@ fn save_video(dir: &Path, id: &str, ext: &str, bytes: &[u8]) -> anyhow::Result<P
     let (id, ext) = (if plain(id, 32) { id } else { "video" }, if plain(ext, 5) { ext } else { "mp4" });
     let n = SAVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = dir.join(format!("{}-{n}-{id}.{ext}", std::process::id()));
-    let mut file = slack_core::session::create_private_new(&path)?;
-    if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
-        drop(file);
-        let _ = std::fs::remove_file(&path);
-        return Err(e.into());
-    }
-    Ok(path)
+    let file = slack_core::session::create_private_new(&path)?;
+    Ok((path, file))
 }
 
 /// At ttyak's start: removes what runs that are gone left, in the video folder and (older versions) in the temporary
@@ -478,15 +472,31 @@ fn remove_leftovers(dir: &Path) {
 /// Download a video attachment to a file of ttyak's own, owner-only (removed when the player closes).
 pub async fn download(client: slack_core::Client, file: slack_core::types::File) -> anyhow::Result<PathBuf> {
     let url = file.mp4.as_deref().or(file.url_private_download.as_deref()).or(file.url_private.as_deref()).ok_or_else(|| anyhow::anyhow!("no video URL"))?.to_string();
-    let bytes = client.download(&url).await?;
+    // Written as it arrives, never held in memory whole.
+    let download = client.download_stream(&url).await?;
     let ext = Path::new(&file.name).extension().and_then(|e| e.to_str()).unwrap_or("mp4");
     let (dir, id, ext) = (video_dir()?, file.id.clone(), ext.to_string());
-    Ok(tokio::task::spawn_blocking(move || save_video(&dir, &id, &ext, &bytes)).await??)
+    let (path, out) = tokio::task::spawn_blocking(move || new_video_file(&dir, &id, &ext)).await??;
+    let mut out = tokio::fs::File::from_std(out);
+    if let Err(e) = super::files::write_out(download, &mut out).await {
+        drop(out);
+        let _ = tokio::fs::remove_file(&path).await;
+        return Err(e);
+    }
+    Ok(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `bytes` as a new video file in `dir`, as a download writes it.
+    fn save_video(dir: &Path, id: &str, ext: &str, bytes: &[u8]) -> anyhow::Result<PathBuf> {
+        use std::io::Write;
+        let (path, mut file) = new_video_file(dir, id, ext)?;
+        file.write_all(bytes)?;
+        Ok(path)
+    }
 
     struct Temp(PathBuf);
     impl Drop for Temp {

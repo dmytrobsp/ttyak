@@ -92,8 +92,8 @@ impl Viewer {
 /// Download and decode the large version of an image file.
 pub async fn load_full(client: slack_core::Client, file: File) -> anyhow::Result<DynamicImage> {
     let url = file.thumb_1024.as_deref().or(file.url_private.as_deref()).or(file.preview_url(2048)).ok_or_else(|| anyhow::anyhow!("no image URL"))?.to_string();
-    let bytes = client.download(&url).await?;
-    Ok(tokio::task::spawn_blocking(move || image::load_from_memory(&bytes)).await??)
+    let bytes = client.download(&url, slack_core::api::PICTURE_MAX_BYTES).await?;
+    tokio::task::spawn_blocking(move || super::media::decode(&bytes, super::media::VIEWER_DECODE)).await?
 }
 
 #[cfg(test)]
