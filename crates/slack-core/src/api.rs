@@ -262,6 +262,24 @@ fn redirect_decision(status: reqwest::StatusCode, target: &reqwest::Url, followe
     if is_slack_url(target, "https") { Redirect::Follow } else { Redirect::Refuse }
 }
 
+/// The longest a rate-limited call waits before it is sent again, whatever `Retry-After` says.
+const MAX_RETRY_WAIT_SECS: u64 = 60;
+
+/// How long to wait before sending a rate-limited call again: its `Retry-After` (seconds), [`MAX_RETRY_WAIT_SECS`] at
+/// most; without one, a little longer after each `attempt`.
+fn retry_wait(retry_after: Option<&str>, attempt: u64) -> Duration {
+    let secs = retry_after.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1 + attempt);
+    Duration::from_secs(secs.min(MAX_RETRY_WAIT_SECS))
+}
+
+/// Debug builds only: `url` when it is a test's server on this machine (http on 127.0.0.1, which has no certificate).
+pub(crate) fn test_server(url: &str) -> Option<reqwest::Url> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    reqwest::Url::parse(url).ok().filter(|u| u.scheme() == "http" && u.host_str() == Some("127.0.0.1"))
+}
+
 /// An HTTP client checking certificates against the system's store or — where the system has
 /// none (a minimal container without ca-certificates) — against Mozilla's roots bundled in ttyak.
 pub fn http_client(builder: impl Fn() -> reqwest::ClientBuilder) -> Result<reqwest::Client> {
@@ -276,7 +294,10 @@ pub fn http_client(builder: impl Fn() -> reqwest::ClientBuilder) -> Result<reqwe
 }
 
 impl Client {
+    /// A client for `session`, when its address is Slack's ([`slack_https_url`]): every call sends the session there,
+    /// so a session file that names anything else (an old version's, a damaged one) is refused.
     pub fn new(session: WorkspaceSession) -> Result<Self> {
+        anyhow::ensure!(slack_https_url(&session.url).is_some() || test_server(&session.url).is_some(), "the session's address is not Slack's: sign in again");
         let http = http_client(|| reqwest::Client::builder().user_agent(USER_AGENT).redirect(redirect_policy()).connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(120)))?;
         Ok(Client { http, session, signed_out: SignedOutFlag::default(), flannel: FlannelUrl::default(), downloads: Arc::new(tokio::sync::Semaphore::new(DOWNLOADS_AT_ONCE)) })
     }
@@ -318,14 +339,9 @@ impl Client {
             // reqwest's errors name the address (a Flannel one holds the team's id): leave it out.
             let resp = request().send().await.map_err(reqwest::Error::without_url).with_context(|| format!("{method}: request failed"))?;
             if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                let wait = resp
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(1 + attempt);
-                tracing::warn!("{method}: rate limited, retrying in {wait}s");
-                tokio::time::sleep(Duration::from_secs(wait)).await;
+                let wait = retry_wait(resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()), attempt);
+                tracing::warn!("{method}: rate limited, retrying in {}s", wait.as_secs());
+                tokio::time::sleep(wait).await;
                 continue;
             }
             let body: Value = resp.json().await.map_err(reqwest::Error::without_url).with_context(|| format!("{method}: invalid JSON"))?;
@@ -733,8 +749,7 @@ impl Client {
     /// only to the addresses Slack serves files from ([`Client::is_file_address`]), without it to Slack's other hosts
     /// and its CDN (custom emoji and avatars, which need none), and none at all anywhere else ([`fetchable`]).
     fn download_request(&self, url: &str) -> Result<reqwest::RequestBuilder> {
-        // Debug builds only: the tests' server on this machine has no certificate.
-        if cfg!(debug_assertions) && let Some(local) = reqwest::Url::parse(url).ok().filter(|u| u.scheme() == "http" && u.host_str() == Some("127.0.0.1")) {
+        if let Some(local) = test_server(url) {
             return Ok(self.http.get(local));
         }
         let url = fetchable(url).map_err(|why| anyhow!(why))?;
@@ -1573,6 +1588,28 @@ mod tests {
         let text = super::scrub(&e, &url, "xoxc-SECRET");
         assert!(!text.contains("SECRET") && !text.contains("wss-primary"), "{text}");
         assert!(text.contains("refused"), "{text}");
+    }
+
+    #[test]
+    fn a_session_is_used_only_with_a_slack_address() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = |url: &str| super::Client::new(crate::session::WorkspaceSession { url: url.into(), ..Default::default() }).map(|_| ()).map_err(|e| e.to_string());
+        for url in ["https://acme.slack.com/", "https://acme.enterprise.slack.com/", "https://acme.slack-gov.com/", "http://127.0.0.1:9/"] {
+            assert_eq!(client(url), Ok(()), "{url}");
+        }
+        for url in ["http://acme.slack.com/", "https://example.org/", "https://acme.slack.com.example.org/", "https://acme.slack.com:8443/", "", "acme"] {
+            assert_eq!(client(url), Err("the session's address is not Slack's: sign in again".into()), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_rate_limit_waits_a_minute_at_most() {
+        assert_eq!(super::retry_wait(Some("5"), 0), Duration::from_secs(5));
+        assert_eq!(super::retry_wait(Some("60"), 0), Duration::from_secs(60));
+        assert_eq!(super::retry_wait(Some("86400"), 0), Duration::from_secs(60));
+        assert_eq!(super::retry_wait(Some("18446744073709551615"), 0), Duration::from_secs(60));
+        assert_eq!(super::retry_wait(None, 2), Duration::from_secs(3), "no header: a little longer each time");
+        assert_eq!(super::retry_wait(Some("soon"), 0), Duration::from_secs(1));
     }
 
     #[tokio::test]

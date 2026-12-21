@@ -212,8 +212,10 @@ impl CodeSignIn {
 
     /// Follows the team's magic link, which sets the `d` cookie, and turns that into a session.
     pub async fn redeem(&self, team: &CodeTeam) -> Result<WorkspaceSession> {
+        // Only to Slack, as every other request (debug builds: also a test's server).
+        let link = crate::api::slack_https_url(&team.magic_login_url).or_else(|| crate::api::test_server(&team.magic_login_url)).ok_or_else(|| anyhow!("Slack did not sign in to {}: its sign-in link is not Slack's", team.name))?;
         // The link is a one-time secret and reqwest's errors print the URL, so the error is rebuilt without it.
-        self.http.get(&team.magic_login_url).send().await.map_err(|e| anyhow!("Slack did not sign in to {}: {}", team.name, e.without_url()))?;
+        self.http.get(link).send().await.map_err(|e| anyhow!("Slack did not sign in to {}: {}", team.name, e.without_url()))?;
         let header = self.jar.cookies(&"https://slack.com/".parse()?).and_then(|h| h.to_str().ok().map(str::to_string)).unwrap_or_default();
         let d = cookie_value(&header, "d").ok_or_else(|| anyhow!("Slack did not sign in to {}", team.name))?;
         // A client without the jar, so `session_from_cookie_with` sends the only Cookie header.
@@ -350,6 +352,18 @@ mod tests {
         let text = format!("{:#}", signin.redeem(&team).await.unwrap_err());
         assert!(text.contains("Acme"), "{text}");
         assert!(!text.contains("secret") && !text.contains("magic-login") && !text.contains(&port.to_string()), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_magic_link_is_followed_only_to_slack() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let signin = CodeSignIn::at("person@example.com", "http://127.0.0.1:9").unwrap();
+        // (127.0.0.2, port 1: nothing is asked of anyone else, whatever the code does.)
+        for link in ["https://127.0.0.2:1/magic-login/x", "http://127.0.0.2:1/magic-login/x", "http://acme.slack.com/magic-login/x", "not a link"] {
+            let team = CodeTeam { team_id: "T0000000001".into(), user_id: "U0000000001".into(), name: "Acme".into(), domain: "acme".into(), url: "https://acme.slack.com/".into(), magic_login_url: link.into(), sso_required: false, two_factor_required: false };
+            let text = format!("{:#}", signin.redeem(&team).await.unwrap_err());
+            assert_eq!(text, "Slack did not sign in to Acme: its sign-in link is not Slack's", "{link}");
+        }
     }
 
     /// Live: Slack's real sign-in page and a wrong code for a made-up address. Sends no email.
