@@ -49,15 +49,16 @@ everything ttyak wrote, and `ttyak uninstall` removes ttyak too
 ## What ttyak sends, and where
 
 - **Slack**: everything ttyak does for you: reading and sending messages, files, reactions, search, presence,
-  huddles. Your session is sent only to Slack's own hosts (`slack.com` and its subdomains); pictures, avatars and
-  emoji come from Slack's servers without it.
+  huddles. Your session is sent only to Slack's own hosts (`slack.com` and its subdomains), and with a download only
+  to the addresses Slack serves files from. Files, pictures, avatars and emoji are fetched only from Slack's servers
+  and its CDN (`slack-edge.com`); a file that points anywhere else is not fetched, and its row names the host instead.
 - **Huddles** go through Amazon Chime, the service Slack uses for them, by its relay servers. Your microphone is off
   when you join, your camera opens only when you turn it on, and your screen is shared only when you choose to share
   it. ttyak records nothing.
 - **Update check**: once a day by default, ttyak downloads `https://ttyak.sh/latest.json`. The request carries only
   ttyak's name and version (`ttyak/<version>`) and no identifier. Turn it off with `check = false` under `[updates]`
   in the settings ([Updates](https://github.com/dmytrobsp/ttyak/wiki/Updates)). An update you choose to install is
-  downloaded from this repository's releases on GitHub.
+  downloaded from this repository's releases on GitHub. Both go over https only, redirects included.
 - **Nothing else.** ttyak fetches no link previews itself. A link you open goes to your browser or the system's
   opener. Notifications go to your system's notification service, or your terminal's, and show the author, the
   conversation and the beginning of the message.
