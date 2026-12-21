@@ -416,6 +416,45 @@ fn save_video(dir: &Path, id: &str, ext: &str, bytes: &[u8]) -> anyhow::Result<P
     Ok(path)
 }
 
+/// At ttyak's start: removes what runs that are gone left, in the video folder and (older versions) in the temporary
+/// folder `temp`, where only the user's own `ttyak-<pid>-…` files are touched.
+pub fn remove_stale() {
+    if let Ok(dir) = video_dir() {
+        remove_stale_in(&dir, &std::env::temp_dir());
+    }
+}
+
+fn remove_stale_in(video: &Path, temp: &Path) {
+    remove_leftovers(video);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        let Ok(entries) = std::fs::read_dir(temp) else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(rest) = name.strip_prefix("ttyak-") else { continue };
+            let Some((pid, tail)) = rest.split_once('-') else { continue };
+            let Ok(pid) = pid.parse::<u32>() else { continue };
+            if tail.is_empty() || !entry.metadata().is_ok_and(|m| m.is_file() && m.uid() == me) {
+                continue;
+            }
+            if !process_exists(pid) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = temp;
+}
+
+/// Whether a process `pid` exists.
+#[cfg(unix)]
+fn process_exists(pid: u32) -> bool {
+    i32::try_from(pid).is_ok_and(|p| p > 0 && (unsafe { libc::kill(p, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)))
+}
+
 /// Removes from `dir` the files of runs that are gone (a crash left them): named `<pid>-…`, the pid not this run's and
 /// no process (Windows: no way to ask, so a day old).
 fn remove_leftovers(dir: &Path) {
@@ -427,7 +466,7 @@ fn remove_leftovers(dir: &Path) {
             continue;
         }
         #[cfg(unix)]
-        let gone = !i32::try_from(pid).is_ok_and(|p| p > 0 && (unsafe { libc::kill(p, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)));
+        let gone = !process_exists(pid);
         #[cfg(not(unix))]
         let gone = entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > std::time::Duration::from_secs(24 * 3600)));
         if gone {
@@ -491,6 +530,26 @@ mod tests {
         let path = save_video(&dir.0, "F0000000001", "mp4", b"not a video").unwrap();
         assert!(Player::start("t".into(), path.clone(), (100, 100)).is_err());
         assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_start_removes_old_files_of_gone_runs_in_both_places() {
+        let dir = Temp(std::env::temp_dir().join(format!("ttyak-video-test-e-{}", std::process::id())));
+        let (video, temp) = (dir.0.join("video"), dir.0.join("tmp"));
+        std::fs::create_dir_all(&video).unwrap();
+        std::fs::create_dir_all(&temp).unwrap();
+        let gone = |d: &Path, n: &str| d.join(format!("{}-{n}", u32::MAX));
+        let (a, b) = (gone(&video, "1-F1.mp4"), gone(&temp, "F2.mp4").with_file_name(format!("ttyak-{}-F2.mp4", u32::MAX)));
+        let alive = temp.join("ttyak-1-F3.mp4");
+        let cookies = temp.join(format!("ttyak-cookies-{}-9", u32::MAX));
+        let other = temp.join(format!("other-{}-F4.mp4", u32::MAX));
+        for f in [&a, &b, &alive, &cookies, &other] {
+            std::fs::write(f, "x").unwrap();
+        }
+        remove_stale_in(&video, &temp);
+        assert!(!a.exists() && !b.exists(), "a gone run's files");
+        assert!(alive.exists() && cookies.exists() && other.exists(), "a live run's, a cookie copy, anything else");
     }
 
     #[cfg(unix)]

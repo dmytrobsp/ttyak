@@ -219,21 +219,46 @@ pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
     for dir in made {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+            chmod(dir, 0o700)?;
         }
         owner_only_or_log(dir, true);
     }
     Ok(())
 }
 
+/// The result of narrowing a path owned by `owner`, run by user `me`: a refusal is only logged when the path is `me`'s own
+/// (a file system that cannot chmod: FAT, some network shares); on someone else's path it stays an error.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn narrowed(result: std::io::Result<()>, owner: u32, me: u32) -> std::io::Result<()> {
+    match result {
+        Err(e) if owner == me => {
+            tracing::debug!("owner-only mode refused on a path of the user's own: {e}");
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+/// Sets `path`'s mode to `mode`; see [`narrowed`] for a refusal.
+#[cfg(unix)]
+fn chmod(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let done = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    if done.is_ok() {
+        return done;
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    narrowed(done, std::fs::metadata(path).map_or(u32::MAX, |m| m.uid()), me)
+}
+
 /// Opens `path` for appending, creating it owner-only (0600) when missing and narrowing it when it exists already.
 pub fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     let file = {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
         let file = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path)?;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        chmod(path, 0o600)?;
         file
     };
     #[cfg(not(unix))]
@@ -242,7 +267,7 @@ pub fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
-/// Creates `path` (it must not exist: nobody can plant it first) owner-only before any byte is written.
+/// Creates `path` owner-only before any byte is written; an existing file or link there is never reused or followed.
 pub fn create_private_new(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -823,6 +848,14 @@ mod tests {
         assert_eq!(owner_only_sddl(sid, true), "D:P(A;OICI;FA;;;S-1-5-21-1-2-3-1001)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
     }
 
+    #[test]
+    fn a_refused_narrowing_fails_only_on_someone_else_s_path() {
+        let refused = || Err(std::io::ErrorKind::PermissionDenied.into());
+        assert!(narrowed(refused(), 1000, 1000).is_ok(), "my own path on a file system without modes: go on");
+        assert!(narrowed(refused(), 0, 1000).is_err(), "someone else's: fail closed");
+        assert!(narrowed(Ok(()), 0, 1000).is_ok());
+    }
+
     #[cfg(unix)]
     fn mode(p: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
@@ -867,10 +900,10 @@ mod tests {
         let f = create_private_new(&path).unwrap();
         assert_eq!(mode(&path), 0o600, "empty, before any byte");
         drop(f);
-        assert!(create_private_new(&path).is_err(), "an existing file (or a planted link) is not reused");
+        assert!(create_private_new(&path).is_err(), "an existing file is not reused");
         let link = dir.0.join("link.mp4");
         std::os::unix::fs::symlink(dir.0.join("elsewhere"), &link).unwrap();
-        assert!(create_private_new(&link).is_err(), "a dangling link is not followed");
+        assert!(create_private_new(&link).is_err(), "a link is not followed");
     }
 
     /// A file system without ACLs (FAT, some network shares) does not cost the write: the file is still written whole.

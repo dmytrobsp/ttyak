@@ -79,9 +79,9 @@ fn url_authority<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
 }
 
 impl MediaPlacement {
-    /// Whether every address in it is Amazon Chime's: the signaling address `wss://…chime.aws/…`, the audio host
-    /// `<host>.chime.aws:3478`, the TURN control address `https://…chime.aws/…`; default ports only. The join token goes
-    /// to these, so an address Slack hands over that is anywhere else ends the join.
+    /// Whether the addresses used are Amazon Chime's: the signaling address `wss://…chime.aws/…` (the join token goes
+    /// there) and the audio host `<host>.chime.aws:3478` (sent in SUBSCRIBE); default ports only. Anywhere else ends the
+    /// join. The TURN control address is never contacted (JOIN_ACK carries the credentials), so it is not checked.
     pub fn check(&self) -> Result<()> {
         let outside = |what: &str| anyhow!("the huddle's {what} is not on Amazon Chime's hosts; not joining");
         let on_default = |authority: Option<&str>| authority.and_then(chime_authority).is_some_and(|(_, port)| port.is_none_or(|p| p == 443));
@@ -90,11 +90,6 @@ impl MediaPlacement {
         }
         if !chime_authority(&self.audio_host_url).is_some_and(|(_, port)| port.is_none_or(|p| p == 3478)) {
             return Err(outside("audio host"));
-        }
-        if let Some(turn) = self.turn_control_url.as_deref().filter(|t| !t.is_empty()) {
-            if !on_default(url_authority(turn, "https")) {
-                return Err(outside("TURN control address"));
-            }
         }
         Ok(())
     }
@@ -338,8 +333,9 @@ mod tests {
         for bad in ["example.com:3478", "a.chime.aws:80", "a.chime.aws.example.com:3478", "wss://a.chime.aws:3478", "a.chime.aws/x", "x", "", "u@a.chime.aws:3478"] {
             assert!(Credentials::from_rooms_join(&placement(real_signal, bad, None)).is_err(), "audio host {bad:?}");
         }
-        for bad in ["https://example.com/", "http://t.chime.aws/", "https://t.chime.aws.example.com/", "t"] {
-            assert!(Credentials::from_rooms_join(&placement(real_signal, real_audio, Some(bad))).is_err(), "turn control {bad:?}");
+        // TurnControlUrl is never contacted (the credentials come in JOIN_ACK), so whatever it is does not end the join.
+        for any in ["https://example.com/", "http://t.chime.aws/", "t"] {
+            assert!(Credentials::from_rooms_join(&placement(real_signal, real_audio, Some(any))).is_ok(), "turn control {any:?}");
         }
     }
 

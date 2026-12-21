@@ -403,8 +403,14 @@ mod tests {
     fn the_log_and_its_folder_are_owner_only_also_when_they_exist() {
         use std::os::unix::fs::PermissionsExt;
         let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        let root = std::env::temp_dir().join(format!("ttyak-log-test-{}", std::process::id()));
-        let dir = root.join("cache").join("work");
+        struct Root(std::path::PathBuf);
+        impl Drop for Root {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Root(std::env::temp_dir().join(format!("ttyak-log-test-{}", std::process::id())));
+        let dir = root.0.join("cache").join("work");
         let log = dir.join("ttyak.log");
         drop(super::open_log(&dir).unwrap());
         assert_eq!((mode(&dir), mode(&log)), (0o700, 0o600));
@@ -412,7 +418,6 @@ mod tests {
         std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
         drop(super::open_log(&dir).unwrap());
         assert_eq!((mode(&dir), mode(&log)), (0o700, 0o600), "an old log is narrowed");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

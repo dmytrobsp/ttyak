@@ -109,6 +109,13 @@ pub fn udp_turn_uris(turn: &SdkTurnCredentials) -> Vec<String> {
     turn.uris.iter().filter(|u| u.starts_with("turn:") && !u.contains("transport=tcp")).cloned().collect()
 }
 
+/// The TURN addresses the call uses, after the check: only these get the TURN password, so only these are checked.
+pub fn used_turn_uris(turn: &SdkTurnCredentials) -> Result<Vec<String>> {
+    let uris = udp_turn_uris(turn);
+    crate::signaling::check_turn_uris(&uris)?;
+    Ok(uris)
+}
+
 /// A decoded picture from a remote video track.
 #[derive(Debug, Clone)]
 pub struct DecodedFrame {
@@ -260,8 +267,7 @@ impl Media {
         let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
         // App-most, after every interceptor that reads RTCP.
         let registry = registry.with(Slot::from(14_000), KeyframeRequests::default());
-        crate::signaling::check_turn_uris(&turn.uris)?;
-        let uris = udp_turn_uris(turn);
+        let uris = used_turn_uris(turn)?;
         if uris.is_empty() {
             return Err(anyhow!("no UDP TURN server offered"));
         }
@@ -426,6 +432,17 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(udp_turn_uris(&t), vec!["turn:a.chime.aws:3478?transport=udp".to_string()]);
+    }
+
+    #[test]
+    fn only_the_turn_addresses_in_use_are_checked() {
+        let with = |uris: &[&str]| SdkTurnCredentials { uris: uris.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+        // The ones never handed to the stack (TCP, TLS) may be anything.
+        let t = with(&["turn:a.chime.aws:3478?transport=udp", "turns:relay.example.com:5349?transport=tcp", "turn:10.0.0.1:443?transport=tcp"]);
+        assert_eq!(used_turn_uris(&t).unwrap(), vec!["turn:a.chime.aws:3478?transport=udp".to_string()]);
+        // One that is used must be Chime's.
+        assert!(used_turn_uris(&with(&["turn:a.chime.aws:3478", "turn:example.com:3478?transport=udp"])).is_err());
+        assert!(used_turn_uris(&with(&["turn:a.chime.aws.example.com:3478?transport=udp"])).is_err());
     }
 
     /// Inbound RTCP as it reaches the end of the chain.

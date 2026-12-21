@@ -5607,6 +5607,8 @@ struct Update {
 /// signed-in one when that one is in `signed_out`); Alt+1…9 and `/workspace` switch to another of
 /// the profile's workspaces without leaving the terminal. The signed-out ones are skipped.
 pub async fn run(profile: slack_core::session::Profile, account: Option<(&str, &str)>, signed_out: std::collections::HashSet<usize>) -> Result<()> {
+    // What an earlier run that did not end cleanly left of its videos.
+    super::video::remove_stale();
     let sessions = profile.workspaces.clone();
     let wanted = wanted_index(&profile, account);
     let mut index = start_index(&sessions, wanted, &signed_out).ok_or_else(|| anyhow::anyhow!("every workspace of this profile is signed out — ttyak auth login"))?;

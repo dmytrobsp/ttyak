@@ -525,14 +525,20 @@ struct Copy {
     db: PathBuf,
 }
 
+/// Makes the folder `dir` (its parent exists) owner-only; an existing one is an error, never reused.
+fn create_private_leaf(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(dir)?;
+    #[cfg(not(unix))]
+    std::fs::create_dir(dir)?;
+    Ok(())
+}
+
 impl Copy {
     fn of(db: &Path) -> Result<Copy> {
         let dir = std::env::temp_dir().join(format!("ttyak-cookies-{}-{}", std::process::id(), rand_suffix()));
         // Owner-only: the copies hold session cookies (Firefox's in plain text).
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(&dir)?;
-        #[cfg(not(unix))]
-        std::fs::create_dir_all(&dir)?;
+        create_private_leaf(&dir)?;
         session::owner_only_or_log(&dir, true);
         let name = db.file_name().ok_or_else(|| anyhow!("no file name"))?;
         let copy = Copy { dir: dir.clone(), db: dir.join(name) };
@@ -702,6 +708,18 @@ async fn secret_service_password(apps: &[&str]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_for_cookie_copies_is_new_and_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ttyak-leaf-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        super::create_private_leaf(&dir).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(super::create_private_leaf(&dir).is_err(), "a folder that is there already is not reused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     /// Encrypt like Chrome does, to check the decryption against.
