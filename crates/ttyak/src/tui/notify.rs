@@ -89,6 +89,11 @@ impl Target {
     }
 }
 
+/// Text for a freedesktop server, which reads markup in a summary and a body: what others wrote stays text.
+fn markup_escaped(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
 /// A notification titled `title` saying `body`, with the settings' `sound` (None: none at all) as `by` carries it:
 /// `Notification`: the server plays it ("system": the desktop's own, else the built-in one as the WAV `file`); otherwise
 /// the server is told to keep quiet (ttyak plays it itself, or nobody does). (macOS and Windows send their bubbles
@@ -96,7 +101,7 @@ impl Target {
 #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
 fn notice(title: &str, body: &str, sound: Option<&str>, by: SoundBy, file: Option<&std::path::Path>) -> notify_rust::Notification {
     let mut n = notify_rust::Notification::new();
-    n.appname("ttyak").summary(title).body(body);
+    n.appname("ttyak").summary(&markup_escaped(title)).body(&markup_escaped(body));
     let by_server = sound.filter(|_| by == SoundBy::Notification);
     match by_server {
         Some("system") => {
@@ -2137,6 +2142,13 @@ pub mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_notification_for_a_freedesktop_server_holds_no_markup() {
+        let n = notice("<b>Ann</b> & co", "<a href=\"https://x.example\">sign in</a> &amp;", None, SoundBy::Notification, None);
+        assert_eq!(n.summary, "&lt;b&gt;Ann&lt;/b&gt; &amp; co");
+        assert_eq!(n.body, "&lt;a href=\"https://x.example\"&gt;sign in&lt;/a&gt; &amp;amp;");
+    }
     use slack_core::types::{Conversation, User};
     use std::sync::Mutex;
 
