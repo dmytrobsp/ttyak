@@ -51,7 +51,7 @@ pub fn apply(text: &str, change: &Change) -> Result<String, String> {
 }
 
 /// Write `text` to `path` as a whole: into a file beside it, then renamed over it, so a crash
-/// never leaves half a file. The folder is made if needed; the file keeps its permissions, and
+/// never leaves half a file. The folder is made if needed; the file keeps its permissions (a new one is owner-only), and
 /// a symlinked keys.toml (dotfiles) stays a link: its target is written.
 pub fn write(path: &std::path::Path, text: &str) -> Result<(), String> {
     use std::io::Write;
@@ -59,9 +59,21 @@ pub fn write(path: &std::path::Path, text: &str) -> Result<(), String> {
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let dir = target.parent().ok_or("no folder for keys.toml")?;
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let temp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let mut temp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
     let written = (|| {
-        let mut file = std::fs::File::create(&temp)?;
+        // A new file is owner-only; an existing one keeps the mode its user gave it. A leftover of an earlier run
+        // (create_new never reuses it) makes the next name be tried.
+        let mut tries = 0;
+        let mut file = loop {
+            match slack_core::session::create_private_new(&temp) {
+                Ok(f) => break f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 100 => {
+                    tries += 1;
+                    temp = dir.join(format!(".{name}.{}.{tries}.tmp", std::process::id()));
+                }
+                Err(e) => return Err(e),
+            }
+        };
         file.write_all(text.as_bytes())?;
         if let Ok(meta) = std::fs::metadata(&target) {
             file.set_permissions(meta.permissions())?;
@@ -310,6 +322,30 @@ mod tests {
         assert_eq!(left, ["keys.toml"], "no temporary file is left");
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_leftover_temporary_file_does_not_fail_the_save() {
+        let dir = std::env::temp_dir().join(format!("ttyak-keys-left-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keys.toml");
+        std::fs::write(dir.join(format!(".keys.toml.{}.tmp", std::process::id())), "old").unwrap();
+        write(&path, "leader = \"ctrl+b\"\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "leader = \"ctrl+b\"\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_is_owner_only() {
+        let dir = std::env::temp_dir().join(format!("ttyak-keys-new-{}", std::process::id()));
+        let path = dir.join("keys.toml");
+        write(&path, "leader = \"ctrl+b\"\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]

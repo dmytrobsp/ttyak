@@ -41,8 +41,9 @@ does that.
 ## Status for bars and scripts
 
 `ttyak --profile NAME ctl status` prints what the running ttyak of that profile says, from a small file it keeps up to
-date (`$XDG_RUNTIME_DIR/ttyak/NAME.json`; without `XDG_RUNTIME_DIR`, as on macOS, and always on Windows,
-`status.json` in the profile's cache folder). Only you can read it (from 0.12.2 on, on Windows too). It needs no Slack
+date (`$XDG_RUNTIME_DIR/ttyak/NAME.json` when `XDG_RUNTIME_DIR` is set and that folder is yours alone, closed to group
+and others (mode 0700); otherwise, as on macOS, and always on Windows, `status.json` in the profile's cache folder, so
+read it through `ctl status` rather than from a fixed path). Only you can read it (from 0.12.2 on, on Windows too). It needs no Slack
 session and is cheap to poll every second.
 
 The line looks like `◆ acme: 2 for you · paused until 14:00`; the mark is `○` all read, `●` unread, `◆` for you, the

@@ -197,9 +197,7 @@ pub fn lock(d: &Dirs, name: &str) -> Result<Option<std::fs::File>> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let file = options.open(&path)?;
     // Narrowed too when an older ttyak made it wider.
-    #[cfg(unix)]
-    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    crate::session::owner_only_or_log(&path, false);
+    crate::session::narrow_file(&path)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),

@@ -252,6 +252,15 @@ fn chmod(path: &Path, mode: u32) -> std::io::Result<()> {
     narrowed(done, std::fs::metadata(path).map_or(u32::MAX, |m| m.uid()), me)
 }
 
+/// Makes the existing file `path` owner-only (0600), tolerating a refusal on a path of the user's own (a file system
+/// without modes: vfat, some network shares), as [`open_private_append`] does.
+pub fn narrow_file(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    chmod(path, 0o600)?;
+    owner_only_or_log(path, false);
+    Ok(())
+}
+
 /// Opens `path` for appending, creating it owner-only (0600) when missing and narrowing it when it exists already.
 pub fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
@@ -873,6 +882,19 @@ mod tests {
         std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o755)).unwrap();
         create_private_dir(&inner).unwrap();
         assert_eq!(mode(&inner), 0o700, "an old, wider folder is narrowed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn narrowing_a_file_makes_it_owner_only_and_a_refusal_on_my_own_path_is_not_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Temp(std::env::temp_dir().join(format!("ttyak-session-narrow-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("running.lock");
+        std::fs::write(&path, b"").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        narrow_file(&path).unwrap();
+        assert_eq!(mode(&path), 0o600);
     }
 
     #[cfg(unix)]

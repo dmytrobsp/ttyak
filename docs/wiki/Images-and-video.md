@@ -53,7 +53,9 @@ pick from ("In ttyak", "In the browser", "Files"). A picture opens in the viewer
 step away; a video plays in the player; a canvas opens [to read](The-screen#canvases). A link to a file in your Slack
 opens the same way ([Links into your Slack](Links-into-your-Slack)).
 
-`␣s` saves a message's files to disk ([Keys](Keys#on-a-message)). In the composer, Ctrl+V attaches a picture from the
+`␣s` saves a message's files to disk ([Keys](Keys#on-a-message)), to your downloads folder, or a `ttyak` folder in your
+home folder when there is none ([Settings](Settings#environment-variables)); their names are made plain (a leading dot
+becomes `_`, so `.env` is saved as `_env`). In the composer, Ctrl+V attaches a picture from the
 clipboard, such as a screenshot ([Keys](Keys#typing-insert)).
 
 ## The viewer

@@ -77,7 +77,8 @@ the sidebar layout are kept per workspace and account, in ttyak's data folder (`
 
 `ttyak purge` deletes everything ttyak wrote, as if it was never launched: its config folder (every profile's
 sign-ins, `settings.toml`, `keys.toml`, `locales/`, `themes/`), its cache folder (logs, caches), its data folder
-(drafts, sidebar layout; on Windows also `%APPDATA%\ttyak\data`) and ttyak's own `ttyak-cookies-*` / `ttyak-<pid>-*`
+(drafts, sidebar layout; on Windows also `%APPDATA%\ttyak\data`), the status files' folder
+(`$XDG_RUNTIME_DIR/ttyak/`, see [Scripting](Scripting#status-for-bars-and-scripts)) and ttyak's own `ttyak-cookies-*` / `ttyak-<pid>-*`
 files in the temporary folder (on Linux and macOS only yours; older versions kept videos there, now they are in the
 cache folder's `video` folder). It lists them first and asks y/N (or `--yes`); it is
 refused while a ttyak runs. A folder that is a symbolic link loses only the link (what it points to stays, and ttyak

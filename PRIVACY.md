@@ -51,7 +51,7 @@ everything ttyak wrote, and `ttyak uninstall` removes ttyak too
 - **Slack**: everything ttyak does for you: reading and sending messages, files, reactions, search, presence,
   huddles. Your session is sent only to Slack's own hosts (`slack.com` and its subdomains), and with a download only
   to the addresses Slack serves files from. Files, pictures, avatars and emoji are fetched only from Slack's servers
-  and its CDN (`slack-edge.com`); a file that points anywhere else is not fetched, and its row names the host instead.
+  and its CDN (`slack-edge.com`); a file that points anywhere else is not fetched, and its place names the host instead.
 - **Huddles** go through Amazon Chime, the service Slack uses for them, by its relay servers. Your microphone is off
   when you join, your camera opens only when you turn it on, and your screen is shared only when you choose to share
   it. ttyak records nothing.

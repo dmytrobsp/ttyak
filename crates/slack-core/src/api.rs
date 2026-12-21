@@ -216,7 +216,7 @@ pub struct Client {
     signed_out: SignedOutFlag,
     flannel: FlannelUrl,
     /// The turns of [`Client::download`], shared by every clone.
-    downloads: Arc<tokio::sync::Semaphore>,
+    downloads: Turns,
     /// The client for downloads ([`files_client`]): no total timeout, so a large file is never cut while it comes.
     files: reqwest::Client,
     /// How long a capped download ([`Client::download`], a canvas) may take in all: [`DOWNLOAD_TOTAL`].
@@ -287,6 +287,12 @@ fn retry_wait(retry_after: Option<&str>, attempt: u64) -> Duration {
     Duration::from_secs(secs.min(MAX_RETRY_WAIT_SECS))
 }
 
+/// Whether a session at `url` may be sent there: Slack's https address ([`slack_https_url`]), or in debug builds a test's server.
+pub fn check_session_address(url: &str) -> Result<()> {
+    anyhow::ensure!(slack_https_url(url).is_some() || test_server(url).is_some(), "the session's address is not Slack's: sign in again");
+    Ok(())
+}
+
 /// Debug builds only: `url` when it is a test's server on this machine (http on 127.0.0.1, which has no certificate).
 pub(crate) fn test_server(url: &str) -> Option<reqwest::Url> {
     if !cfg!(debug_assertions) {
@@ -312,9 +318,9 @@ impl Client {
     /// A client for `session`, when its address is Slack's ([`slack_https_url`]): every call sends the session there,
     /// so a session file that names anything else (an old version's, a damaged one) is refused.
     pub fn new(session: WorkspaceSession) -> Result<Self> {
-        anyhow::ensure!(slack_https_url(&session.url).is_some() || test_server(&session.url).is_some(), "the session's address is not Slack's: sign in again");
+        check_session_address(&session.url)?;
         let http = http_client(|| reqwest::Client::builder().user_agent(USER_AGENT).redirect(redirect_policy()).connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(120)))?;
-        Ok(Client { http, session, signed_out: SignedOutFlag::default(), flannel: FlannelUrl::default(), downloads: Arc::new(tokio::sync::Semaphore::new(DOWNLOADS_AT_ONCE)), files: files_client(DOWNLOAD_IDLE)?, capped_total: DOWNLOAD_TOTAL })
+        Ok(Client { http, session, signed_out: SignedOutFlag::default(), flannel: FlannelUrl::default(), downloads: Turns::new(DOWNLOADS_AT_ONCE), files: files_client(DOWNLOAD_IDLE)?, capped_total: DOWNLOAD_TOTAL })
     }
 
     /// The same client with other download timeouts: `idle` for [`DOWNLOAD_IDLE`], `total` for [`DOWNLOAD_TOTAL`].
@@ -754,10 +760,11 @@ impl Client {
 
     /// Download a file to show it (a picture, a custom emoji, a snippet…), `cap` bytes at most ([`TooLarge`] past
     /// that), from Slack only ([`fetchable`]). At most [`DOWNLOADS_AT_ONCE`] of a client's (and its clones') run at
-    /// once; the others wait.
+    /// once; the others wait, and the newest request is served first (what is on screen now was asked for last). A
+    /// request whose future is dropped while it waits is passed over.
     pub async fn download(&self, url: &str, cap: usize) -> Result<Vec<u8>> {
         let request = self.download_request(url)?.timeout(self.capped_total);
-        let _turn = self.downloads.acquire().await?;
+        let _turn = self.downloads.take().await;
         let resp = request.send().await?.error_for_status()?;
         read_capped(resp, cap, || TooLarge.into()).await
     }
@@ -1047,6 +1054,68 @@ pub const THUMB_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const PICTURE_MAX_BYTES: usize = 40 * 1024 * 1024;
 /// How many [`Client::download`]s run at once (pictures coming into view, snippets): the rest wait their turn.
 pub const DOWNLOADS_AT_ONCE: usize = 4;
+
+/// The turns of downloads: `free` of them are open; the requests waiting for one are served newest-first.
+#[derive(Clone)]
+struct Turns(Arc<std::sync::Mutex<TurnQueue>>);
+
+struct TurnQueue {
+    free: usize,
+    waiting: Vec<tokio::sync::oneshot::Sender<Turn>>,
+}
+
+/// One download's place; giving it up (dropping it) passes it to the newest request waiting.
+struct Turn {
+    queue: Turns,
+    armed: bool,
+}
+
+impl Turns {
+    fn new(n: usize) -> Turns {
+        Turns(Arc::new(std::sync::Mutex::new(TurnQueue { free: n, waiting: Vec::new() })))
+    }
+
+    async fn take(&self) -> Turn {
+        let wait = {
+            let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if q.free > 0 {
+                q.free -= 1;
+                return Turn { queue: self.clone(), armed: true };
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            q.waiting.push(tx);
+            rx
+        };
+        // The sender lives in the queue until a turn is handed over, so this only fails if the queue is gone.
+        wait.await.unwrap_or(Turn { queue: self.clone(), armed: false })
+    }
+
+    /// Hands the turn on to the newest waiting request that is still waiting, else opens it.
+    fn give_back(&self) {
+        loop {
+            let next = self.0.lock().unwrap_or_else(|e| e.into_inner()).waiting.pop();
+            match next {
+                Some(tx) => match tx.send(Turn { queue: self.clone(), armed: true }) {
+                    Ok(()) => return,
+                    // Nobody waits there any more: this turn goes on to the next one.
+                    Err(mut turn) => turn.armed = false,
+                },
+                None => {
+                    self.0.lock().unwrap_or_else(|e| e.into_inner()).free += 1;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if self.armed {
+            self.queue.give_back();
+        }
+    }
+}
 
 /// A download longer than it may be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -1528,6 +1597,31 @@ mod tests {
             t.abort();
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_later_download_gets_the_next_free_turn_before_earlier_waiting_ones() {
+        let turns = super::Turns::new(1);
+        let held = turns.take().await;
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut tasks = Vec::new();
+        for i in 0..4 {
+            let (turns, order) = (turns.clone(), order.clone());
+            tasks.push(tokio::spawn(async move {
+                let _turn = turns.take().await;
+                order.lock().unwrap().push(i);
+            }));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        // Request 2 leaves the screen while it waits: it is passed over.
+        tasks[2].abort();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drop(held);
+        for t in tasks {
+            let _ = t.await;
+        }
+        assert_eq!(*order.lock().unwrap(), vec![3, 1, 0], "newest first, the dropped one skipped");
+        assert_eq!(turns.0.lock().unwrap().free, 1, "every turn came back");
     }
 
     #[test]
