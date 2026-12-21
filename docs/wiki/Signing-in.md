@@ -116,7 +116,9 @@ Without a terminal ttyak asks nothing:
 
 - `ttyak auth login --workspace acme.slack.com` reads the value of the `d` cookie for `slack.com` from standard input
   (sign in in any browser, then devtools → Application → Cookies; Firefox: Storage → Cookies). `TTYAK_COOKIE_D` or
-  `--cookie VALUE` give it directly (`--cookie` ends up in your shell history: prefer the variable or standard input).
+  `--cookie -` (standard input again) give it directly; `--cookie VALUE` works too, but the value is then in the
+  command line, visible to every user of the computer in the process list while ttyak runs, and in your shell history:
+  ttyak prints a warning, and the variable or standard input is the way to do it.
   Either way ttyak fetches the token itself and checks it with `auth.test`.
 - `--from-browser` works without a terminal too: it takes the profile used most recently.
 - `ttyak auth login --email you@example.com` prints the link (on standard error), reads the code from standard input

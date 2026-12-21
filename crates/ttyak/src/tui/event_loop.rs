@@ -4644,8 +4644,14 @@ impl App {
             Pasted::Text(text) => self.composer_for(thread).insert_str(&text.replace("\r\n", "\n")),
             Pasted::Files(files) => {
                 let (mut attached, mut skipped) = (Vec::new(), Vec::new());
+                // ttyak's own folders hold the sign-ins: a pasted list never attaches from them.
+                let own: Vec<std::path::PathBuf> = slack_core::session::project_dirs().iter().flat_map(|d| [d.config_dir(), d.cache_dir(), d.data_dir(), d.data_local_dir()].map(std::path::Path::to_path_buf)).collect();
                 for path in files {
                     let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().to_string());
+                    if super::files::is_inside(&path, &own) {
+                        skipped.push(format!("{name} (ttyak's own file)"));
+                        continue;
+                    }
                     match std::fs::metadata(&path) {
                         Ok(m) if m.is_file() => {
                             attached.push(name.clone());

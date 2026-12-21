@@ -82,8 +82,9 @@ enum AuthCmd {
         /// browser, a pasted cookie); without one the `d` cookie is read from standard input.
         #[arg(long, value_name = "URL")]
         workspace: Option<String>,
-        /// Value of the browser's `d` cookie for slack.com (prefer the env var or the prompt,
-        /// so it does not end up in your shell history).
+        /// Value of the browser's `d` cookie for slack.com, or `-` to read it from standard input.
+        /// A value here is visible to every user of the computer (process list) and ends up in your
+        /// shell history: prefer `-`, the TTYAK_COOKIE_D variable or the prompt.
         #[arg(long)]
         cookie: Option<String>,
         /// Take the session from a browser you are signed in to Slack with (read-only).
@@ -146,8 +147,41 @@ fn open_log(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
     session::open_private_append(&dir.join("ttyak.log"))
 }
 
+/// Narrows what an older ttyak made wider: every profile's cache folder and log, the config folder, `keys.toml` and
+/// the themes folder (owner-only: 0700 / 0600; nothing is made that is not there).
+fn narrow_old(config: &std::path::Path, cache: &std::path::Path) {
+    let private_dir = |d: &std::path::Path| {
+        let _ = session::create_private_dir(d);
+    };
+    // Only what exists: a missing folder or file is not made here.
+    if cache.is_dir() {
+        private_dir(cache);
+        for profile in std::fs::read_dir(cache).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
+            private_dir(&profile.path());
+            let log = profile.path().join("ttyak.log");
+            if log.is_file() {
+                let _ = session::open_private_append(&log);
+            }
+        }
+    }
+    if config.is_dir() {
+        private_dir(config);
+        if config.join("themes").is_dir() {
+            private_dir(&config.join("themes"));
+        }
+        let keys = config.join("keys.toml");
+        if keys.is_file() && !keys.is_symlink() {
+            // `open_private_append` narrows the file it opens and writes nothing.
+            let _ = session::open_private_append(&keys);
+        }
+    }
+}
+
 fn init_logging(profile: &str) -> Result<()> {
     let dir = session::cache_dir(profile)?;
+    if let Some(d) = session::project_dirs() {
+        narrow_old(d.config_dir(), d.cache_dir());
+    }
     let file = open_log(&dir)?;
     let _ = tui::terminal::STDERR_LOG.set(dir.join("ttyak.log"));
     tracing_subscriber::fmt()
@@ -306,7 +340,9 @@ fn refuse_while_running(dirs: &Dirs) -> Result<()> {
 /// folder.
 fn purge_targets(dirs: &Dirs) -> Vec<std::path::PathBuf> {
     // Windows' roaming data folder.
-    let more: Vec<std::path::PathBuf> = Dirs::roaming_data().into_iter().collect();
+    let mut more: Vec<std::path::PathBuf> = Dirs::roaming_data().into_iter().collect();
+    // The status files of runs that did not quit cleanly.
+    more.extend(status_file::runtime_folder_of_the_user());
     // Only this user's leftovers in a shared temporary folder.
     #[cfg(unix)]
     // SAFETY: getuid only returns the real user id of this process; it cannot fail.
@@ -398,6 +434,35 @@ fn profile_command(dirs: &Dirs, cmd: ProfileCmd) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn older_wider_files_are_narrowed_at_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("ttyak-narrow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (config, cache) = (root.join("config"), root.join("cache"));
+        let set = |p: &std::path::Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        std::fs::create_dir_all(cache.join("other")).unwrap();
+        std::fs::create_dir_all(config.join("themes")).unwrap();
+        std::fs::write(cache.join("other/ttyak.log"), "x").unwrap();
+        std::fs::write(config.join("keys.toml"), "x").unwrap();
+        for d in [&root, &config, &cache, &cache.join("other"), &config.join("themes")] {
+            set(d, 0o755);
+        }
+        set(&cache.join("other/ttyak.log"), 0o644);
+        set(&config.join("keys.toml"), 0o644);
+        super::narrow_old(&config, &cache);
+        assert_eq!(mode(&cache.join("other")), 0o700);
+        assert_eq!(mode(&cache.join("other/ttyak.log")), 0o600);
+        assert_eq!(mode(&config), 0o700);
+        assert_eq!(mode(&config.join("themes")), 0o700);
+        assert_eq!(mode(&config.join("keys.toml")), 0o600);
+        assert!(!cache.join("missing").exists() && !config.join("other.toml").exists(), "nothing is made");
+        set(&root, 0o700);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_log_and_its_folder_are_owner_only_also_when_they_exist() {

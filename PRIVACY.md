@@ -34,12 +34,12 @@ To Slack, ttyak presents itself as Slack's desktop app, which is how its web end
 | Your Slack sessions (token, `d` cookie, workspace names and ids) | `session.json` in ttyak's config folder | Readable only by your user (file permissions on Linux and macOS, an owner-only access list on Windows). **Not encrypted.** |
 | Drafts of messages you haven't sent | ttyak's data folder | Owner-only. |
 | Settings, key bindings, themes, which sidebar sections are folded, the last open conversation | ttyak's config and data folders | |
-| A small status file (unread counts, workspace names) for status bars | `$XDG_RUNTIME_DIR/ttyak/` where it is set (Linux), else ttyak's cache folder | Owner-only. Never message text. |
+| A small status file (unread counts, workspace names) for status bars | `$XDG_RUNTIME_DIR/ttyak/` where it is set and is yours alone (Linux), else ttyak's cache folder | Owner-only. Never message text. |
 | A log file | ttyak's cache folder | Events and errors. Never your token, cookie or what you type. |
-| A video you play | a temporary file | Deleted when the player closes. |
+| A video you play | `video/` in ttyak's cache folder | Owner-only. Deleted when the player closes. |
 
 **Messages, files, pictures, snippets and canvases are not stored**: ttyak keeps them in memory while it runs. A file
-you save yourself goes where you save it.
+you save yourself goes where you save it (by default your downloads folder, or a `ttyak` folder in your home folder).
 
 `ttyak auth logout` removes a session from ttyak (it doesn't sign you out of Slack). `ttyak purge` deletes
 everything ttyak wrote, and `ttyak uninstall` removes ttyak too
