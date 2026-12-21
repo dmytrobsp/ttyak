@@ -1353,11 +1353,11 @@ mod tests {
     fn a_download_from_any_other_slack_address_carries_no_session() {
         let client = download_client();
         for url in [
-            "https://slack.com/api/chat.postMessage?channel=C0&text=hi",
-            "https://acme.slack.com/api/chat.postMessage?channel=C0&text=hi",
-            "https://files.slack.com/api/auth.test",
-            "https://files.slack.com/files-pri/../api/auth.test",
-            "https://files.slack.com/files-pri%2F..%2Fapi/auth.test",
+            "https://slack.com/api/x?y=1",
+            "https://acme.slack.com/api/x",
+            "https://files.slack.com/api/x",
+            "https://files.slack.com/files-pri/../api/x",
+            "https://files.slack.com/files-pri%2F..%2Fapi/x",
             "https://files.slack.com/x.png",
             "https://acme.slack.com/files/U0/F0/x.png",
             "https://acme.slack.com/files-tmb/T0-F0-ab12/x_360.png",
@@ -1374,7 +1374,7 @@ mod tests {
     #[test]
     fn an_address_the_user_typed_gets_the_session_on_slacks_own_hosts_only() {
         let client = download_client();
-        for url in ["https://app.slack.com/client/T0", "https://acme.slack.com/api/auth.test", "https://files.slack.com/files-pri/T0-F0/x.png"] {
+        for url in ["https://app.slack.com/client/T0", "https://acme.slack.com/api/x", "https://files.slack.com/files-pri/T0-F0/x.png"] {
             let req = client.typed_request(url).unwrap().build().unwrap();
             assert_eq!((req.headers()["cookie"].to_str().unwrap(), req.headers()["authorization"].to_str().unwrap()), ("d=xoxd-D", "Bearer xoxc-T"), "{url}");
         }
