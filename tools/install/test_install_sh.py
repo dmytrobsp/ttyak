@@ -165,8 +165,14 @@ def slurp(path):
         return f.read()
 
 
-# Fake wgets that note how they were asked (and reach nobody): GNU's help lists --https-only, BusyBox's does not.
-GNU_WGET = '#!/bin/sh\necho "$*" >>%s\n[ "$1" = --help ] && echo "  --https-only  only follow secure HTTPS links" && exit 0\nexit 1\n'
+# Fake wgets that note how they were asked (and reach nobody): GNU's help lists --max-redirect, BusyBox's does not.
+GNU_WGET = '#!/bin/sh\necho "$*" >>%s\n[ "$1" = --help ] && echo "      --max-redirect  maximum redirections allowed per page" && exit 0\nexit 1\n'
+# A GNU-like wget (--max-redirect=0, -S) that answers every address with the redirect REDIR names, and notes the
+# addresses it was asked for in LOG.
+REDIRECTING_WGET = (
+    '#!/bin/sh\n[ "$1" = --help ] && echo "      --max-redirect  maximum redirections" && exit 0\n'
+    'for a; do url=$a; done\nlog=%s\necho "$url" >>$log\n'
+    'case $url in\n%s\nesac\n')
 BUSYBOX_WGET = '#!/bin/sh\necho "$*" >>%s\n[ "$1" = --help ] && echo "Usage: wget [-cqS] [-O FILE] URL..." >&2\nexit 1\n'
 
 
@@ -744,7 +750,7 @@ class InstallSh:
             self.assertIn("needs sha256sum or shasum", p.stderr)
 
     def test_a_wget_that_cannot_stay_on_https_is_not_used(self):
-        # BusyBox's wget: its help has no --https-only.
+        # BusyBox's wget: its help has no --max-redirect.
         for r in self.runs(hide=("curl", "wget")):
             log = os.path.join(r.top, "wget.log")
             write_exe(os.path.join(r.bin, "wget"), BUSYBOX_WGET % log)
@@ -753,21 +759,39 @@ class InstallSh:
             self.assertEqual(Handler.requests, [])
             self.assertNotIn("latest.json", slurp(log))
 
-    def test_wget_keeps_an_https_download_on_https(self):
-        # A wget that only notes how it was asked (and reaches nobody).
+    def test_wget_never_follows_an_https_download_to_http(self):
+        # The first address answers a redirect to plain http: wget must refuse it, not fetch it.
+        cases = ('https://example.test/latest.json) echo "  HTTP/1.1 302 Found" >&2; '
+                 'echo "  Location: http://example.test/evil" >&2; '
+                 'case " $* " in *" --max-redirect=0 "*) exit 8 ;; esac; echo http://example.test/evil >>$log; exit 0 ;;\n'
+                 '*) echo "  HTTP/1.1 200 OK" >&2; exit 0 ;;')
         for r in self.runs(hide=("curl", "wget")):
             log = os.path.join(r.top, "wget.log")
-            write_exe(os.path.join(r.bin, "wget"), GNU_WGET % log)
-            r.fails(TTYAK_LATEST_URL="https://127.0.0.1:1/latest.json")
-            fetches = [l for l in slurp(log).splitlines() if "latest.json" in l]
-            self.assertTrue(fetches and all("--https-only" in l.split() for l in fetches), fetches)
-        # A plain http address (only ever a test's) is fetched as it is.
+            write_exe(os.path.join(r.bin, "wget"), REDIRECTING_WGET % (log, cases))
+            r.fails(TTYAK_LATEST_URL="https://example.test/latest.json")
+            asked = slurp(log).splitlines()
+            self.assertIn("https://example.test/latest.json", asked)
+            self.assertFalse([l for l in asked if l.startswith("http://example.test")], asked)
+
+    def test_wget_follows_an_https_redirect_by_hand_and_a_relative_one_stays_on_https(self):
+        cases = ('https://example.test/latest.json) echo "  Location: https://cdn.example.test/f.json" >&2; exit 8 ;;\n'
+                 'https://cdn.example.test/f.json) echo "  Location: /g.json" >&2; exit 8 ;;\n'
+                 '*) exit 0 ;;')
         for r in self.runs(hide=("curl", "wget")):
             log = os.path.join(r.top, "wget.log")
-            write_exe(os.path.join(r.bin, "wget"), GNU_WGET % log)
-            r.fails()
-            fetches = [l for l in slurp(log).splitlines() if "latest.json" in l]
-            self.assertTrue(fetches and not any("--https-only" in l.split() for l in fetches), fetches)
+            write_exe(os.path.join(r.bin, "wget"), REDIRECTING_WGET % (log, cases))
+            r.fails(TTYAK_LATEST_URL="https://example.test/latest.json")
+            asked = [l for l in slurp(log).splitlines() if l.startswith("http")]
+            self.assertEqual(asked[:3], ["https://example.test/latest.json", "https://cdn.example.test/f.json",
+                                         "https://cdn.example.test/g.json"])
+
+    def test_wget_stops_after_ten_redirects(self):
+        cases = '*) echo "  Location: $url" >&2; exit 8 ;;'
+        for r in self.runs(hide=("curl", "wget")):
+            log = os.path.join(r.top, "wget.log")
+            write_exe(os.path.join(r.bin, "wget"), REDIRECTING_WGET % (log, cases))
+            r.fails(TTYAK_LATEST_URL="https://example.test/latest.json")
+            self.assertLessEqual(len([l for l in slurp(log).splitlines() if l.startswith("http")]), 12)
 
     def test_a_platform_the_latest_release_left_out_gets_its_newest(self):
         for feed in ("held.json", "held-indented.json"):
