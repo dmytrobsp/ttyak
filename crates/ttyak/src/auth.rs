@@ -41,6 +41,10 @@ pub async fn login(profile: &str, flags: LoginFlags) -> Result<()> {
     if let Some(email) = email {
         return by_email(profile, &email, asking).await;
     }
+    let (cookie, warning) = cookie_flag(cookie, &mut std::io::stdin().lock())?;
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
     let given = cookie.or_else(|| std::env::var("TTYAK_COOKIE_D").ok());
     let way_given = given.is_some() || from_browser.is_some();
     if workspace.is_none() && !way_given && asking {
@@ -121,6 +125,23 @@ async fn from_browser_session(source: login_import::Source, profile: Option<&std
     let label = labels[pick].clone();
     eprintln!("took the session from {label}");
     Ok(Some(WorkspaceSession { source: Some(SessionSource::Browser { browser: login_import::label(source).to_lowercase(), profile: dir, label }), ..s }))
+}
+
+/// What `--cookie` gave: `-` reads the cookie from `stdin` (no warning); a value is kept, with a warning that it is
+/// on the command line, which every user of the machine can read while ttyak runs.
+fn cookie_flag(value: Option<String>, stdin: &mut impl std::io::BufRead) -> Result<(Option<String>, Option<&'static str>)> {
+    match value.as_deref() {
+        Some("-") => {
+            let mut line = String::new();
+            stdin.read_line(&mut line)?;
+            if line.trim().is_empty() {
+                bail!("--cookie -: nothing on standard input");
+            }
+            Ok((Some(line.trim().to_string()), None))
+        }
+        Some(_) => Ok((value, Some("warning: --cookie VALUE is visible to every user of this computer while ttyak runs (in the process list); prefer TTYAK_COOKIE_D or --cookie - (reads standard input)"))),
+        None => Ok((None, None)),
+    }
 }
 
 /// A session of `url` with the `d` cookie `cookie` (as pasted: `d=` and spaces around are dropped).
@@ -1389,6 +1410,23 @@ mod tests {
 
     fn account(team: &str, name: &str, user: &str) -> WorkspaceSession {
         WorkspaceSession { team_id: team.into(), team_name: name.into(), user_id: user.into(), user_name: format!("person-{user}"), ..Default::default() }
+    }
+
+    #[test]
+    fn a_cookie_value_on_the_command_line_is_warned_about() {
+        let mut none = std::io::Cursor::new(Vec::new());
+        let (c, warn) = cookie_flag(Some("abc".into()), &mut none).unwrap();
+        assert_eq!(c.as_deref(), Some("abc"));
+        assert!(warn.is_some_and(|w| w.contains("TTYAK_COOKIE_D") && w.contains("--cookie -")), "{warn:?}");
+        assert_eq!(cookie_flag(None, &mut none).unwrap(), (None, None));
+    }
+
+    #[test]
+    fn a_dash_reads_the_cookie_from_standard_input() {
+        let mut stdin = std::io::Cursor::new(b"d=xyz\nignored\n".to_vec());
+        let (c, warn) = cookie_flag(Some("-".into()), &mut stdin).unwrap();
+        assert_eq!((c.as_deref(), warn), (Some("d=xyz"), None));
+        assert!(cookie_flag(Some("-".into()), &mut std::io::Cursor::new(Vec::new())).is_err(), "empty standard input");
     }
 
     #[test]

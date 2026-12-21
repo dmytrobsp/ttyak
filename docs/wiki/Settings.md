@@ -44,7 +44,7 @@ In the `[messages]` table, `collapse_lines = 12` is the number of lines after wh
 | `TTYAK_GRAPHICS` | how pictures are drawn: `kitty`, `sixel`, `iterm2` or `halfblocks`, over F6 → Messages & media → Draw pictures with, for when the terminal is not asked right (over ssh or tmux). See [Images and video](Images-and-video#how-pictures-are-drawn) |
 | `TTYAK_AVATARS=0` | initials instead of profile pictures next to names. See [Images and video](Images-and-video) |
 | `TTYAK_NOTIFY_ROUTE=system` | for debugging: notifications through the system's notifier even in a terminal that shows them itself. See [Notifications through the terminal](Notifications-and-attention#notifications-through-the-terminal) |
-| `TTYAK_COOKIE_D` | the `d` cookie for `ttyak auth login`, as `--cookie VALUE` gives it (but kept out of your shell history). See [Signing in](Signing-in#for-scripts) |
+| `TTYAK_COOKIE_D` | the `d` cookie for `ttyak auth login`, as `--cookie VALUE` gives it (but kept out of your shell history and the process list). See [Signing in](Signing-in#for-scripts) |
 
 The install scripts read their own (`TTYAK_VERSION`, `TTYAK_DIR`, `TTYAK_NO_MODIFY_PATH`, `TTYAK_YES`,
 `TTYAK_UNINSTALL`, `TTYAK_KEEP_DATA`, the same as their flags): see

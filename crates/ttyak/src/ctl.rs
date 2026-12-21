@@ -274,7 +274,7 @@ pub async fn run(profile: &str, team: Option<&str>, cmd: Ctl) -> Result<()> {
             let text = std::fs::read_to_string(&path)?;
             crate::tui::theme::parse(&name, &text).map_err(|e| anyhow!("{}: {e}", path.display()))?;
             let dir = crate::tui::theme::dir().ok_or_else(|| anyhow!("no config directory"))?;
-            std::fs::create_dir_all(&dir)?;
+            slack_core::session::create_private_dir(&dir)?;
             let target = dir.join(format!("{name}.toml"));
             std::fs::write(&target, text)?;
             println!("installed theme '{name}' at {} — choose it in F6 → Appearance", target.display());
@@ -480,8 +480,7 @@ pub async fn run(profile: &str, team: Option<&str>, cmd: Ctl) -> Result<()> {
                             if entry.3.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2)) {
                                 entry.3 = Some(std::time::Instant::now());
                                 std::fs::create_dir_all(dir)?;
-                                let who = if frame.attendee_id.is_empty() { "unknown".to_string() } else { frame.attendee_id.chars().take(8).collect() };
-                                let path = dir.join(format!("{who}-{:04}.png", entry.0));
+                                let path = dir.join(frame_png_name(&frame.attendee_id, entry.0 as usize));
                                 image::RgbImage::from_raw(frame.width as u32, frame.height as u32, frame.rgb.to_vec()).ok_or_else(|| anyhow::anyhow!("bad frame size"))?.save(&path)?;
                             }
                         }
@@ -892,8 +891,22 @@ fn start_camera(camera: &huddle::camera::CameraInfo, video: huddle::session::Vid
     })
 }
 
+/// The file name of a saved huddle picture: the attendee's id (first 8 characters, a server's value) reduced to letters,
+/// digits, `-` and `_`.
+fn frame_png_name(attendee_id: &str, n: usize) -> String {
+    let who: String = attendee_id.chars().take(8).map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    format!("{}-{n:04}.png", if who.is_empty() { "unknown" } else { &who })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_saved_picture_is_named_from_plain_characters() {
+        assert_eq!(super::frame_png_name("../../../etc", 3), "________-0003.png");
+        assert_eq!(super::frame_png_name("", 1), "unknown-0001.png");
+        assert_eq!(super::frame_png_name("abcdefghijkl", 12), "abcdefgh-0012.png");
+    }
+
     #[test]
     fn slack_text_printed_to_the_terminal_holds_no_escape_sequences() {
         let m = slack_core::types::Message {
