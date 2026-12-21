@@ -217,6 +217,21 @@ pub struct Client {
     flannel: FlannelUrl,
     /// The turns of [`Client::download`], shared by every clone.
     downloads: Arc<tokio::sync::Semaphore>,
+    /// The client for downloads ([`files_client`]): no total timeout, so a large file is never cut while it comes.
+    files: reqwest::Client,
+    /// How long a capped download ([`Client::download`], a canvas) may take in all: [`DOWNLOAD_TOTAL`].
+    capped_total: Duration,
+}
+
+/// How long a download may send nothing before it is given up.
+const DOWNLOAD_IDLE: Duration = Duration::from_secs(30);
+/// How long a picture, a snippet or a canvas may take to download in all.
+const DOWNLOAD_TOTAL: Duration = Duration::from_secs(120);
+
+/// The client downloads go through: given up after `idle` without data, with no limit in all (a saved file or a
+/// video takes as long as it keeps coming); the same redirect rules as the Web API's ([`redirect_policy`]).
+fn files_client(idle: Duration) -> Result<reqwest::Client> {
+    http_client(|| reqwest::Client::builder().user_agent(USER_AGENT).redirect(redirect_policy()).connect_timeout(Duration::from_secs(15)).read_timeout(idle))
 }
 
 pub type Params<'a> = Vec<(&'a str, String)>;
@@ -299,7 +314,15 @@ impl Client {
     pub fn new(session: WorkspaceSession) -> Result<Self> {
         anyhow::ensure!(slack_https_url(&session.url).is_some() || test_server(&session.url).is_some(), "the session's address is not Slack's: sign in again");
         let http = http_client(|| reqwest::Client::builder().user_agent(USER_AGENT).redirect(redirect_policy()).connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(120)))?;
-        Ok(Client { http, session, signed_out: SignedOutFlag::default(), flannel: FlannelUrl::default(), downloads: Arc::new(tokio::sync::Semaphore::new(DOWNLOADS_AT_ONCE)) })
+        Ok(Client { http, session, signed_out: SignedOutFlag::default(), flannel: FlannelUrl::default(), downloads: Arc::new(tokio::sync::Semaphore::new(DOWNLOADS_AT_ONCE)), files: files_client(DOWNLOAD_IDLE)?, capped_total: DOWNLOAD_TOTAL })
+    }
+
+    /// The same client with other download timeouts: `idle` for [`DOWNLOAD_IDLE`], `total` for [`DOWNLOAD_TOTAL`].
+    #[cfg(test)]
+    fn with_download_timeouts(mut self, idle: Duration, total: Duration) -> Self {
+        self.files = files_client(idle).unwrap();
+        self.capped_total = total;
+        self
     }
 
     /// Whether Slack has answered one of this client's calls (or a clone's) saying the session
@@ -733,7 +756,7 @@ impl Client {
     /// that), from Slack only ([`fetchable`]). At most [`DOWNLOADS_AT_ONCE`] of a client's (and its clones') run at
     /// once; the others wait.
     pub async fn download(&self, url: &str, cap: usize) -> Result<Vec<u8>> {
-        let request = self.download_request(url)?;
+        let request = self.download_request(url)?.timeout(self.capped_total);
         let _turn = self.downloads.acquire().await?;
         let resp = request.send().await?.error_for_status()?;
         read_capped(resp, cap, || TooLarge.into()).await
@@ -750,11 +773,11 @@ impl Client {
     /// and its CDN (custom emoji and avatars, which need none), and none at all anywhere else ([`fetchable`]).
     fn download_request(&self, url: &str) -> Result<reqwest::RequestBuilder> {
         if let Some(local) = test_server(url) {
-            return Ok(self.http.get(local));
+            return Ok(self.files.get(local));
         }
         let url = fetchable(url).map_err(|why| anyhow!(why))?;
         let session = is_slack_url(&url, "https") && self.is_file_address(&url);
-        Ok(if session { self.http.get(url).header(reqwest::header::COOKIE, self.session.cookie_header()) } else { self.http.get(url) })
+        Ok(if session { self.files.get(url).header(reqwest::header::COOKIE, self.session.cookie_header()) } else { self.files.get(url) })
     }
 
     /// A GET of an address the user typed (`ctl get`, for research) with the session (cookie and token), as long as it
@@ -787,7 +810,7 @@ impl Client {
 
     async fn canvas_blocks(&self, file: &File) -> Result<Vec<crate::canvas::Block>> {
         anyhow::ensure!(file.is_canvas(), CanvasError::NotACanvas);
-        let html = self.canvas_request(file)?.send().await.map_err(reqwest::Error::without_url)?.error_for_status().map_err(reqwest::Error::without_url)?;
+        let html = self.canvas_request(file)?.timeout(self.capped_total).send().await.map_err(reqwest::Error::without_url)?.error_for_status().map_err(reqwest::Error::without_url)?;
         // (A redirect away from Slack: not the canvas.)
         anyhow::ensure!(is_slack_url(html.url(), "https"), CanvasError::Unexpected);
         let html = read_capped(html, crate::canvas::MAX_BYTES, || CanvasError::TooLarge.into()).await?;
@@ -1405,6 +1428,42 @@ mod tests {
         assert_eq!(get("", 1000, 1000).await, Ok(1000));
         assert_eq!(get("", 1001, 1000).await, Err("it is too large to show here".into()));
         assert_eq!(get("Content-Length: 5000\r\n", 10, 1000).await, Err("it is too large to show here".into()), "by what is announced");
+    }
+
+    /// A server on this machine that sends `parts` chunks of 10 bytes, one every `every`, after the head; its address.
+    async fn serve_slowly(parts: usize, every: Duration) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut [0u8; 8192]).await;
+            let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", parts * 10).as_bytes()).await;
+            for _ in 0..parts {
+                tokio::time::sleep(every).await;
+                if sock.write_all(&[b'z'; 10]).await.is_err() {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        base
+    }
+
+    #[tokio::test]
+    async fn a_saved_file_takes_as_long_as_it_keeps_coming_and_a_stalled_one_gives_up() {
+        // (Here: silence for 400 ms gives up; a capped read takes 800 ms at most.)
+        let client = download_client().with_download_timeouts(Duration::from_millis(400), Duration::from_millis(800));
+        let slow = serve_slowly(8, Duration::from_millis(150)).await;
+        let mut out: Vec<u8> = Vec::new();
+        let written = client.download_stream(&format!("{slow}/x")).await.unwrap().write_to(&mut out).await.map_err(|e| format!("{e:#}"));
+        assert_eq!(written, Ok(80), "1.2 s of a file that keeps coming: not cut");
+        let slow = serve_slowly(8, Duration::from_millis(150)).await;
+        assert!(client.download(&format!("{slow}/x"), 1000).await.is_err(), "a picture or snippet has a limit in all");
+        let stalled = serve_slowly(1, Duration::from_secs(3)).await;
+        let started = std::time::Instant::now();
+        assert!(client.download_stream(&format!("{stalled}/x")).await.unwrap().write_to(&mut Vec::new()).await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
     }
 
     #[tokio::test]

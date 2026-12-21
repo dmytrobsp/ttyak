@@ -29,7 +29,8 @@ Each attached file has a row under its message with an icon: 🖼️ a picture, 
 Pictures come only from Slack (its servers and its CDN): a file that points anywhere else gets no picture, and its
 place says `not from Slack (<host>)`. A picture in a message is Slack's thumbnail, or the file itself when it is small
 (8 MB at most); the viewer reads up to 40 MB and a snippet up to 4 MB — past that it says `it is too large to show
-here`. Saving (`␣s`) and playing have no such limit.
+here`. Saving (`␣s`) and playing have no such limit: they take as long as the file keeps coming, and give up only when
+nothing comes for 30 seconds.
 
 ## How pictures are drawn
 
