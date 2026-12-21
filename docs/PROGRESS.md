@@ -3,10 +3,16 @@
 The current state, in short. This page is rewritten when things change, never appended to; keep it near 100 lines.
 What happened before is in [history/](history/README.md), the plans' ledgers and `git log`.
 
-Last rewritten: 2026-12-21 (milestone 0.14.2 merged; its release waits for the maintainer).
+Last rewritten: 2026-12-21 (0.14.2 released — hardening and a security review — without macOS).
 
 ## Latest release
 
+- **0.14.2**, released 2026-12-21: [release page](https://github.com/dmytrobsp/ttyak/releases/tag/v0.14.2), from
+  milestone 0.14.2 (ledger [2026-12-21-milestone-0.14.2.md](superpowers/ledgers/2026-12-21-milestone-0.14.2.md), with
+  the release's record): hardening, then a security review of the whole app in three parts, every finding fixed; six
+  security advisories published with it (listed on the release page). What users notice: saved attachments get plain
+  names and a `ttyak` folder when there is no Downloads folder; pictures only from Slack, size-limited, what is on
+  screen first; `auth login --cookie -`; ttyak's own files owner-only.
 - **0.14.1**, released 2026-12-18: [release page](https://github.com/dmytrobsp/ttyak/releases/tag/v0.14.1), an urgent
   fix (#100, its record in the issue; design [2026-12-18-canvases-design.md](superpowers/specs/2026-12-18-canvases-design.md)):
   a canvas in a message shows with its title and opens in ttyak, read-only; links to messages and unknown elements no
@@ -25,20 +31,16 @@ Last rewritten: 2026-12-21 (milestone 0.14.2 merged; its release waits for the m
   Homebrew tap at 0.12.3, install.sh and the site give 0.12.3 on a Mac
   ([#85](https://github.com/dmytrobsp/ttyak/issues/85), [RELEASING.md](RELEASING.md) step 1).
 - Before it: 0.13.0 (2026-12-15), 0.12.3 (2026-10-29), 0.12.2, 0.12.1 and 0.12.0 (October).
-- The wiki was published at the v0.14.1 tag; the README is the short front door, the
+- The wiki was published at the v0.14.2 tag; the README is the short front door, the
   [wiki](https://github.com/dmytrobsp/ttyak/wiki) is the manual.
-- The whole `cargo test` passed for 0.14.1: in CI on Linux and macOS, and on Windows in a throwaway Windows 11 clone
+- The whole `cargo test` passed for 0.14.2: in CI on Linux and macOS, and on Windows in a throwaway Windows 11 clone
   (CI does not run the Windows tests: #61; the recipe in
   [live-testing.md](agents/live-testing.md#the-whole-cargo-test-in-a-clone)).
 - How a release is made: [RELEASING.md](RELEASING.md).
 
 ## In flight
 
-- **Milestone [0.14.2](https://github.com/dmytrobsp/ttyak/milestone/8)** — hardening and a security review of the
-  whole app, its findings fixed — is merged on `master` (pull request #109, 2026-12-21; ledger
-  [2026-12-21-milestone-0.14.2.md](superpowers/ledgers/2026-12-21-milestone-0.14.2.md)). Its release waits for the
-  maintainer's word; after it, the private security advisories are published.
-- Tests and `cargo run` on Linux start under a memory cap (`tools/capped-run.sh`, AGENTS.md).
+- Nothing is being built. Tests and `cargo run` on Linux start under a memory cap (`tools/capped-run.sh`, AGENTS.md).
 - Milestone [0.15.0](https://github.com/dmytrobsp/ttyak/milestone/7) is open with the rest of what canvases do
   ([#101](https://github.com/dmytrobsp/ttyak/issues/101), `size:l`: a start sitting and a design first).
 
@@ -47,8 +49,8 @@ Last rewritten: 2026-12-21 (milestone 0.14.2 merged; its release waits for the m
 - **macOS builds** wait for the maintainer to accept Apple's agreement, and that waits on the sign-in: Apple does not
   send the account holder its two-factor code (2026-12-15) — [#85](https://github.com/dmytrobsp/ttyak/issues/85). Until
   then every release keeps macOS held back (`packaging/held_back.json`).
-- **Package registries** (winget, Chocolatey): winget's 0.13.0, 0.14.0 and 0.14.1 submissions and Chocolatey's
-  0.14.1 wait for review (Chocolatey lists 0.14.0) — tracked in
+- **Package registries** (winget, Chocolatey): winget gets only the newest version — its 0.14.2 submission waits for
+  the CLA and review; Chocolatey's 0.14.2 waits for moderation (it lists 0.14.0) — tracked in
   [#40](https://github.com/dmytrobsp/ttyak/issues/40), updated at each release.
 - **The AUR**: publishing waits for its sign-up to reopen — [#4](https://github.com/dmytrobsp/ttyak/issues/4).
 - **The Apple Developer ID certificate** expires 2027-11-22: renew it before then —
