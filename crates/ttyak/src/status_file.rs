@@ -361,7 +361,9 @@ mod tests {
 
     #[test]
     fn purge_knows_the_runtime_folder() {
-        assert_eq!(runtime_folder(Some("/run/user/1000".as_ref())), Some(PathBuf::from("/run/user/1000/ttyak")));
+        // Windows never uses a runtime folder (an MSYS shell's may be shared).
+        let want = if cfg!(windows) { None } else { Some(PathBuf::from("/run/user/1000/ttyak")) };
+        assert_eq!(runtime_folder(Some("/run/user/1000".as_ref())), want);
         assert_eq!(runtime_folder(Some("".as_ref())), None);
         assert_eq!(runtime_folder(None), None);
     }
