@@ -104,7 +104,9 @@ pub fn conversation_title(ws: &Workspace, id: &str, now: i64) -> String {
 /// custom emoji ([`emoji_cell`]).
 pub fn without_cells(ws: &Workspace, text: &str) -> String {
     let cell = |c: char| c == format::PICTURE_CELL || (c as u32).checked_sub(EMOJI_CELL).is_some_and(|n| (n as usize) < ws.emoji_ids.len());
-    text.chars().filter(|c| !cell(*c)).collect()
+    // The characters that reorder text go too, so another person's text cannot reorder what ttyak draws around it.
+    let reorders = |c: char| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}');
+    text.chars().filter(|c| !cell(*c) && !reorders(*c)).collect()
 }
 
 /// Take the custom emoji placeholders out of `lines` (blanks in their place): where each
@@ -313,10 +315,37 @@ pub fn inline_plain(ws: &Workspace, i: &Inline) -> String {
     }
 }
 
+/// `prefix` cut to at most `max` columns.
+fn clamp_prefix(prefix: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
+    let mut left = max;
+    let mut out = Vec::new();
+    for s in prefix {
+        let mut kept = String::new();
+        for ch in s.content.chars() {
+            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if cw > left {
+                left = 0;
+                break;
+            }
+            left -= cw;
+            kept.push(ch);
+        }
+        if kept.len() == s.content.len() {
+            out.push(s);
+        } else if !kept.is_empty() {
+            out.push(Span::styled(kept, s.style));
+        }
+    }
+    out
+}
+
 /// Greedy word wrap of styled spans to `width` columns. `prefix` is repeated on every
 /// line (quote bars, list bullets get a hanging indent via `cont_prefix`).
 pub fn wrap(spans: Vec<Span<'static>>, width: usize, prefix: Vec<Span<'static>>, cont_prefix: Vec<Span<'static>>) -> Vec<Line<'static>> {
     let width = width.max(8);
+    // A prefix is never wider than leaves room for a character of any width.
+    let prefix = clamp_prefix(prefix, width - 2);
+    let cont_prefix = clamp_prefix(cont_prefix, width - 2);
     let prefix_w: usize = prefix.iter().map(|s| s.content.width()).sum();
     let cont_w: usize = cont_prefix.iter().map(|s| s.content.width()).sum();
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -371,9 +400,11 @@ pub fn wrap(spans: Vec<Span<'static>>, width: usize, prefix: Vec<Span<'static>>,
                     let mut head = String::new();
                     let mut head_w = 0;
                     let mut rest = String::new();
+                    // At the start of a line a character is taken however wide: every pass makes progress.
+                    let at_start = cur_w <= base_w;
                     for ch in tok.chars() {
                         let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                        if rest.is_empty() && head_w + cw <= avail.max(1) {
+                        if rest.is_empty() && (head_w + cw <= avail.max(1) || (at_start && head.is_empty())) {
                             head.push(ch);
                             head_w += cw;
                         } else {
@@ -566,5 +597,58 @@ mod tests {
     fn sizes() {
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(2048), "2.0 KB");
+    }
+}
+
+#[cfg(test)]
+mod wrap_progress_tests {
+    use super::*;
+
+    fn flat(lines: &[Line]) -> String {
+        lines.iter().flat_map(|l| l.spans.iter().map(|s| s.content.to_string())).collect()
+    }
+
+    #[test]
+    fn another_person_s_text_cannot_reorder_what_is_drawn_around_it() {
+        let ws = Workspace::default();
+        assert_eq!(without_cells(&ws, "a\u{202E}b\u{2066}c\u{2069}d\u{200F}e"), "abcde");
+    }
+
+    #[test]
+    fn a_wide_first_character_under_a_wide_marker_ends() {
+        for width in 1..=30usize {
+            for indent in [0usize, 3, 8] {
+                let marker = format!("{}• ", "  ".repeat(indent));
+                let hang = " ".repeat(marker.width());
+                let lines = wrap(vec![Span::raw("日")], width, vec![Span::raw(marker)], vec![Span::raw(hang)]);
+                assert!(flat(&lines).contains('日'), "width {width} indent {indent}");
+                assert!(lines.len() < 10, "width {width} indent {indent}: {} lines", lines.len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_ordered_list_of_wide_items_ends() {
+        let items: Vec<Vec<Inline>> = (0..10_000).map(|_| vec![Inline::Text { text: "日".into(), style: Default::default() }]).collect();
+        let ws = Workspace::default();
+        for width in 1..=30usize {
+            let lines = render_blocks(&Here::alone(&ws), &[Block::List { ordered: true, indent: 8, items: items.clone() }], width);
+            assert!(lines.len() >= 10_000 && lines.len() < 40_000, "width {width}: {}", lines.len());
+        }
+    }
+
+    #[test]
+    fn wrapping_any_text_at_any_width_ends_and_keeps_every_character() {
+        let texts = ["日本語のテキスト", "a 日 b 日日日日 c", "👨‍💻 emoji 🌴🌴🌴", "averyveryverylongwordwithoutanyspaces", "  leading and  double  spaces ", "x\ny\n\nz"];
+        for t in texts {
+            for width in 1..=40usize {
+                for (p, c) in [(0usize, 0usize), (2, 2), (12, 12), (30, 30)] {
+                    let lines = wrap(vec![Span::raw(t)], width, vec![Span::raw("#".repeat(p))], vec![Span::raw(" ".repeat(c))]);
+                    let kept: String = flat(&lines).chars().filter(|c| *c != '#' && *c != ' ').collect();
+                    let want: String = t.chars().filter(|c| *c != '\n' && *c != ' ').collect();
+                    assert_eq!(kept, want, "{t:?} width {width} prefix {p}");
+                }
+            }
+        }
     }
 }
