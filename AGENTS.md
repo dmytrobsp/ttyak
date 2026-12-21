@@ -55,6 +55,11 @@ The tool tests (Python's unittest, node's test runner) are listed in [workflow.m
   use `${VAR:?}` after checking it is set, exists and lies where you expect. (An empty variable once turned
   `chmod -R 700 $S/home` into `chmod -R 700 /home`.)
 - **Never `cargo fmt`**: the code base is not rustfmt-clean; hand-format, match the surrounding code.
+- **Memory cap.** On Linux, `cargo test` and `cargo run` start every program under a 4 GB cap (`.cargo/config.toml`'s
+  runner, `tools/capped-run.sh`; `TTYAK_MEMORY_MAX` changes it). Anything heavy run outside cargo — a test binary
+  started directly, a debugger, a fuzz loop, a scratch copy's binary — goes under the cap by hand:
+  `systemd-run --user --scope --quiet -p MemoryMax=4G -p MemorySwapMax=0 timeout 600 <command>`. (A fuzz run once grew
+  to 45 GB and the kernel also killed one of the maintainer's programs, 2026-12-21.)
 - **Never build into `target/release`**: the maintainer may be running ttyak from it. Optimised experiments go into a
   scratch `--target-dir`. `cargo build` before any live run (`cargo test` does not rebuild the binary).
 - **Never write the maintainer's real ttyak folders** (`~/.config/ttyak`, `~/.local/share/ttyak`, `~/.cache/ttyak`
