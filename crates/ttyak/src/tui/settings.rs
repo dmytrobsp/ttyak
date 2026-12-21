@@ -310,16 +310,48 @@ pub fn load() -> (Settings, Option<String>) {
 
 pub fn save(settings: &Settings) -> Result<std::path::PathBuf, String> {
     let path = config_path().ok_or("no config directory")?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(&path, settings.to_toml()).map_err(|e| e.to_string())?;
+    save_to(&path, &settings.to_toml())?;
     Ok(path)
+}
+
+/// Writes `text` to `path`: a file or folder ttyak makes here is owner-only; one that exists keeps its mode (the user's
+/// own choice).
+fn save_to(path: &std::path::Path, text: &str) -> Result<(), String> {
+    if let Some(dir) = path.parent().filter(|d| !d.exists()) {
+        slack_core::session::create_private_dir(dir).map_err(|e| e.to_string())?;
+    }
+    let made = !path.exists();
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::io::Write::write_all(&mut options.open(path).map_err(|e| e.to_string())?, text.as_bytes()).map_err(|e| e.to_string())?;
+    if made {
+        slack_core::session::owner_only_or_log(path, false);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_ttyak_makes_are_owner_only_ones_that_exist_keep_their_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let root = std::env::temp_dir().join(format!("ttyak-settings-modes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let file = root.join("config").join("ttyak").join("settings.toml");
+        save_to(&file, "a = 1\n").unwrap();
+        assert_eq!((mode(file.parent().unwrap()), mode(&file)), (0o700, 0o600));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        save_to(&file, "a = 2\n").unwrap();
+        assert_eq!(mode(&file), 0o640, "the user's own choice stays");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a = 2\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn partial_files_keep_the_other_defaults() {

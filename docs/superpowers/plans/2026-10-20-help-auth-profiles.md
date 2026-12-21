@@ -240,7 +240,7 @@ not under these folders and stay.
 **Interfaces:**
 - Produces:
   - `pub struct Item { pub text: String, pub detail: String, pub note: String, pub enabled: bool }`
-    (`detail` dim after the text, `note` dim at the end, e.g. `as Dmytro` / `already signed in`; disabled items are
+    (`detail` dim after the text, `note` dim at the end, e.g. `as Ann` / `already signed in`; disabled items are
     drawn dim and never land the cursor)
   - `pub enum Row { Heading { title: String, detail: String }, Item(Item) }`
   - `pub enum Outcome { Picked(Vec<usize>), Cancelled }` (indices into the rows, in row order)

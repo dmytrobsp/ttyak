@@ -645,15 +645,11 @@ pub async fn load_thumb(client: slack_core::Client, picker: Picker, file: File, 
     use anyhow::Context;
     let px_width = size.0 as u32 * picker.font_size().width as u32;
     let url = file.preview_url(px_width).ok_or_else(|| anyhow::anyhow!("no preview"))?.to_string();
-    let bytes = if file.id.starts_with(AVATAR_PREFIX) {
-        // Public CDN pictures: fetched without the session.
-        async { anyhow::Ok(client.http().get(&url).send().await?.error_for_status()?.bytes().await?.to_vec()) }.await
-    } else {
-        client.download(&url).await
-    }
-    .context("download failed")?;
+    // Only pictures on Slack are fetched: anything else says where it is instead.
+    slack_core::api::fetchable(&url).map_err(anyhow::Error::msg)?;
+    let bytes = client.download(&url, slack_core::api::THUMB_MAX_BYTES).await.context("download failed")?;
     tokio::task::spawn_blocking(move || {
-        let mut img = image::load_from_memory(&bytes).context("not a picture that can be shown")?;
+        let mut img = decode(&bytes, THUMB_DECODE).context("not a picture that can be shown")?;
         if file.id.starts_with(AVATAR_PREFIX) {
             // Profile pictures fill their cells (cells are not square): cut, not boxed.
             let font = picker.font_size();
@@ -662,6 +658,22 @@ pub async fn load_thumb(client: slack_core::Client, picker: Picker, file: File, 
         SlicedProtocol::new(&picker, img, Some(Size::new(size.0, size.1))).context("could not draw it")
     })
     .await?
+}
+
+/// How large a picture in a message may be to be decoded: its longest side in pixels, the memory decoding may take.
+pub const THUMB_DECODE: (u32, u64) = (8192, 128 * 1024 * 1024);
+/// The same for the picture viewer.
+pub const VIEWER_DECODE: (u32, u64) = (16384, 512 * 1024 * 1024);
+
+/// Decode a picture, refusing one larger than `limits` ([`THUMB_DECODE`], [`VIEWER_DECODE`]) before decoding it.
+pub fn decode(bytes: &[u8], (side, alloc): (u32, u64)) -> anyhow::Result<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(side);
+    limits.max_image_height = Some(side);
+    limits.max_alloc = Some(alloc);
+    reader.limits(limits);
+    Ok(reader.decode()?)
 }
 
 /// The few words before the detail of a [`load_thumb`] error (`{:#}`: "context: detail").
@@ -675,6 +687,41 @@ mod tests {
 
     fn image(w: Option<u64>, h: Option<u64>) -> File {
         File { mimetype: "image/png".into(), thumb_360: Some("https://x/t.png".into()), original_w: w, original_h: h, ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn a_picture_from_elsewhere_is_not_fetched_and_says_where_it_is() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = slack_core::Client::new(slack_core::session::WorkspaceSession { url: "http://127.0.0.1:9/".into(), ..Default::default() }).unwrap();
+        // (Port 1 on this machine: nothing is asked of anyone else, whatever the code does.)
+        let file = File { id: "F1".into(), thumb_360: Some("https://127.0.0.2:1/p.png".into()), ..image(Some(80), Some(40)) };
+        let e = format!("{:#}", load_thumb(client, Picker::halfblocks(), file, (8, 4)).await.err().unwrap());
+        assert_eq!(short_reason(&e), "not from Slack (127.0.0.2)", "{e}");
+    }
+
+    /// A BMP header for a picture of `side` × `side` (24-bit) with none of its pixels.
+    fn bmp_header(side: u32) -> Vec<u8> {
+        let mut b = b"BM".to_vec();
+        b.extend_from_slice(&[0; 8]);
+        b.extend_from_slice(&54u32.to_le_bytes());
+        b.extend_from_slice(&40u32.to_le_bytes());
+        b.extend_from_slice(&side.to_le_bytes());
+        b.extend_from_slice(&side.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&24u16.to_le_bytes());
+        b.extend_from_slice(&[0; 24]);
+        b
+    }
+
+    #[test]
+    fn a_picture_too_large_to_decode_is_refused_before_it_is_decoded() {
+        let e = decode(&bmp_header(9000), THUMB_DECODE).unwrap_err();
+        assert!(matches!(e.downcast_ref::<image::ImageError>(), Some(image::ImageError::Limits(_))), "{e:#}");
+        let e = decode(&bmp_header(20000), VIEWER_DECODE).unwrap_err();
+        assert!(matches!(e.downcast_ref::<image::ImageError>(), Some(image::ImageError::Limits(_))), "{e:#}");
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgb8(3, 2).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        assert_eq!(decode(&png, THUMB_DECODE).map(|i| (i.width(), i.height())).unwrap(), (3, 2));
     }
 
     #[test]

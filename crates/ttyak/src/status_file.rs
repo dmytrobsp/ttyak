@@ -65,7 +65,11 @@ impl Status {
 /// (always on Windows, where an MSYS or Cygwin shell may set `XDG_RUNTIME_DIR` to a folder others share).
 pub fn path(profile: &str) -> PathBuf {
     let cache = slack_core::session::project_dirs().map_or_else(|| std::env::temp_dir().join("ttyak"), |d| d.cache_dir().to_path_buf());
-    path_in(std::env::var_os("XDG_RUNTIME_DIR").as_deref(), &cache, profile)
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+    // A runtime folder that is not the user's alone (`XDG_RUNTIME_DIR=/tmp`) is not trusted with the file.
+    #[cfg(unix)]
+    let runtime = runtime.filter(|r| private_runtime_dir(Path::new(r)));
+    path_in(runtime.as_deref(), &cache, profile)
 }
 
 /// [`path`] with the runtime folder and the cache folder given.
@@ -74,6 +78,31 @@ fn path_in(runtime: Option<&std::ffi::OsStr>, cache: &Path, profile: &str) -> Pa
         Some(r) => Path::new(r).join("ttyak").join(format!("{profile}.json")),
         None => cache.join(profile).join("status.json"),
     }
+}
+
+/// Whether `dir` may hold the status files: ours, and closed to group and others (the XDG runtime folder's rule).
+#[cfg(unix)]
+fn private_runtime_dir(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    std::fs::metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == me && m.mode() & 0o077 == 0)
+}
+
+/// The folder of the status files under the XDG runtime folder `runtime` (what `purge` also deletes).
+pub fn runtime_folder(runtime: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    runtime.filter(|r| !r.is_empty() && cfg!(not(windows))).map(|r| Path::new(r).join("ttyak"))
+}
+
+/// The status folder under this session's `XDG_RUNTIME_DIR` when that folder is the user's own (see
+/// [`private_runtime_dir`]); where [`path`] puts the files.
+pub fn runtime_folder_of_the_user() -> Option<PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+    #[cfg(unix)]
+    if !private_runtime_dir(Path::new(&runtime)) {
+        return None;
+    }
+    runtime_folder(Some(&runtime))
 }
 
 /// Writes `s` to profile `profile`'s file.
@@ -85,24 +114,34 @@ pub fn write(profile: &str, s: &Status) -> io::Result<()> {
 fn write_to(file: &Path, s: &Status) -> io::Result<()> {
     use std::io::Write;
     let dir = file.parent().unwrap_or(Path::new("."));
-    if !dir.is_dir() {
-        std::fs::create_dir_all(dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    // Made owner-only, or narrowed when it is an older, wider one; one that is not ours is refused.
+    slack_core::session::create_private_dir(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if std::fs::metadata(dir)?.uid() != unsafe { libc::geteuid() } {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the status folder belongs to someone else"));
         }
-        slack_core::session::owner_only_or_log(dir, true);
     }
-    let temp = file.with_extension(format!("tmp{}", std::process::id()));
+    // `create_new` fails on any entry already at the name, a link included, so none is followed.
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut f = options.open(&temp)?;
+    let (temp, mut f) = loop {
+        let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp = file.with_extension(format!("tmp{}.{n}", std::process::id()));
+        match options.open(&temp) {
+            Ok(f) => break (temp, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && n < 1000 => {}
+            Err(e) => return Err(e),
+        }
+    };
     slack_core::session::owner_only_or_log(&temp, false);
     let done = f.write_all(serde_json::to_string(s)?.as_bytes()).and_then(|()| f.flush());
     drop(f);
@@ -318,6 +357,61 @@ mod tests {
         };
         let for_you = workspaces.iter().map(|w| w.for_you).sum();
         Status { version: 1, running: true, pid: std::process::id(), profile: "default".into(), state: state.into(), mark: mark.into(), for_you, workspaces, paused_until: None, huddle: None, update: None, updated_at: "2026-10-25T12:00:00+02:00".into() }
+    }
+
+    #[test]
+    fn purge_knows_the_runtime_folder() {
+        // Windows never uses a runtime folder (an MSYS shell's may be shared).
+        let want = if cfg!(windows) { None } else { Some(PathBuf::from("/run/user/1000/ttyak")) };
+        assert_eq!(runtime_folder(Some("/run/user/1000".as_ref())), want);
+        assert_eq!(runtime_folder(Some("".as_ref())), None);
+        assert_eq!(runtime_folder(None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_runtime_folder_others_can_write_is_not_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("runtime");
+        let mode = |m| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o700);
+        assert!(private_runtime_dir(&dir));
+        mode(0o777);
+        assert!(!private_runtime_dir(&dir));
+        mode(0o750);
+        assert!(!private_runtime_dir(&dir));
+        assert!(!private_runtime_dir(&dir.join("missing")));
+        mode(0o700);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_temporary_name_is_not_followed() {
+        let dir = scratch("link");
+        let folder = dir.join("ttyak");
+        std::fs::create_dir(&folder).unwrap();
+        let elsewhere = dir.join("elsewhere");
+        std::fs::write(&elsewhere, "mine").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, folder.join(format!("default.tmp{}", std::process::id()))).unwrap();
+        let file = folder.join("default.json");
+        write_to(&file, &status("read", vec![])).unwrap();
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "mine");
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"running\":true"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_older_wider_folder_is_narrowed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("narrow");
+        let folder = dir.join("ttyak");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_to(&folder.join("default.json"), &status("read", vec![])).unwrap();
+        assert_eq!(std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777, 0o700);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

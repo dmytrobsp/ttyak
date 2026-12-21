@@ -4644,8 +4644,14 @@ impl App {
             Pasted::Text(text) => self.composer_for(thread).insert_str(&text.replace("\r\n", "\n")),
             Pasted::Files(files) => {
                 let (mut attached, mut skipped) = (Vec::new(), Vec::new());
+                // ttyak's own folders hold the sign-ins: a pasted list never attaches from them.
+                let own: Vec<std::path::PathBuf> = slack_core::session::project_dirs().iter().flat_map(|d| [d.config_dir(), d.cache_dir(), d.data_dir(), d.data_local_dir()].map(std::path::Path::to_path_buf)).collect();
                 for path in files {
                     let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().to_string());
+                    if super::files::is_inside(&path, &own) {
+                        skipped.push(format!("{name} (ttyak's own file)"));
+                        continue;
+                    }
                     match std::fs::metadata(&path) {
                         Ok(m) if m.is_file() => {
                             attached.push(name.clone());
@@ -4851,7 +4857,7 @@ impl App {
         let url = file.url_private_download.clone().or(file.url_private.clone());
         tokio::spawn(async move {
             let result = match url {
-                Some(url) => client.download(&url).await.map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| e.to_string()),
+                Some(url) => client.download(&url, slack_core::canvas::MAX_BYTES).await.map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| e.to_string()),
                 None => Err("no download URL".into()),
             };
             let _ = tx.send(Net::SnippetText { id, result });
@@ -5533,6 +5539,26 @@ fn start_index(sessions: &[slack_core::session::WorkspaceSession], wanted: usize
     std::iter::once(wanted).chain(0..sessions.len()).find(|i| *i < sessions.len() && !signed_out.contains(i))
 }
 
+/// Adds to `signed_out` the workspaces whose stored session is refused ([`Client::new`]: a damaged or foreign
+/// `session.json`; only the address is checked, no client is built), with a line in the log, so that the others start. Only when none is left is it the refusal's error.
+fn skip_refused(sessions: &[slack_core::session::WorkspaceSession], signed_out: &mut std::collections::HashSet<usize>) -> Result<()> {
+    let mut first_error = None;
+    for (i, s) in sessions.iter().enumerate() {
+        if signed_out.contains(&i) {
+            continue;
+        }
+        if let Err(e) = slack_core::api::check_session_address(&s.url) {
+            tracing::warn!("workspace {} skipped: {e:#}", slack_core::format::printable(&s.team_name));
+            first_error.get_or_insert(e);
+            signed_out.insert(i);
+        }
+    }
+    match first_error {
+        Some(e) if (0..sessions.len()).all(|i| signed_out.contains(&i)) => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// What the status line says about workspace `label` once its session has ended.
 fn signed_out_note(label: &str) -> String {
     format!("{label}: signed out — ttyak auth login, then restart ttyak")
@@ -5607,8 +5633,12 @@ struct Update {
 /// signed-in one when that one is in `signed_out`); Alt+1…9 and `/workspace` switch to another of
 /// the profile's workspaces without leaving the terminal. The signed-out ones are skipped.
 pub async fn run(profile: slack_core::session::Profile, account: Option<(&str, &str)>, signed_out: std::collections::HashSet<usize>) -> Result<()> {
+    // What an earlier run that did not end cleanly left of its videos.
+    super::video::remove_stale();
     let sessions = profile.workspaces.clone();
     let wanted = wanted_index(&profile, account);
+    let mut signed_out = signed_out;
+    skip_refused(&sessions, &mut signed_out)?;
     let mut index = start_index(&sessions, wanted, &signed_out).ok_or_else(|| anyhow::anyhow!("every workspace of this profile is signed out — ttyak auth login"))?;
     let signed_out: SignedOut = std::sync::Arc::new(std::sync::Mutex::new(signed_out));
     let labels = workspace_labels(&sessions);
@@ -9112,6 +9142,24 @@ mod tests {
     }
 
     #[test]
+    fn a_workspace_whose_stored_session_is_refused_is_skipped_and_the_others_start() {
+        use std::collections::HashSet;
+        let good = |t: &str| WorkspaceSession { url: "https://acme.slack.com".into(), ..session(t, "acme", "ann") };
+        let damaged = |t: &str| WorkspaceSession { url: "https://elsewhere.example.org".into(), ..session(t, "beta", "ann") };
+        let mut out = HashSet::new();
+        super::skip_refused(&[damaged("T1"), good("T2"), damaged("T3")], &mut out).unwrap();
+        assert_eq!(out, HashSet::from([0, 2]), "the damaged ones are left out, the good one starts");
+        // one already signed out, the rest refused: nothing is left, and it says why
+        let mut out = HashSet::from([1]);
+        let e = super::skip_refused(&[damaged("T1"), good("T2")], &mut out).unwrap_err();
+        assert!(e.to_string().contains("not Slack's"), "{e}");
+        // nothing refused: nothing changes
+        let mut out = HashSet::new();
+        super::skip_refused(&[good("T1")], &mut out).unwrap();
+        assert!(out.is_empty());
+    }
+
+    #[test]
     fn start_skips_signed_out() {
         use std::collections::HashSet;
         let sessions = [session("T1", "acme", "ann"), session("T2", "beta", "ann"), session("T3", "gamma", "ann")];
@@ -9500,9 +9548,11 @@ mod tests {
 
     /// A call on the fake meeting `R9` as attendee `A9` (nothing connects; no speaker is opened).
     fn test_call(channel: &str) -> super::super::call::Call {
-        let creds = huddle::signaling::Credentials::from_rooms_join(&serde_json::json!({"call": {"call_id": "R9", "free_willy": {
-            "meeting": {"MeetingId": "M9", "MediaPlacement": {"AudioHostUrl": "x", "SignalingUrl": "ws://127.0.0.1:9/", "TurnControlUrl": null}},
+        let mut creds = huddle::signaling::Credentials::from_rooms_join(&serde_json::json!({"call": {"call_id": "R9", "free_willy": {
+            "meeting": {"MeetingId": "M9", "MediaPlacement": {"AudioHostUrl": "x.chime.aws:3478", "SignalingUrl": "wss://x.chime.aws/", "TurnControlUrl": null}},
             "attendee": {"AttendeeId": "A9", "ExternalUserId": "U0", "JoinToken": "t"}}}})).unwrap();
+        // Nothing connects: the address is a closed local port (set after the host check of joining).
+        creds.meeting.media_placement.signaling_url = "ws://127.0.0.1:9/".into();
         let audio = super::super::settings::Audio::default();
         super::super::call::Call::start(channel.into(), creds, (None, Some("no such speaker".into())), &audio)
     }

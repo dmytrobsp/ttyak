@@ -78,6 +78,17 @@ impl SlashCommand {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_preview_is_a_thumbnail_or_a_small_picture() {
+        let picture = |size: u64, thumb: Option<&str>| super::File { mimetype: "image/png".into(), size, url_private: Some("https://files.slack.com/files-pri/T0-F0/p.png".into()), thumb_360: thumb.map(String::from), ..Default::default() };
+        assert_eq!(picture(50 * 1024 * 1024, Some("https://files.slack.com/files-tmb/T0-F0-a/p_360.png")).preview_url(360), Some("https://files.slack.com/files-tmb/T0-F0-a/p_360.png"));
+        assert_eq!(picture(100 * 1024, None).preview_url(360), Some("https://files.slack.com/files-pri/T0-F0/p.png"), "a small picture is its own preview");
+        assert_eq!(picture(crate::api::THUMB_MAX_BYTES as u64, None).preview_url(360), Some("https://files.slack.com/files-pri/T0-F0/p.png"));
+        // A large one, or one of no known size, is never downloaded whole to be shown in a message.
+        assert_eq!(picture(crate::api::THUMB_MAX_BYTES as u64 + 1, None).preview_url(360), None);
+        assert_eq!(picture(0, None).preview_url(360), None);
+    }
+
+    #[test]
     fn a_canvas_is_known_by_its_kind() {
         let file = |v: serde_json::Value| serde_json::from_value::<super::File>(v).unwrap().is_canvas();
         assert!(file(serde_json::json!({"id": "F1", "filetype": "quip", "mode": "quip", "mimetype": "application/vnd.slack-docs", "pretty_type": "Canvas"})));
@@ -333,7 +344,8 @@ impl File {
     pub fn is_audio(&self) -> bool {
         self.mimetype.starts_with("audio/")
     }
-    /// Best image URL to preview at roughly `width` pixels.
+    /// Best image URL to preview at roughly `width` pixels: a thumbnail, else the picture itself when it is small (of a
+    /// known size up to [`crate::api::THUMB_MAX_BYTES`]).
     pub fn preview_url(&self, width: u32) -> Option<&str> {
         let candidates = if width <= 360 {
             [&self.thumb_360, &self.thumb_480, &self.thumb_720, &self.thumb_1024]
@@ -342,7 +354,8 @@ impl File {
         } else {
             [&self.thumb_720, &self.thumb_1024, &self.thumb_480, &self.thumb_360]
         };
-        candidates.iter().find_map(|c| c.as_deref()).or(if self.is_image() { self.url_private.as_deref() } else { None })
+        let small = self.is_image() && (1..=crate::api::THUMB_MAX_BYTES as u64).contains(&self.size);
+        candidates.iter().find_map(|c| c.as_deref()).or(if small { self.url_private.as_deref() } else { None })
     }
 }
 

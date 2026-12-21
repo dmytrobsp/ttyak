@@ -525,14 +525,20 @@ struct Copy {
     db: PathBuf,
 }
 
+/// Makes the folder `dir` (its parent exists) owner-only; an existing one is an error, never reused.
+fn create_private_leaf(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(dir)?;
+    #[cfg(not(unix))]
+    std::fs::create_dir(dir)?;
+    Ok(())
+}
+
 impl Copy {
     fn of(db: &Path) -> Result<Copy> {
         let dir = std::env::temp_dir().join(format!("ttyak-cookies-{}-{}", std::process::id(), rand_suffix()));
         // Owner-only: the copies hold session cookies (Firefox's in plain text).
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(&dir)?;
-        #[cfg(not(unix))]
-        std::fs::create_dir_all(&dir)?;
+        create_private_leaf(&dir)?;
         session::owner_only_or_log(&dir, true);
         let name = db.file_name().ok_or_else(|| anyhow!("no file name"))?;
         let copy = Copy { dir: dir.clone(), db: dir.join(name) };
@@ -648,6 +654,13 @@ fn key_entries(family: &str, own_only: bool) -> Vec<(&'static str, &'static str,
     entries
 }
 
+/// The command that reads the Keychain's `service` password: macOS's own `security`, by its path (never one earlier
+/// in PATH).
+#[cfg(any(target_os = "macos", test))]
+fn keychain_argv(service: &str) -> [&str; 5] {
+    ["/usr/bin/security", "find-generic-password", "-w", "-s", service]
+}
+
 /// The cookie-key password of the Chrome-family browser `family` ("Chrome", "Chromium", "Edge",
 /// "Brave") from the system keyring: its own entry first, then the others'. On macOS its own entry
 /// only: the Keychain asks about each entry read, and another browser's is never this one's key.
@@ -663,7 +676,8 @@ async fn chrome_key(family: &str) -> Result<Vec<u8>> {
         for (_, _, service) in entries {
             // Not std's Command: a Keychain that does not answer (asked over ssh) must not hold
             // up the timeouts of the callers.
-            let out = tokio::process::Command::new("security").args(["find-generic-password", "-w", "-s", service]).kill_on_drop(true).output().await?;
+            let [program, args @ ..] = keychain_argv(service);
+            let out = tokio::process::Command::new(program).args(args).kill_on_drop(true).output().await?;
             if out.status.success() {
                 return Ok(String::from_utf8_lossy(&out.stdout).trim().as_bytes().to_vec());
             }
@@ -702,6 +716,23 @@ async fn secret_service_password(apps: &[&str]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_keychain_is_asked_through_the_system_s_own_tool() {
+        assert_eq!(super::keychain_argv("Chrome Safe Storage"), ["/usr/bin/security", "find-generic-password", "-w", "-s", "Chrome Safe Storage"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_for_cookie_copies_is_new_and_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ttyak-leaf-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        super::create_private_leaf(&dir).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(super::create_private_leaf(&dir).is_err(), "a folder that is there already is not reused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     /// Encrypt like Chrome does, to check the decryption against.

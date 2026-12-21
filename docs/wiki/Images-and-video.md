@@ -26,6 +26,12 @@ only". Run it in the terminal itself, not through a pipe.
 Each attached file has a row under its message with an icon: 🖼️ a picture, 🎞️ a video, 🎵 audio, 📋 a canvas,
 📎 anything else.
 
+Pictures come only from Slack (its servers and its CDN): a file that points anywhere else gets no picture, and its
+place says `not from Slack (<host>)`. A picture in a message is Slack's thumbnail, or the file itself when it is small
+(8 MB at most); the viewer reads up to 40 MB and a snippet up to 4 MB — past that it says `it is too large to show
+here`. Saving (`␣s`) and playing have no such limit: they take as long as the file keeps coming, and give up only when
+nothing comes for 30 seconds.
+
 ## How pictures are drawn
 
 F6 → Messages & media → Draw pictures with (`[messages] graphics` in `settings.toml`): `auto` (the default: asked from
@@ -47,7 +53,9 @@ pick from ("In ttyak", "In the browser", "Files"). A picture opens in the viewer
 step away; a video plays in the player; a canvas opens [to read](The-screen#canvases). A link to a file in your Slack
 opens the same way ([Links into your Slack](Links-into-your-Slack)).
 
-`␣s` saves a message's files to disk ([Keys](Keys#on-a-message)). In the composer, Ctrl+V attaches a picture from the
+`␣s` saves a message's files to disk ([Keys](Keys#on-a-message)), to your downloads folder, or a `ttyak` folder in your
+home folder when there is none ([Settings](Settings#environment-variables)); their names are made plain (a leading dot
+becomes `_`, so `.env` is saved as `_env`). In the composer, Ctrl+V attaches a picture from the
 clipboard, such as a screenshot ([Keys](Keys#typing-insert)).
 
 ## The viewer

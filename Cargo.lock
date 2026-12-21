@@ -4558,6 +4558,7 @@ dependencies = [
  "anyhow",
  "directories",
  "futures-util",
+ "libc",
  "regex",
  "reqwest",
  "rustls",

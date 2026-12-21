@@ -41,6 +41,12 @@ pub async fn login(profile: &str, flags: LoginFlags) -> Result<()> {
     if let Some(email) = email {
         return by_email(profile, &email, asking).await;
     }
+    let mut stderr = std::io::stderr();
+    let hint = std::io::IsTerminal::is_terminal(&std::io::stdin()).then_some(&mut stderr as &mut dyn std::io::Write);
+    let (cookie, warning) = cookie_flag(cookie, &mut std::io::stdin().lock(), hint)?;
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
     let given = cookie.or_else(|| std::env::var("TTYAK_COOKIE_D").ok());
     let way_given = given.is_some() || from_browser.is_some();
     if workspace.is_none() && !way_given && asking {
@@ -121,6 +127,27 @@ async fn from_browser_session(source: login_import::Source, profile: Option<&std
     let label = labels[pick].clone();
     eprintln!("took the session from {label}");
     Ok(Some(WorkspaceSession { source: Some(SessionSource::Browser { browser: login_import::label(source).to_lowercase(), profile: dir, label }), ..s }))
+}
+
+/// What `--cookie` gave: `-` reads the cookie from `stdin` (no warning); a value is kept, with a warning that it is
+/// on the command line, which every user of the machine can read while ttyak runs.
+fn cookie_flag(value: Option<String>, stdin: &mut impl std::io::BufRead, waiting: Option<&mut dyn std::io::Write>) -> Result<(Option<String>, Option<&'static str>)> {
+    match value.as_deref() {
+        Some("-") => {
+            // Standard input is a terminal: nothing was piped, so say what the silence is.
+            if let Some(out) = waiting {
+                let _ = writeln!(out, "waiting for the `d` cookie on standard input (paste it and press Enter)…");
+            }
+            let mut line = String::new();
+            stdin.read_line(&mut line)?;
+            if line.trim().is_empty() {
+                bail!("--cookie -: nothing on standard input");
+            }
+            Ok((Some(line.trim().to_string()), None))
+        }
+        Some(_) => Ok((value, Some("warning: --cookie VALUE is visible to every user of this computer while ttyak runs (in the process list); prefer TTYAK_COOKIE_D or --cookie - (reads standard input)"))),
+        None => Ok((None, None)),
+    }
 }
 
 /// A session of `url` with the `d` cookie `cookie` (as pasted: `d=` and spaces around are dropped).
@@ -263,10 +290,10 @@ fn finish(profile_name: &str, saved: &mut Profile, results: Vec<Result<Workspace
         saved.save(profile_name)?;
     }
     for s in &good {
-        println!("✓ Signed in to {} as {} — profile {profile_name} saved.", s.team_name, s.user_name);
+        println!("{}", signed_in_line(s, profile_name));
     }
     for (team, why) in bad.into_iter().filter_map(Result::err) {
-        println!("✗ {team}: {why}");
+        println!("{}", failed_line(&team, &why));
     }
     if good.is_empty() {
         println!("Nothing signed in.");
@@ -586,7 +613,7 @@ async fn code_way(saved: &Profile, hint: &Hint) -> Result<Step<Vec<Result<Worksp
     let pick::Outcome::Picked(at) = pick::choose_marked("Sign in to:", rows, &marked)? else { return Ok(Step::Back) };
     let mut done = Vec::new();
     for t in at.into_iter().map(|i| &teams[i]) {
-        let Some(r) = looking(&format!("Signing in to {}…", team_name(t)), s.redeem(t)).await? else {
+        let Some(r) = looking(&format!("Signing in to {}…", clean(team_name(t))), s.redeem(t)).await? else {
             // Ctrl+C: the workspaces signed in to so far are kept, the others are left.
             if done.is_empty() {
                 return Ok(Step::Back);
@@ -1096,7 +1123,7 @@ fn ways(groups: &[Group], url: &str, browsers: &Browsers) -> (Vec<Row>, Vec<Way>
 fn not_signed_in_there(label: &str, team: &str, groups: &[Group]) -> String {
     match groups.iter().find_map(|g| g.problem.as_deref()) {
         Some(problem) => format!("{label} can't be looked at: {problem}"),
-        None => format!("{label} is signed out of {team} as well."),
+        None => format!("{label} is signed out of {} as well.", clean(team)),
     }
 }
 
@@ -1105,9 +1132,35 @@ fn still_signed_in(groups: &[Group], ws: &WorkspaceSession) -> Option<WorkspaceS
     groups.iter().flat_map(|g| &g.candidates).filter_map(|c| c.session.as_ref().ok()).find(|s| s.team_id == ws.team_id && s.user_id == ws.user_id).cloned()
 }
 
-/// How an account is named in lists and refusals: `acme (as Dmytro)`.
+/// How an account is named in lists and refusals: `acme (as Ann)`.
 fn account_name(w: &WorkspaceSession) -> String {
-    format!("{} (as {})", w.team_name, w.user_name)
+    format!("{} (as {})", clean(&w.team_name), clean(&w.user_name))
+}
+
+/// What Slack calls a workspace or a person, as a terminal may show it: no escape sequences.
+fn clean(s: &str) -> String {
+    slack_core::format::printable(s)
+}
+
+fn failed_line(team: &str, why: &str) -> String {
+    format!("✗ {}: {}", clean(team), clean(why))
+}
+
+/// A workspace under its profile in `ttyak profile list`.
+pub fn listed_line(w: &WorkspaceSession) -> String {
+    format!("    {} (as {})", clean(&w.team_name), clean(&w.user_name))
+}
+
+fn signed_in_line(s: &WorkspaceSession, profile_name: &str) -> String {
+    format!("✓ Signed in to {} as {} — profile {profile_name} saved.", clean(&s.team_name), clean(&s.user_name))
+}
+
+fn forgot_line(w: &WorkspaceSession) -> String {
+    format!("forgot {} as {} (this machine only; Slack is not signed out)", clean(&w.team_name), clean(&w.user_name))
+}
+
+fn status_line(w: &WorkspaceSession, mark: char, state: &str) -> String {
+    format!("{mark} {}  {}  as {}  {}  {state}", clean(&w.team_name), clean(&w.url), clean(&w.user_name), source_label(w.source.as_ref()))
 }
 
 /// A list row per account (its address dim after it), in the order given.
@@ -1170,7 +1223,7 @@ pub async fn logout(profile: &str, team: Option<&str>, all: bool) -> Result<()> 
     };
     for (team_id, user_id) in &gone {
         if let Some(w) = p.workspaces.iter().find(|w| &w.team_id == team_id && &w.user_id == user_id) {
-            println!("forgot {} as {} (this machine only; Slack is not signed out)", w.team_name, w.user_name);
+            println!("{}", forgot_line(w));
         }
         p.remove(team_id, user_id);
     }
@@ -1230,7 +1283,7 @@ enum Fix {
 
 /// The question about a signed-out workspace.
 fn question(ws: &WorkspaceSession) -> String {
-    format!("{} (as {}): signed out", ws.team_name, ws.user_name)
+    format!("{} (as {}): signed out", clean(&ws.team_name), clean(&ws.user_name))
 }
 
 /// The answers to [`question`]: launching without it only while another workspace can start
@@ -1295,7 +1348,7 @@ pub async fn at_start(profile_name: &str, mut p: Profile) -> Result<Option<(Prof
                 p.remove(&ws.team_id, &ws.user_id);
                 health.remove(i);
                 p.save(profile_name)?;
-                println!("forgot {} as {} (this machine only; Slack is not signed out)", ws.team_name, ws.user_name);
+                println!("{}", forgot_line(&ws));
                 if p.workspaces.is_empty() {
                     println!("profile {profile_name} has no sign-ins now — ttyak auth login");
                     return Ok(None);
@@ -1325,7 +1378,7 @@ pub async fn status(profile: &str) -> Result<()> {
             Health::SignedOut => "signed out".to_string(),
             Health::Unknown(why) => format!("can't check: {why}"),
         };
-        println!("{mark} {}  {}  as {}  {}  {state}", w.team_name, w.url, w.user_name, source_label(w.source.as_ref()));
+        println!("{}", status_line(w, mark, &state));
     }
     Ok(())
 }
@@ -1350,8 +1403,49 @@ pub fn confirm(question: &str, yes: bool) -> Result<bool> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn names_from_slack_printed_to_the_terminal_hold_no_escape_sequences() {
+        let mut w = account("T1", "ac\u{1b}]0;x\u{7}me", "U1");
+        w.user_name = "an\u{9b}2Jn".into();
+        w.url = "https://acme.slack.com/\u{1b}".into();
+        for line in [signed_in_line(&w, "p"), forgot_line(&w), status_line(&w, ' ', "works"), account_name(&w), question(&w), failed_line("t\u{1b}x", "w\u{9b}y"), listed_line(&w)] {
+            assert!(!line.chars().any(|c| c.is_control()), "{line:?}");
+        }
+        assert!(account_name(&w) == "ac]0;xme (as an2Jn)");
+    }
+
     fn account(team: &str, name: &str, user: &str) -> WorkspaceSession {
         WorkspaceSession { team_id: team.into(), team_name: name.into(), user_id: user.into(), user_name: format!("person-{user}"), ..Default::default() }
+    }
+
+    #[test]
+    fn a_cookie_value_on_the_command_line_is_warned_about() {
+        let mut none = std::io::Cursor::new(Vec::new());
+        let (c, warn) = cookie_flag(Some("abc".into()), &mut none, None).unwrap();
+        assert_eq!(c.as_deref(), Some("abc"));
+        assert!(warn.is_some_and(|w| w.contains("TTYAK_COOKIE_D") && w.contains("--cookie -")), "{warn:?}");
+        assert_eq!(cookie_flag(None, &mut none, None).unwrap(), (None, None));
+    }
+
+    #[test]
+    fn a_dash_reads_the_cookie_from_standard_input() {
+        let mut stdin = std::io::Cursor::new(b"d=xyz\nignored\n".to_vec());
+        let (c, warn) = cookie_flag(Some("-".into()), &mut stdin, None).unwrap();
+        assert_eq!((c.as_deref(), warn), (Some("d=xyz"), None));
+        assert!(cookie_flag(Some("-".into()), &mut std::io::Cursor::new(Vec::new()), None).is_err(), "empty standard input");
+    }
+
+    #[test]
+    fn a_dash_with_a_terminal_on_standard_input_says_it_is_waiting() {
+        let mut said: Vec<u8> = Vec::new();
+        let mut stdin = std::io::Cursor::new(b"d=xyz\n".to_vec());
+        cookie_flag(Some("-".into()), &mut stdin, Some(&mut said)).unwrap();
+        let said = String::from_utf8(said).unwrap();
+        assert!(said.lines().count() == 1 && said.contains("waiting for the `d` cookie"), "{said:?}");
+        // a value on the command line says nothing of the kind
+        let mut said: Vec<u8> = Vec::new();
+        cookie_flag(Some("abc".into()), &mut std::io::Cursor::new(Vec::new()), Some(&mut said)).unwrap();
+        assert!(said.is_empty());
     }
 
     #[test]

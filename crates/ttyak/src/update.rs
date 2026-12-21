@@ -17,7 +17,7 @@ use crate::install::{Install, Method};
 
 /// Where the newest release is described.
 pub const URL: &str = "https://ttyak.sh/latest.json";
-/// Overrides [`URL`] (a local server in tests).
+/// Overrides [`URL`] (a local server in tests), in debug builds only ([`env_override`]).
 pub const URL_ENV: &str = "TTYAK_UPDATE_URL";
 /// How often whether a check is due is looked at again, in seconds (the settings may have
 /// changed meanwhile).
@@ -67,14 +67,14 @@ pub struct Latest {
 impl Latest {
     /// The release's page (its notes and downloads): built from the version, never the feed's link.
     pub fn page(&self) -> String {
-        let base = std::env::var(PAGES_URL_ENV).ok().filter(|u| !u.is_empty()).unwrap_or_else(|| PAGES_URL.to_string());
+        let base = env_override(PAGES_URL_ENV).unwrap_or_else(|| PAGES_URL.to_string());
         page_at(&base, &self.version)
     }
 }
 
 /// The release pages' parent on GitHub: `<base>/v<version>` (what packaging/render.py writes as the feed's `notes`).
 pub const PAGES_URL: &str = "https://github.com/dmytrobsp/ttyak/releases/tag";
-/// Overrides [`PAGES_URL`] (a local server in tests), as [`DOWNLOAD_URL_ENV`] does the downloads'.
+/// Overrides [`PAGES_URL`] (a local server in tests), as [`DOWNLOAD_URL_ENV`] does the downloads'; in debug builds only.
 pub const PAGES_URL_ENV: &str = "TTYAK_PAGES_URL";
 
 /// `version`'s page under the release pages' parent `base`.
@@ -120,7 +120,7 @@ fn own_archive(version: &Version, asset: &Asset, platform: &str, downloads: &str
 
 /// A character that is not shown as itself: a control (C0 with ESC, DEL, C1), a format character
 /// (bidi overrides and isolates, zero-width ones, the soft hyphen, …) or a line or paragraph separator.
-fn hidden(c: char) -> bool {
+pub(crate) fn hidden(c: char) -> bool {
     c.is_control() || matches!(c, '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}' | '\u{8e2}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}' | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
 }
 
@@ -352,17 +352,53 @@ where
     (next, found.map(|f| Found { notify: false, desktop: false, ..f }), checked)
 }
 
+/// The address an environment variable's `value` ([`URL_ENV`], [`DOWNLOAD_URL_ENV`], [`PAGES_URL_ENV`]) puts in place
+/// of ttyak's own: only in a `debug` build (tests, development), never in a release.
+fn overridden(value: Option<String>, debug: bool) -> Option<String> {
+    value.filter(|u| debug && !u.is_empty())
+}
+
+/// [`overridden`] for the environment variable `name` in this build.
+pub fn env_override(name: &str) -> Option<String> {
+    overridden(std::env::var(name).ok(), cfg!(debug_assertions))
+}
+
+/// Whether the update check and the self-update may fetch from `url`: https only (debug builds: also the tests'
+/// server, http on 127.0.0.1).
+fn secure(url: &slack_core::reqwest::Url) -> bool {
+    url.scheme() == "https" || (cfg!(debug_assertions) && url.scheme() == "http" && url.host_str() == Some("127.0.0.1"))
+}
+
+/// A GET of `url` with `http`, when it is [`secure`].
+fn get(http: &slack_core::reqwest::Client, url: &str) -> Result<slack_core::reqwest::RequestBuilder> {
+    let parsed = slack_core::reqwest::Url::parse(url).context("not a web address")?;
+    ensure!(secure(&parsed), "not an https address");
+    Ok(http.get(parsed))
+}
+
 /// A client that sends ttyak's name and version as the User-Agent and nothing else (no cookies),
-/// with `limits`' timeouts.
+/// with `limits`' timeouts. It follows redirects only to [`secure`] addresses (GitHub's downloads redirect to
+/// another https host), ten at most.
 fn client(limits: impl Fn(slack_core::reqwest::ClientBuilder) -> slack_core::reqwest::ClientBuilder) -> Result<slack_core::reqwest::Client> {
-    slack_core::api::http_client(|| limits(slack_core::reqwest::Client::builder().user_agent(concat!("ttyak/", env!("CARGO_PKG_VERSION")))))
+    let redirects = || {
+        slack_core::reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() > 10 {
+                attempt.error("too many redirects")
+            } else if secure(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error("redirect refused: not an https address")
+            }
+        })
+    };
+    slack_core::api::http_client(|| limits(slack_core::reqwest::Client::builder().user_agent(concat!("ttyak/", env!("CARGO_PKG_VERSION"))).redirect(redirects())))
 }
 
 /// `latest.json` at `url` (at most [`MAX_FEED_BYTES`], within `timeout`): a GET with
 /// ttyak's name and version as the User-Agent, nothing else.
 pub async fn fetch(url: &str, timeout: Duration) -> Result<String> {
     let http = client(|b| b.timeout(timeout))?;
-    bounded_text(http.get(url), MAX_FEED_BYTES).await.context("latest.json")
+    async { bounded_text(get(&http, url)?, MAX_FEED_BYTES).await }.await.context("latest.json")
 }
 
 /// How long until whether a check is due is looked at again.
@@ -379,7 +415,7 @@ fn wait(settings: &crate::tui::settings::Updates, state: &State, now: u64) -> Du
 pub fn spawn(reports: tokio::sync::mpsc::UnboundedSender<Report>, asks: tokio::sync::mpsc::UnboundedReceiver<Ask>) {
     let Some(path) = state_path() else { return };
     let current = Version::parse(env!("CARGO_PKG_VERSION")).expect("the package version is semver");
-    let url = std::env::var(URL_ENV).ok().filter(|u| !u.is_empty()).unwrap_or_else(|| URL.to_string());
+    let url = env_override(URL_ENV).unwrap_or_else(|| URL.to_string());
     tokio::spawn(run(path, crate::install::platform(), url, download_base(), current, reports, asks, |u: String| async move { fetch(&u, check_timeout()).await }, settings));
 }
 
@@ -636,7 +672,7 @@ pub async fn self_update(latest: &Latest, install: &Install, progress: &Progress
 
 /// The release folders' parent on GitHub.
 pub const DOWNLOAD_URL: &str = "https://github.com/dmytrobsp/ttyak/releases/download";
-/// Overrides [`DOWNLOAD_URL`] (a local server in tests), as for the install scripts.
+/// Overrides [`DOWNLOAD_URL`] (a local server in tests), as for the install scripts; in debug builds only.
 pub const DOWNLOAD_URL_ENV: &str = "TTYAK_DOWNLOAD_URL";
 /// More than a release archive ever is (13 MB now).
 const MAX_ZIP_BYTES: u64 = 200 << 20;
@@ -658,7 +694,7 @@ struct Release {
 
 /// The release folders' parent: [`DOWNLOAD_URL`], or [`DOWNLOAD_URL_ENV`]'s.
 pub fn download_base() -> String {
-    let base = std::env::var(DOWNLOAD_URL_ENV).ok().filter(|u| !u.is_empty()).unwrap_or_else(|| DOWNLOAD_URL.to_string());
+    let base = env_override(DOWNLOAD_URL_ENV).unwrap_or_else(|| DOWNLOAD_URL.to_string());
     base.trim_end_matches('/').to_string()
 }
 
@@ -703,7 +739,7 @@ async fn self_update_from(latest: &Latest, install: &Install, progress: &Progres
         use sha2::Digest;
         use std::io::Write;
         let mut file = create_fresh(&download).with_context(|| format!("could not write in {}", shown(&dir)))?;
-        let mut response = http.get(&asset_url).send().await.and_then(|r| r.error_for_status()).with_context(|| format!("could not download {name}"))?;
+        let mut response = get(&http, &asset_url)?.send().await.and_then(|r| r.error_for_status()).with_context(|| format!("could not download {name}"))?;
         let too_big = || format!("{name} is too big to be ttyak's archive (more than {} MB)", release.max_zip >> 20);
         ensure!(response.content_length().is_none_or(|n| n <= release.max_zip), too_big());
         progress.total.store(response.content_length().unwrap_or(0), Ordering::Relaxed);
@@ -723,7 +759,7 @@ async fn self_update_from(latest: &Latest, install: &Install, progress: &Progres
         hex(&hasher.finalize())
     };
     ensure!(sha256.eq_ignore_ascii_case(latest.asset.sha256.trim()), "the download does not match its announced SHA256");
-    let sums = bounded_text(http.get(&sums_url), release.max_sums).await.context("could not download the release's SHA256SUMS")?;
+    let sums = async { bounded_text(get(&http, &sums_url)?, release.max_sums).await }.await.context("could not download the release's SHA256SUMS")?;
     match listed_sha256(&sums, &name) {
         Some(listed) if listed.eq_ignore_ascii_case(&sha256) => {}
         Some(_) => bail!("the download does not match the SHA256 in the release's SHA256SUMS"),
@@ -965,6 +1001,38 @@ fn remove_old_copies_in(dir: &Path) {
 mod tests {
     use super::*;
     use crate::tui::settings::Updates;
+
+    /// A server on this machine answering one request with `reply`; its address.
+    async fn reply_once(reply: String) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut [0u8; 8192]).await;
+            let _ = sock.write_all(reply.as_bytes()).await;
+        });
+        base
+    }
+
+    #[tokio::test]
+    async fn the_update_is_fetched_over_https_only() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        // (127.0.0.2, port 1: nothing is asked of anyone else, whatever the code does.)
+        let e = fetch("http://127.0.0.2:1/latest.json", Duration::from_secs(5)).await.unwrap_err();
+        assert!(format!("{e:#}").contains("not an https address"), "{e:#}");
+        let base = reply_once("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.2:1/latest.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()).await;
+        let e = fetch(&format!("{base}/latest.json"), Duration::from_secs(5)).await.unwrap_err();
+        assert!(format!("{e:#}").contains("redirect refused"), "{e:#}");
+    }
+
+    #[test]
+    fn the_update_addresses_are_changed_only_in_debug_builds() {
+        assert_eq!(overridden(Some("http://127.0.0.1:8/latest.json".into()), true).as_deref(), Some("http://127.0.0.1:8/latest.json"));
+        assert_eq!(overridden(Some("".into()), true), None);
+        assert_eq!(overridden(None, true), None);
+        assert_eq!(overridden(Some("https://example.org/latest.json".into()), false), None, "a release build keeps its own");
+    }
 
     const FEED: &str = r#"{"name":"ttyak","version":"0.10.2","date":"2026-11-01","notes":"https://github.com/dmytrobsp/ttyak/releases/tag/v0.10.2",
         "assets":{"x86_64-linux":{"url":"https://github.com/dmytrobsp/ttyak/releases/download/v0.10.2/ttyak-0.10.2-x86_64-linux.zip","sha256":"ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12"},

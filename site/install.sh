@@ -108,6 +108,9 @@ pick_tools() {
 	if has curl; then
 		fetcher=curl
 	elif has wget; then
+		# Only a wget that can be told not to follow redirects itself (GNU's; BusyBox's cannot), so that fetch can.
+		wget --help 2>&1 </dev/null | grep -q -e '--max-redirect' ||
+			die "needs curl to download ttyak (this wget cannot keep a download on https): install curl with your package manager"
 		fetcher=wget
 	else
 		die "needs curl or wget to download ttyak: install curl with your package manager"
@@ -137,7 +140,25 @@ fetch() {
 		case $1 in https://*) proto='=https' ;; esac
 		curl -fsSL ${proto:+--proto "$proto"} --connect-timeout 15 ${3:+--max-time "$3"} -o "$2" "$1" </dev/null
 	else
-		wget -q --timeout=15 --tries=2 -O "$2" "$1" </dev/null
+		# As curl's --proto: an https address stays on https, redirects too. wget's own --https-only acts only in
+		# recursive mode, so the redirects are followed here, by hand: at most 10, each to an https address.
+		url=$1
+		hops=0
+		while :; do
+			rc=0
+			out=$(wget -nv -S --timeout=15 --tries=2 --max-redirect=0 -O "$2" "$url" </dev/null 2>&1) || rc=$?
+			loc=$(printf '%s\n' "$out" | tr -d '\r' | awk 'tolower($1) == "location:" { l = $2 } END { print l }')
+			[ -n "$loc" ] && [ "$rc" -ne 0 ] || return "$rc"
+			hops=$((hops + 1))
+			[ "$hops" -le 10 ] || return 1
+			case $loc in
+			/*) loc=$(printf '%s\n' "$url" | sed -n 's|^\([a-z]*://[^/]*\)/.*$|\1|p')$loc ;;
+			esac
+			case $1 in
+			https://*) case $loc in https://*) ;; *) return 1 ;; esac ;;
+			esac
+			url=$loc
+		done
 	fi
 }
 

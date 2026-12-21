@@ -820,7 +820,7 @@ fn argv(args: &[&str]) -> Vec<String> {
 
 /// `osascript` running `script`, one `-e` per line, with `arg` as its argument (never written into the script).
 fn osascript(script: &[&str], arg: &str) -> Vec<String> {
-    let mut out = vec!["osascript".to_string()];
+    let mut out = vec!["/usr/bin/osascript".to_string()];
     for line in script {
         out.extend(["-e".to_string(), line.to_string()]);
     }
@@ -1040,7 +1040,7 @@ fn kwin(pids: &[u32], title: Option<&str>, plasma6: bool, vars: &[(String, Strin
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_nanos();
     let path = std::env::temp_dir().join(format!("ttyak-raise-{}-{nanos}.js", std::process::id()));
     // (A new file: never one someone put there.)
-    let written = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).and_then(|mut f| f.write_all(kwin_script(pids, title).as_bytes()));
+    let written = slack_core::session::create_private_new(&path).and_then(|mut f| f.write_all(kwin_script(pids, title).as_bytes()));
     if let Err(e) = written {
         tracing::debug!("raise: the KWin script: {e}");
         return;
@@ -1393,7 +1393,7 @@ mod tests {
     fn the_terminal_apps_scripts() {
         // Terminal.app: the tab whose tty is ttyak's, given as the script's argument (never written into it).
         let [Step::Script(argv)] = &steps(&Raise::Mac(MacRaise::Terminal { tty: "/dev/ttys003".into() }), &[])[..] else { panic!("one script") };
-        assert_eq!((argv[0].as_str(), argv.last().map(String::as_str)), ("osascript", Some("/dev/ttys003")));
+        assert_eq!((argv[0].as_str(), argv.last().map(String::as_str)), ("/usr/bin/osascript", Some("/dev/ttys003")));
         let lines = &argv[1..argv.len() - 1];
         assert!(lines.chunks(2).all(|l| l.len() == 2 && l[0] == "-e"), "one -e per line: {argv:?}");
         let text = lines.chunks(2).map(|l| l[1].as_str()).collect::<Vec<_>>().join("\n");
